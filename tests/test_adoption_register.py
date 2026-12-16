@@ -48,6 +48,9 @@ DECLARED = {
     # registered to, so escrow v2 pays it for their steps. Left out, every
     # built-in agent would read as an outside operator's once registered.
     "GDOGIRT73NAQ7VRCIOK7G76EK7MAOC55EDT5GG4EKRE4VPVWSWG7KSP3",
+    # The contracts repo's TTL keeper (`make ttl-extend`): pays storage rent,
+    # holds no contract role. Registered for Sprint 2 before the Day 1 freeze.
+    "GBX4XUYHMWOVAS7KUQUEUMH3GBCYDOHAXUAJHEQMX5BVKG4KPSKECW2J",
 }
 
 GOOD = "GA7AI5TAJEZA27I666DSJC4MUJYBEWUYNNZWPU7R2ONA7IZQVO6R5OQV"
@@ -68,7 +71,7 @@ def test_the_committed_register_loads_and_holds_every_declared_wallet() -> None:
     wallets = load_team_register()
 
     assert {w.address for w in wallets} == DECLARED
-    assert len(wallets) == len(DECLARED) == 13
+    assert len(wallets) == len(DECLARED) == 14
     assert all(w.role and w.evidence for w in wallets)
     assert adoption_svc.TEAM_REGISTER == wallets
 
