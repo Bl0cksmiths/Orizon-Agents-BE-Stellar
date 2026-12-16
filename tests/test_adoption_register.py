@@ -65,6 +65,8 @@ DECLARED = {
     "GBFRZU5L333ZFGBVK72ZADK7N533PGBKNNOPR2HG4LYHZ4JPKRVAYZPP",
     # Sprint 2: the v3 smoke agent's QA operator (stellar-cli `orizon-v3-agent-owner`).
     "GCGG6VPIV5DH45EG7ZCJMGF3UHCNYOXP4KSDRVDA7PGJYXQOVXPILUFK",
+    # Sprint 2: the load-test sink (stellar-cli `orizon-load-sink`).
+    "GBOT2LN27KKL7LEB7LQQ47HEL437HRAXUSIVD3N6OCAVURJKVO22EXL7",
 }
 
 GOOD = "GA7AI5TAJEZA27I666DSJC4MUJYBEWUYNNZWPU7R2ONA7IZQVO6R5OQV"
@@ -85,7 +87,7 @@ def test_the_committed_register_loads_and_holds_every_declared_wallet() -> None:
     wallets = load_team_register()
 
     assert {w.address for w in wallets} == DECLARED
-    assert len(wallets) == len(DECLARED) == 21
+    assert len(wallets) == len(DECLARED) == 22
     assert all(w.role and w.evidence for w in wallets)
     assert adoption_svc.TEAM_REGISTER == wallets
 
