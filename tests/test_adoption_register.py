@@ -57,6 +57,8 @@ DECLARED = {
     "GARJWESXVTP24AWYDMDJBHWF2JSSHIG735BUN3ELLVVRKIFUQ6Y2GOPL",
     # Sprint 2: channel account 2 (stellar-cli `orizon-chan-2`).
     "GCCBU3NV4XJC3JBKDHIZNJ7BFPSBJJQE65WWDEF3TGBQNNAM363NVG6E",
+    # Sprint 2: channel account 3 (stellar-cli `orizon-chan-3`).
+    "GDCUAMBSILK3RON33UUND7DHZX7ISS5VTPKYBRRIUK6EZAKYPO6UFV6P",
 }
 
 GOOD = "GA7AI5TAJEZA27I666DSJC4MUJYBEWUYNNZWPU7R2ONA7IZQVO6R5OQV"
@@ -77,7 +79,7 @@ def test_the_committed_register_loads_and_holds_every_declared_wallet() -> None:
     wallets = load_team_register()
 
     assert {w.address for w in wallets} == DECLARED
-    assert len(wallets) == len(DECLARED) == 17
+    assert len(wallets) == len(DECLARED) == 18
     assert all(w.role and w.evidence for w in wallets)
     assert adoption_svc.TEAM_REGISTER == wallets
 
