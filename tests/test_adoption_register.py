@@ -51,6 +51,8 @@ DECLARED = {
     # The contracts repo's TTL keeper (`make ttl-extend`): pays storage rent,
     # holds no contract role. Registered for Sprint 2 before the Day 1 freeze.
     "GBX4XUYHMWOVAS7KUQUEUMH3GBCYDOHAXUAJHEQMX5BVKG4KPSKECW2J",
+    # Sprint 2: the escrow v3 arbiter (stellar-cli `orizon-arbiter`).
+    "GBBON62B6ZGBV5WFA3GGCNL3CNVJNWASQD5YSUWWUAGUBC7LBX5UVOUG",
 }
 
 GOOD = "GA7AI5TAJEZA27I666DSJC4MUJYBEWUYNNZWPU7R2ONA7IZQVO6R5OQV"
@@ -71,7 +73,7 @@ def test_the_committed_register_loads_and_holds_every_declared_wallet() -> None:
     wallets = load_team_register()
 
     assert {w.address for w in wallets} == DECLARED
-    assert len(wallets) == len(DECLARED) == 14
+    assert len(wallets) == len(DECLARED) == 15
     assert all(w.role and w.evidence for w in wallets)
     assert adoption_svc.TEAM_REGISTER == wallets
 
