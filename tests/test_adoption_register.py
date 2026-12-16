@@ -136,3 +136,13 @@ def test_an_invalid_register_refuses_boot() -> None:
     assert result.returncode != 0
     assert "TeamRegisterError" in result.stderr
     assert "team_wallets.json entry 0: 'GNOTAKEY' is not a valid Stellar account id" in result.stderr
+
+
+def test_sprint2_keys_are_registered() -> None:
+    """Sprint 2 freezes the register on Day 1 (S2-00): every key the sprint
+    uses is declared before then, so none of its agents or payments can read
+    as an outside operator's. Guards the three roles the sprint depends on."""
+    roles = [w.role for w in load_team_register()]
+
+    for prefix in ("escrow v3 arbiter", "channel account", "QA test buyer for the testnet-USDC"):
+        assert any(role.startswith(prefix) for role in roles), f"no register entry whose role starts with {prefix!r}"
