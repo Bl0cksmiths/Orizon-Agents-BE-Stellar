@@ -61,7 +61,7 @@ class Rpc(_Rpc):
         self.fail_from: dict[int, int] = {}  # start ledger → failures left
         self.before_page: Any = None
 
-    def get_events(self, start_ledger: int | None = None, end_ledger: int | None = None, **kw: Any) -> Any:
+    def serve_page(self, start_ledger: int | None = None, end_ledger: int | None = None, **kw: Any) -> Any:
         if end_ledger is not None and start_ledger is not None:
             if self.before_page is not None:
                 self.before_page(start_ledger, end_ledger)
@@ -69,7 +69,7 @@ class Rpc(_Rpc):
                 self.fail_from[start_ledger] -= 1
                 self.pages.append((start_ledger, end_ledger))
                 raise ConnectionError("rpc down")
-        return super().get_events(start_ledger=start_ledger, end_ledger=end_ledger, **kw)
+        return super().serve_page(start_ledger=start_ledger, end_ledger=end_ledger, **kw)
 
 
 @pytest.fixture
@@ -216,25 +216,27 @@ def test_a_page_that_fails_twice_ends_the_walk_there(clock: Clock, rpc: Rpc, cap
 def test_events_with_no_agent_no_charge_or_already_held_are_skipped(clock: Clock, rpc: Rpc) -> None:
     kept = _event("ext_a", OLDEST + 5, auth=1, job=1)
     no_agent = _event("ext_b", OLDEST + 6, auth=2, job=2)
-    no_agent.topic = no_agent.topic[:1]
+    no_agent["topic"] = no_agent["topic"][:1]
     not_a_symbol = _event("ext_c", OLDEST + 7, auth=3, job=3)
-    not_a_symbol.topic = [not_a_symbol.topic[0], scval.to_uint32(7).to_xdr()]
+    not_a_symbol["topic"] = [not_a_symbol["topic"][0], scval.to_uint32(7).to_xdr()]
     no_charge = _event("ext_d", OLDEST + 8, auth=4, job=4)
-    no_charge.value = scval.to_uint32(1).to_xdr()
+    no_charge["value"] = scval.to_uint32(1).to_xdr()
     fresh = _event("ext_e", OLDEST + 9, auth=5, job=5)
     rpc.events = [kept, no_agent, not_a_symbol, no_charge, fresh]
     held = charge_window._Index(
         ESCROW_ID,
         first_ledger=OLDEST,
         next_ledger=OLDEST,  # the held charge is read again by this walk
-        charges=(charge_window._Indexed("ext_a", kept.id, settlement_svc._decode_charged(kept)),),
+        charges=(
+            charge_window._Indexed("ext_a", kept["id"], settlement_svc._decode_charged(sc._LenientEventInfo(**kept))),
+        ),
         seconds_per_ledger=1.0,
     )
 
     advance = _advance(held)
 
     assert advance.index is not None
-    assert [(c.agent_id, c.event_id) for c in advance.index.charges] == [("ext_a", kept.id), ("ext_e", fresh.id)]
+    assert [(c.agent_id, c.event_id) for c in advance.index.charges] == [("ext_a", kept["id"]), ("ext_e", fresh["id"])]
 
 
 def test_a_held_index_for_another_escrow_is_not_resumed(clock: Clock, rpc: Rpc) -> None:
