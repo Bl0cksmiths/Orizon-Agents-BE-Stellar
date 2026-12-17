@@ -76,12 +76,13 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ..agents.registry import get_worker
 from ..agents.workers.external_http import CONNECT_TIMEOUT_SECONDS, _PinnedAddressTransport, _unacceptable_coding
 from ..config import settings
 from ..state import state
 from ..stellar import cache as rcache
 from ..stellar import client as sc
-from . import external_binding, reachability, registry_sync, reputation_svc, settlement_svc
+from . import admission, external_binding, reachability, registry_sync, reputation_svc, settlement_svc
 from .binding_store import BindingRecord, get_binding_store
 from .endpoint_policy import EndpointPolicyError, validate_endpoint_url
 
@@ -669,11 +670,35 @@ def _rep_unreadable(key: StepKey, rep: _Read[reputation_svc.RepInfo]) -> Step | 
     return None
 
 
-def routable_step(owner: _Read[str | None], rep: _Read[reputation_svc.RepInfo] | None) -> Step:
+def _admission_hold(agent_id: str | None) -> Step | None:
+    """`todo` for an external agent the admission gate has not passed, while the gate is on (S2-10).
+
+    From the in-process mirror, so no database is read. Built-in agents are
+    never held: the gate is for operator-hosted endpoints.
+    """
+    if agent_id is None or not settings.admission_enabled or get_worker(agent_id) is not None:
+        return None
+    if admission.routable_state(agent_id):
+        return None
+    return Step(
+        "routable",
+        "todo",
+        f"Not admitted yet: the agent is {admission.state_of(agent_id)}, and only an agent that passed the "
+        "admission probe is routed.",
+        f"Pass the admission gate: POST /api/agents/{agent_id}/admission/probe.",
+    )
+
+
+def routable_step(
+    owner: _Read[str | None], rep: _Read[reputation_svc.RepInfo] | None, *, agent_id: str | None = None
+) -> Step:
     if not owner.ok:
         return Step("routable", "unknown", _UNREADABLE, _RETRY_ACTION)
     if owner.value is None or rep is None:
         return Step("routable", "todo", _NOT_REGISTERED, _REGISTER_FIRST)
+    held = _admission_hold(agent_id)
+    if held is not None:
+        return held
     unreadable = _rep_unreadable("routable", rep)
     if unreadable is not None:
         return unreadable
@@ -818,7 +843,7 @@ async def _compute(agent_id: str) -> Readiness:
         active_step(agent_id, owner, record),
         bound_step(endpoint),
         reachable_step(endpoint),
-        routable_step(owner, rep),
+        routable_step(owner, rep, agent_id=agent_id),
         first_run_step(owner, rep),
         first_settlement_step(owner, settlement),
     )
