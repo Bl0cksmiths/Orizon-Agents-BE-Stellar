@@ -61,6 +61,11 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch):
     # 1.02 registry-sync loop (started by lifespan, which every TestClient
     # runs) fire real testnet RPC from inside the hermetic suite.
     monkeypatch.setattr(settings, "stellar_agent_registry", "")
+    # The chain ingester (S2-12) watches the escrow id, which is NOT blanked
+    # above (the escrow tests read it), so a developer .env with
+    # CHAIN_INGEST_ENABLED=true would start it in every TestClient lifespan and
+    # poll testnet from inside the suite. A test of the ingester turns it on.
+    monkeypatch.setattr(settings, "chain_ingest_enabled", False)
     return settings
 
 
