@@ -492,3 +492,61 @@ def test_unacceptable_coding_reads_the_header_the_way_a_sender_writes_it(header:
     # Case and whitespace are not an escape, and a multi-coding header is
     # judged on its first non-identity entry.
     assert eh._unacceptable_coding(header) == expected
+
+
+# --- 3. the paid envelope's bytes are pinned ---------------------------------
+#
+# S2-10 splits the envelope builder out of `run()` so the admission probe can
+# reuse it. A paid dispatch must not change by one byte in that refactor: an
+# operator verifies the signature over these exact bytes, so a reordered key or
+# a changed separator would fail every signed dispatch in production. The
+# expected values below were captured from `run()` on main before the split,
+# and are written out literally rather than recomputed through the new code.
+
+# A dummy key built from a public, fixed seed: deterministic, and no secret.
+_PIN_KEY_SEED = bytes(range(32))
+_PIN_BODY = (
+    b'{"v":2,"agent_id":"agt_op1","intent":"build a site","rationale":"because",'
+    b'"context":{"prior":{"summary":"caf\xc3\xa9"}},"dispatch_id":"0123456789abcdef",'
+    b'"ts":1797000000,"network":"testnet","deadline_ms":100000}'
+)
+_PIN_HEADERS = {
+    "content-type": "application/json",
+    "idempotency-key": "0123456789abcdef",
+    "user-agent": "orizon-orchestrator/1",
+    "accept-encoding": "identity",
+    "x-orizon-signature": "4JKtRfdMUJBEhDepwqbCI0GQTccMSPsVpQBx5Brbn2RpVLPK4MyJyxCsJENzLvvWiJDTT5rfM/TJAjuIqkKSBQ==",
+    "x-orizon-signature-version": "orizon-dispatch:v1",
+    "x-orizon-signer": "GAB2CB576PHBBPQ5ODORRZ2LYCMWPZGWGCN2KDK7DXOIMZASKUY3QZ6Q",
+}
+
+
+def test_paid_envelope_bytes_unchanged_by_the_refactor(hermetic_settings, monkeypatch) -> None:
+    from stellar_sdk import Keypair
+
+    monkeypatch.setattr(
+        hermetic_settings, "orizon_dispatch_signing_key", Keypair.from_raw_ed25519_seed(_PIN_KEY_SEED).secret
+    )
+    monkeypatch.setattr(hermetic_settings, "stellar_network", "testnet")
+    monkeypatch.setattr(eh.time, "time", lambda: 1797000000.75)
+    monkeypatch.setattr(eh.secrets, "token_hex", lambda _n: "0123456789abcdef")
+    seen: list[httpx.Request] = []
+
+    def _record(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"summary": "ok"})
+
+    worker = eh.ExternalHttpWorker(
+        "agt_op1",
+        "external.agt_op1",
+        "https://agent.example/run?token=t",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_record)),
+    )
+    asyncio.run(worker.run("build a site", "because", {"prior": {"summary": "café"}}))
+
+    (request,) = seen
+    assert request.content == _PIN_BODY
+    sent = {k: v for k, v in request.headers.items() if k not in {"host", "accept", "connection", "content-length"}}
+    assert sent == _PIN_HEADERS
+    # And no admission marker ever rides on a paid step.
+    assert b'"probe"' not in request.content
