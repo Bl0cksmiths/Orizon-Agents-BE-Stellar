@@ -505,3 +505,22 @@ def test_shutdown_cancels_a_probe_still_running(admission_on):
         return task.cancelled()
 
     assert asyncio.run(scenario()) is True
+
+
+# ── /readiness ──────────────────────────────────────────────────
+
+
+def test_readiness_counts_admission_from_memory_and_opens_no_pool(client, admission_on, monkeypatch):
+    def _no_db() -> Any:
+        raise AssertionError("/readiness read the admission store")
+
+    monkeypatch.setattr(admission, "get_admission_store", _no_db)
+    monkeypatch.setattr(admission, "load_mirror", _no_db)
+    admission._set_mirror("agt_rd1", "canary", time.time(), None)
+    admission._set_mirror("agt_rd2", "bound", time.time(), None)
+    admission._set_mirror("agt_rd3", "probing", time.time() - 600, None)  # stale: reads bound
+
+    block = client.get("/readiness").json()["admission"]
+
+    assert block == {"enabled": True, "states": {"canary": 1, "bound": 2}, "probes_last_hour": 0}
+    assert not admission._mirror_tasks
