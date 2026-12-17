@@ -910,7 +910,7 @@ async def _run_step(
         await _step_raised(task_id, start, step_index, step, worker, e, run.undispatched)
         return
 
-    if await _rejected_output(task_id, start, step, worker, output):
+    if await _rejected_output(task_id, start, step, worker, output) is not None:
         return
 
     await _record_delivery(task_id, start, step_index, step, worker, output, run, onchain=onchain)
@@ -1056,9 +1056,10 @@ async def _step_timed_out(task_id: str, start: float, step: PlanStep, worker: Wo
     await _emit(task_id, start, "error", f"{worker.name} timed out")
 
 
-async def _rejected_output(task_id: str, start: float, step: PlanStep, worker: Worker, output: Any) -> bool:
-    """Whether a step's output is unusable — not a dict, or a field of the
-    wrong shape — and so that STEP's failure: logged, counted and traced here."""
+async def _rejected_output(task_id: str, start: float, step: PlanStep, worker: Worker, output: Any) -> str | None:
+    """The failure class when a step's output is unusable — not a dict, or a
+    field of the wrong shape — and so that STEP's failure: logged, counted and
+    traced here. None when the output is usable."""
     if not isinstance(output, dict):
         # A worker must hand back a dict; anything else is that STEP's
         # failure — swallowed like a raised exception, not billed, and
@@ -1077,11 +1078,11 @@ async def _rejected_output(task_id: str, start: float, step: PlanStep, worker: W
         # of persistent breakage the streak exists to name.
         failure_tracker.record_failure(step.agent_id, NOT_A_DICT_FAILURE)
         await _emit(task_id, start, "error", f"{worker.name} returned an unusable result")
-        return True
+        return NOT_A_DICT_FAILURE
 
     unusable = _unusable_field(output)
     if unusable is None:
-        return False
+        return None
     # Same rule as the non-dict case above, one level in: a field
     # the post-step handling cannot consume is that STEP's failure
     # — unbilled, skipped, the run carries on — rather than an
@@ -1105,7 +1106,7 @@ async def _rejected_output(task_id: str, start: float, step: PlanStep, worker: W
     # a different field each time flip the guard back into a flood.
     failure_tracker.record_failure(step.agent_id, UNUSABLE_OUTPUT_FAILURE)
     await _emit(task_id, start, "error", f"{worker.name} returned an unusable {unusable}")
-    return True
+    return UNUSABLE_OUTPUT_FAILURE
 
 
 async def _step_raised(
@@ -1116,9 +1117,10 @@ async def _step_raised(
     worker: Worker,
     e: Exception,
     undispatched: set[int],
-) -> None:
+) -> str | None:
     """Account for a step whose worker raised: not attempted (added to
-    `undispatched`, neither counted nor rated) or the agent's own failure.
+    `undispatched`, neither counted nor rated; None) or the agent's own
+    failure (its class, as counted).
 
     Called from inside the run loop's handler, so the log's traceback is the
     exception's own.
@@ -1137,7 +1139,7 @@ async def _step_raised(
         undispatched.add(step_index)
         logger.warning("task %s step %d (%s): not run — %s: %s", task_id, step_index, worker.name, not_run, e)
         await _emit(task_id, start, "error", f"{worker.name}: {not_run} — not charged, not rated")
-        return
+        return None
     # With its traceback: a revoked key / exhausted quota surfaces as a
     # provider exception several frames down — the traceback is the
     # only way to tell those apart without a debugger.
@@ -1163,6 +1165,7 @@ async def _step_raised(
     rule = _failure_class(e)
     failure_tracker.record_failure(step.agent_id, rule)
     await _emit(task_id, start, "error", f"{worker.name} failed ({rule})")
+    return rule
 
 
 async def _dispatch_step(
