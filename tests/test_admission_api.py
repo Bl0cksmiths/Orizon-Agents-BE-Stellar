@@ -579,3 +579,64 @@ def test_the_bind_probe_sets_the_owner_cooldown(admission_on):
     admission._last_started["agt_cool1"] = time.monotonic()
 
     assert admission.cooldown_remaining("agt_cool1") > 59
+
+
+# ── guards: listing-neutral, budget, documented ─────────────────
+
+
+def test_admission_never_changes_the_public_listing(client, hermetic_settings, monkeypatch):
+    # Admission affects routing only: every agent stays listed, byte for byte,
+    # whatever state the gate holds it in (WEEK1 "Rules for this week").
+    from app.services import registry_sync
+    from app.state import state
+
+    ids = ["agt_list1", "agt_list2", "agt_list3"]
+    for n, agent_id in enumerate(ids):
+        record = {
+            "id": agent_id,
+            "name": f"Listing {n}",
+            "skills": ["research"],
+            "price": 500_000,
+            "active": True,
+            "owner": Keypair.random().public_key,
+        }
+        state.add_agent(registry_sync._to_agent(record))
+    try:
+        before = client.get("/api/agents")
+        monkeypatch.setattr(hermetic_settings, "admission_enabled", True)
+        for agent_id, state_name in zip(ids, ("demoted", "bound", "probing"), strict=True):
+            admission._set_mirror(agent_id, state_name, time.time(), None)  # type: ignore[arg-type]
+        after = client.get("/api/agents")
+    finally:
+        for agent_id in ids:
+            state.agents.pop(agent_id, None)
+
+    assert before.status_code == after.status_code == 200
+    assert after.content == before.content
+    assert after.headers["X-Registry-Count"] == before.headers["X-Registry-Count"]
+    assert {a["id"] for a in after.json()} >= set(ids)
+
+
+def test_challenge_spends_the_admission_budget_not_bind(admission_on):
+    nonce, _ = external_binding.issue_admission_challenge("agt_budget1")
+
+    assert external_binding._purpose_of(external_binding.ADMISSION_SUBJECT) == "admission"
+    assert external_binding.CHALLENGE_BUDGETS["admission"] == 100
+    assert external_binding.MAX_CHALLENGES == 700
+    assert external_binding._challenges[("agt_budget1", external_binding.ADMISSION_SUBJECT)][0] == nonce
+
+
+def test_routes_are_in_openapi_with_error_envelopes(client):
+    paths = client.get("/openapi.json").json()["paths"]
+
+    challenge = paths["/api/agents/{agent_id}/admission/challenge"]["post"]["responses"]
+    probe = paths["/api/agents/{agent_id}/admission/probe"]["post"]
+    status = paths["/api/agents/{agent_id}/admission"]["get"]["responses"]
+
+    assert {"404", "503"} <= set(challenge)
+    assert {"401", "404", "409", "422", "429", "503"} <= set(probe["responses"])
+    assert "store_unavailable" in probe["responses"]["503"]["description"]
+    assert any("OperatorApiKey" in requirement for requirement in probe.get("security", []))
+    assert "503" in status
+    for code in ("401", "409", "429"):
+        assert probe["responses"][code]["content"]["application/json"]["schema"]["$ref"].endswith("ErrorEnvelope")
