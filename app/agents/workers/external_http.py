@@ -102,6 +102,7 @@ import json
 import logging
 import secrets
 import time
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -190,11 +191,38 @@ class ExternalDispatchError(RuntimeError):
     end, and execution_svc's per-step handler already catches it as such.
     """
 
-    def __init__(self, rule: str, message: str) -> None:
+    def __init__(self, rule: str, message: str, *, inner_rule: str | None = None) -> None:
         if rule not in DISPATCH_RULES:
             raise ValueError(f"unknown dispatch rule {rule!r}")
         super().__init__(message)
         self.rule = rule
+        # The finer reason inside an `invalid_response`: the contract's own
+        # rule (`external_contract.OUTPUT_RULES`), `not_json`, or
+        # `content_coding`. None for every other class. Read by the admission
+        # probe, which names the failing rule; the paid path ignores it.
+        self.inner_rule = inner_rule
+
+
+@dataclass(frozen=True)
+class ReplyMeta:
+    """What the last dispatch's answer looked like, without a byte of its body.
+
+    Kept on the worker (`last_reply`) for the admission probe, which reports
+    status, size and type per check. The paid path never reads it.
+    """
+
+    status: int
+    # Bytes as received; for a refused oversize reply, how far the count got.
+    size_bytes: int
+    # The operator's header, bounded: it is stored in a probe record.
+    content_type: str
+    # None: the reply carried no `dispatch_id`. True/False: it did, and it
+    # matched ours or did not.
+    echoed_dispatch_id: bool | None = None
+
+
+# How much of an operator's Content-Type header a ReplyMeta keeps.
+_CONTENT_TYPE_MAX = 128
 
 
 def _refusal_host(url: str) -> str:
@@ -388,6 +416,9 @@ class ExternalHttpWorker(Worker):
         self.name = name
         self.endpoint_url = endpoint_url
         self._client = client
+        # The answer to this worker's most recent dispatch, or None before one
+        # arrived. Safe as instance state: workers are built per resolution.
+        self.last_reply: ReplyMeta | None = None
 
     def build_envelope(
         self,
@@ -502,6 +533,7 @@ class ExternalHttpWorker(Worker):
         # Both reasons apply just as hard to the resolver half of the check,
         # which is why that one also runs per dispatch — inside the transport,
         # where it can pin what it checked. See `_PinnedAddressTransport`.
+        self.last_reply = None
         try:
             validate_endpoint_url(self.endpoint_url)
         except ExternalDispatchError as e:
@@ -662,6 +694,11 @@ class ExternalHttpWorker(Worker):
     ) -> dict[str, Any]:
         # `content=` not `json=`: these are the bytes the signature covers.
         async with client.stream("POST", self.endpoint_url, content=body, headers=headers) as resp:
+            self.last_reply = ReplyMeta(
+                status=resp.status_code,
+                size_bytes=0,
+                content_type=resp.headers.get("content-type", "")[:_CONTENT_TYPE_MAX],
+            )
             if resp.status_code // 100 != 2:
                 raise ExternalDispatchError(
                     "error_status", f"external dispatch {dispatch_id} to {self.id}: HTTP {resp.status_code}"
@@ -676,6 +713,7 @@ class ExternalHttpWorker(Worker):
                     "invalid_response",
                     f"external dispatch {dispatch_id} to {self.id}: response is {coding}-encoded "
                     "but the request accepted identity only",
+                    inner_rule="content_coding",
                 )
             total = 0
             chunks: list[bytes] = []
@@ -695,6 +733,7 @@ class ExternalHttpWorker(Worker):
             body_stream = resp.aiter_bytes() if resp.is_stream_consumed else resp.aiter_raw()
             async for chunk in body_stream:
                 total += len(chunk)
+                self.last_reply = replace(self.last_reply, size_bytes=total)
                 if total > MAX_RESPONSE_BYTES:
                     raise ExternalDispatchError(
                         "oversize_response",
@@ -708,7 +747,9 @@ class ExternalHttpWorker(Worker):
             data = json.loads(body)
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
             raise ExternalDispatchError(
-                "invalid_response", f"external dispatch {dispatch_id} to {self.id}: response was not valid JSON"
+                "invalid_response",
+                f"external dispatch {dispatch_id} to {self.id}: response was not valid JSON",
+                inner_rule="not_json",
             ) from e
         except RecursionError as e:
             # ~1 MiB of "[[[[..." is ~500k deep and blows CPython's recursive
@@ -717,8 +758,16 @@ class ExternalHttpWorker(Worker):
             # escapes as a RUN failure instead of a step failure, taking the
             # whole workflow (and everyone else's settlement) with it.
             raise ExternalDispatchError(
-                "invalid_response", f"external dispatch {dispatch_id} to {self.id}: response nesting too deep"
+                "invalid_response",
+                f"external dispatch {dispatch_id} to {self.id}: response nesting too deep",
+                inner_rule="not_json",
             ) from e
+
+        # Whether the operator echoed our dispatch id, read off the raw reply
+        # before the contract below drops every key it does not know. The
+        # admission probe holds an echo to match; a missing one is allowed.
+        if isinstance(data, dict) and "dispatch_id" in data and self.last_reply is not None:
+            self.last_reply = replace(self.last_reply, echoed_dispatch_id=data["dispatch_id"] == dispatch_id)
 
         # Everything past here is the operator's shape, not ours: allowlisted,
         # type-checked and clamped into a NEW dict by the contract, so no
@@ -728,7 +777,9 @@ class ExternalHttpWorker(Worker):
             output = parse_operator_output(data)
         except ExternalOutputError as e:
             raise ExternalDispatchError(
-                "invalid_response", f"external dispatch {dispatch_id} to {self.id}: {e} (rule: {e.rule})"
+                "invalid_response",
+                f"external dispatch {dispatch_id} to {self.id}: {e} (rule: {e.rule})",
+                inner_rule=e.rule,
             ) from e
 
         # Provenance is stamped by US, never claimed by the operator. The
