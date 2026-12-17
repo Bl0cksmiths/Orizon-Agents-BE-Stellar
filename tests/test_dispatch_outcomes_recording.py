@@ -218,7 +218,7 @@ def test_store_failure_never_fails_the_run(monkeypatch: pytest.MonkeyPatch, capl
         rows = _run(monkeypatch, "tsk_outcome_down", {"agt_a": _Local({"summary": "done"})}, built_in={"agt_a"})
 
     assert rows == []
-    assert state.tasks["tsk_outcome_down"].status == "done"
+    assert state.tasks["tsk_outcome_down"].status == "complete"
     assert any("dispatch outcome" in r.getMessage() for r in caplog.records)
 
 
@@ -230,7 +230,7 @@ def test_recording_never_raises_into_the_step(monkeypatch: pytest.MonkeyPatch) -
 
     _run(monkeypatch, "tsk_outcome_bug", {"agt_a": _Local({"summary": "done"})}, built_in={"agt_a"})
 
-    assert state.tasks["tsk_outcome_bug"].status == "done"
+    assert state.tasks["tsk_outcome_bug"].status == "complete"
 
 
 def test_writer_exits_when_idle(monkeypatch: pytest.MonkeyPatch) -> None:
