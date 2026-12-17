@@ -606,6 +606,8 @@ class ChainIngester:
             logger.info(
                 "chain ingest: stored %d new events of %s %s through ledger %d", added, w.kind, w.contract, last
             )
+            # Activity-driven, like every refresh: the agents these events name.
+            agent_metrics.request_refresh(dict.fromkeys(r.agent_id for r in rows if r.agent_id is not None))
         return True
 
     def _rpc_failed(self, key: str, label: str, e: Exception) -> None:
