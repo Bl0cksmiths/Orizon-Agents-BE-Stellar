@@ -567,3 +567,24 @@ def test_closing_the_store_stops_its_background_work_first(monkeypatch: pytest.M
     asyncio.run(body())
 
     assert agent_metrics._refresher is not None and agent_metrics._refresher.done()
+
+
+def test_a_failed_probe_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """S2-10 calls every listener once per probe, failed ones too (`ok=False`,
+    owner-changed and lost-CAS probes included). Only a pass says the agent was
+    seen: a failure writes nothing, moves nothing and starts no task."""
+    monkeypatch.setattr(agent_metrics.settings, "database_url", "")
+
+    async def body() -> dict[str, AgentMetrics]:
+        agent_metrics.note_seen("agt_probed", True, NOW)
+        await agent_metrics.drain_liveness()
+        agent_metrics.note_seen("agt_probed", False, NOW + 60)
+        agent_metrics.note_seen("agt_never_passed", False, NOW + 60)
+        assert agent_metrics._seen == {}
+        assert agent_metrics._liveness_writer is not None and agent_metrics._liveness_writer.done()
+        return await agent_metrics.get_many(["agt_probed", "agt_never_passed"])
+
+    got = asyncio.run(body())
+
+    assert set(got) == {"agt_probed"}
+    assert got["agt_probed"].last_seen_at == NOW
