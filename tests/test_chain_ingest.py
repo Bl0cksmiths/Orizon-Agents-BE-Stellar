@@ -704,13 +704,13 @@ def test_held_rows_go_on_the_first_tick_after_a_request(
     assert stored(spy.inner) == LATEST + 24
 
 
-def test_a_full_buffer_is_written_rather_than_stalling_the_cursor(
+def test_a_full_buffer_stops_the_cursor_while_idle(
     node: Node, make: Callable[..., ChainIngester], idle: Idle, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Thousands of events while idle (a burst of permissionless `authd`):
-    holding them would stall the cursor until somebody used the API, so a full
-    buffer is written. One write per 5,000 events bounds what a stranger can
-    make the database do."""
+    """A burst of events while idle (permissionless `authd` spam) must not wake
+    the database: a pass that does not fit is not taken, the cursor waits, and
+    the RPC, which keeps seven days, still has the events. The first tick after
+    a request takes and writes them."""
     monkeypatch.setattr(chain_ingest, "BUFFER_MAX_ROWS", 2)
     spy = SpyStore()
     ingester = make(spy)
@@ -720,12 +720,19 @@ def test_a_full_buffer_is_written_rather_than_stalling_the_cursor(
     node.events = [charged(ESCROW, LATEST + 5, tx=t) for t in range(1, 4)]
     node.advance(12)
 
-    tick(ingester)
+    tick(ingester, times=3)
 
     status = ingester.status()
+    assert spy.writes() == writes  # no database touch while idle
+    assert status.buffered == 0  # the pass that does not fit is not taken at all
+    assert status.contracts[0].last_ledger == LATEST  # so the cursor waits for it
+
+    idle.value = False  # somebody used the API
+    tick(ingester)
+
     assert spy.writes() == [*writes, "append_events"]
-    assert status.buffered == 0 and len(spy.inner.events) == 3
-    assert status.contracts[0].last_ledger == LATEST + 12
+    assert len(spy.inner.events) == 3
+    assert ingester.status().contracts[0].last_ledger == LATEST + 12
 
 
 def test_a_failed_write_while_idle_is_retried_at_most_hourly(
