@@ -402,3 +402,59 @@ def test_the_status_never_shows_the_endpoint(client, admission_on, agent_id):
 
     assert "s3cr3t" not in r.text
     assert "agent.example" not in r.text
+
+
+# ── bind and unbind reach the admission hooks ───────────────────
+
+
+def _bind(client, monkeypatch, agent_id: str, owner: Keypair):
+    async def _public(url: str) -> tuple[str, ...]:
+        return ("93.184.216.34",)
+
+    monkeypatch.setattr("app.routers.binding.resolve_and_check", _public)
+    minted = client.post(f"/api/agents/{agent_id}/bind/challenge", json={"endpoint_url": URL}).json()
+    return client.post(
+        f"/api/agents/{agent_id}/bind", json={"endpoint_url": URL, "signature": sign(owner, minted["message"])}
+    )
+
+
+def _unbind(client, agent_id: str, owner: Keypair):
+    minted = client.post(f"/api/agents/{agent_id}/unbind/challenge").json()
+    return client.request("DELETE", f"/api/agents/{agent_id}/bind", json={"signature": sign(owner, minted["message"])})
+
+
+def test_a_bind_creates_a_bound_row_and_an_unbind_takes_it_back(client, admission_on, monkeypatch, agent_id, owner):
+    owned_by(monkeypatch, owner.public_key)
+
+    assert _bind(client, monkeypatch, agent_id, owner).status_code == 200
+    row = asyncio.run(admission.get_admission_store().get(agent_id))
+    assert row is not None and row.state == "bound"
+    assert admission.state_of(agent_id) == "bound"
+
+    assert _unbind(client, agent_id, owner).status_code == 200
+    row = asyncio.run(admission.get_admission_store().get(agent_id))
+    assert row is not None and row.state == "registered"
+    assert admission.state_of(agent_id) == "registered"
+
+
+def test_bind_and_unbind_never_build_the_store_while_the_flag_is_off(client, monkeypatch, agent_id, owner):
+    owned_by(monkeypatch, owner.public_key)
+
+    assert _bind(client, monkeypatch, agent_id, owner).status_code == 200
+    assert _unbind(client, agent_id, owner).status_code == 200
+    assert client.get(f"/api/agents/{agent_id}/admission").status_code == 200
+
+    assert admission._store is None
+
+
+def test_an_admission_outage_never_fails_a_bind(client, admission_on, monkeypatch, agent_id, owner):
+    owned_by(monkeypatch, owner.public_key)
+
+    def _down() -> Any:
+        raise StoreUnavailable(admission.STORE_NAME, ConnectionRefusedError())
+
+    monkeypatch.setattr(admission, "get_admission_store", _down)
+
+    assert _bind(client, monkeypatch, agent_id, owner).status_code == 200
+    assert admission.state_of(agent_id) == "bound"
+    assert admission.routable_state(agent_id) is False
