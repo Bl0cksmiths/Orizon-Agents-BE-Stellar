@@ -1294,8 +1294,6 @@ async def _next_state(
     if checks.get("stellar_toml", {}).get("ok") is False:
         detail = "The stellar.toml no longer lists the owner."
         return "demoted", (_reason("stellar_toml_lost", detail, now),)
-    if checks.get("signed_probe", {}).get("rule") == "owner_changed":
-        return "demoted", (_reason("owner_changed", "The agent's owner changed since it was bound.", now),)
     earlier = await store.recent_probes(agent_id, limit=DEMOTE_AFTER_FAILURES - 1)
     if len(earlier) == DEMOTE_AFTER_FAILURES - 1 and not any(p.ok for p in earlier):
         detail = "Failed three admission probes in a row."
