@@ -190,6 +190,12 @@ POLICIES: tuple[RoutePolicy, ...] = (
     # and a DNS resolution of a caller's URL. Our frontend's cached handlers
     # read readiness on nobody's behalf, so only the ceiling holds them.
     _policy("readiness", {"GET"}, r"/api/agents/[^/]+/readiness", per_client=30, ceiling=600),
+    # The admission probe is two outbound POSTs, a GET and a toml fetch per
+    # call, and an owner-signed caller needs no key to reach it. Its challenge
+    # shares the budget. The status read is public and mostly served from
+    # memory, so it gets the readiness read's allowance.
+    _policy("admission", {"POST"}, r"/api/agents/[^/]+/admission/(probe|challenge)", per_client=6, ceiling=60),
+    _policy("admission_read", {"GET"}, r"/api/agents/[^/]+/admission", per_client=30, ceiling=600),
     _policy("endpoint_check", {"GET"}, r"/api/agents/bind/endpoint-check", per_client=30, ceiling=300),
 )
 
