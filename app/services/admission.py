@@ -27,10 +27,12 @@ rather than 500. Nothing here is touched while ADMISSION_ENABLED is off.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
 import math
+import secrets
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
@@ -38,9 +40,27 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any, Literal, NamedTuple, Protocol
 
+import httpx
+from stellar_sdk import Keypair
+
+from ..agents.workers.external_http import (
+    MAX_RESPONSE_BYTES,
+    ExternalDispatchError,
+    ExternalHttpWorker,
+    ReplyMeta,
+)
 from ..config import settings
 from . import binding_registry
 from .binding_store import get_binding_store
+from .dispatch_signing import (
+    DISPATCH_SIG_VERSION,
+    SIGNATURE_HEADER,
+    SIGNER_HEADER,
+    VERSION_HEADER,
+    dispatch_message,
+    dispatch_signer_address,
+    sign_dispatch,
+)
 from .pg_schema import create_schema
 from .store_errors import outage_boundary
 
@@ -879,3 +899,224 @@ def reset_all() -> None:
     _mirror_last_attempt = -math.inf
     _mirror_tasks.clear()
     _listeners.clear()
+
+
+# ── the probe's dispatch checks ─────────────────────────────────
+#
+# The probe goes through `ExternalHttpWorker` — the same envelope, signing,
+# SSRF pin, 1 MiB cap, identity-only encoding and no-redirect rule as a paid
+# step — so "passed admission" and "can be dispatched to" cannot disagree. A
+# separate HTTP client would drift from it.
+
+# OD-B8: the timed probe's deadline. The paid step keeps its 100 s; a probe is
+# a one-line answer, and the whole probe must fit Vercel's 120 s proxy limit.
+PROBE_DEADLINE_SECONDS = 30.0
+# D-14: the forged probe runs only after a passing signed probe, so the agent
+# is warm, and its answer is advisory; 10 s is ample and keeps the total down.
+FORGED_PROBE_DEADLINE_SECONDS = 10.0
+# What the probe asks. Tiny, because an agent that does not check signatures
+# will run the forged probe as real work on its operator's model bill.
+PROBE_INTENT = (
+    "Orizon admission probe. Answer with the documented operator response: "
+    "a JSON object with a non-empty string `summary`."
+)
+PROBE_RATIONALE = "Conformance check. No buyer, no payment."
+# OD-B2: whether refusing a forged signature is part of passing. Advisory in
+# Week 1, because reference agent v1 accepts unsigned dispatch until its
+# operator pins our signer; a gate from Week 4 (S2-42).
+SIGNATURE_CHECK_GATES = False
+
+# The dispatch failures that mean an answer DID arrive, so the signed probe
+# itself got through and the envelope check is what failed.
+_ENVELOPE_RULES = frozenset({"invalid_response"})
+# The checks whose `ok` decides a probe. `signature_enforced` joins them only
+# when SIGNATURE_CHECK_GATES is on.
+GATING_CHECKS: tuple[str, ...] = ("signed_probe", "envelope", "timeout_ms", "size_bytes", "stellar_toml")
+
+SendResult = tuple[dict[str, Any] | None, ReplyMeta | None, ExternalDispatchError | None, float]
+
+
+class ProbeTransport(Protocol):
+    """How a probe envelope reaches the agent. Push (HTTP POST) now; S2-40 adds pull."""
+
+    def worker_for(self, agent_id: str, endpoint_url: str) -> ExternalHttpWorker:
+        """The worker that builds the envelope (and, for push, sends it)."""
+        ...
+
+    async def send(
+        self,
+        worker: ExternalHttpWorker,
+        body: bytes,
+        headers: dict[str, str],
+        dispatch_id: str,
+        deadline_seconds: float,
+    ) -> SendResult:
+        """(parsed output or None, reply meta, the dispatch error or None, elapsed seconds)."""
+        ...
+
+
+class PushProbeTransport:
+    """The probe over the paid dispatch path itself: `ExternalHttpWorker._dispatch`.
+
+    `client` is for tests, which put a fake endpoint under the REAL pin
+    (`_PinnedAddressTransport` over `httpx.MockTransport`). Production passes
+    none, and the worker builds the pinned client a paid step gets.
+    """
+
+    def __init__(self, client: httpx.AsyncClient | None = None) -> None:
+        self._client = client
+
+    def worker_for(self, agent_id: str, endpoint_url: str) -> ExternalHttpWorker:
+        return ExternalHttpWorker(agent_id, f"external.{agent_id}", endpoint_url, client=self._client)
+
+    async def send(
+        self,
+        worker: ExternalHttpWorker,
+        body: bytes,
+        headers: dict[str, str],
+        dispatch_id: str,
+        deadline_seconds: float,
+    ) -> SendResult:
+        started = time.monotonic()
+        try:
+            output = await worker._dispatch(body, headers, dispatch_id, deadline_seconds=deadline_seconds)
+        except ExternalDispatchError as err:
+            return None, worker.last_reply, err, time.monotonic() - started
+        return output, worker.last_reply, None, time.monotonic() - started
+
+
+def _unsigned_checks() -> dict[str, Any]:
+    """Every dispatch check failed `platform_unsigned`: this deployment has no usable dispatch key.
+
+    Fail closed, and send nothing: an unsigned probe must never be recorded as
+    a passed signed one.
+    """
+    failed = {"ok": False, "rule": "platform_unsigned"}
+    return {
+        "signed_probe": {**failed, "status": None, "signed": False, "dispatch_id": None},
+        "envelope": {**failed, "content_type": None, "echoed_dispatch_id": None},
+        "timeout_ms": {**failed, "elapsed_ms": 0, "limit_ms": int(PROBE_DEADLINE_SECONDS * 1000)},
+        "size_bytes": {**failed, "bytes": None, "limit": MAX_RESPONSE_BYTES},
+        "signature_enforced": {"ok": None, "advisory": not SIGNATURE_CHECK_GATES, "status": None},
+    }
+
+
+def _envelope_check(
+    output: dict[str, Any] | None, meta: ReplyMeta | None, err: ExternalDispatchError | None
+) -> dict[str, Any]:
+    """Whether the reply was the documented operator response.
+
+    `ok` is None — not judged — when no reply body arrived at all (the signed
+    probe already names why). An `invalid_response` names the contract's own
+    finer rule (`not_json`, `content_coding`, `summary_missing`, …). A reply
+    that echoed a `dispatch_id` must echo ours; one that echoed none passes,
+    because reference agent v1 does not echo it.
+    """
+    check: dict[str, Any] = {
+        "ok": None,
+        "rule": None,
+        "content_type": meta.content_type if meta else None,
+        "echoed_dispatch_id": meta.echoed_dispatch_id if meta else None,
+    }
+    if err is not None:
+        if err.rule in _ENVELOPE_RULES:
+            check.update(ok=False, rule=err.inner_rule or err.rule)
+        return check
+    if output is None:  # pragma: no cover — a dispatch returns output or raises
+        return check
+    if check["echoed_dispatch_id"] is False:
+        check.update(ok=False, rule="dispatch_id_mismatch")
+        return check
+    check["ok"] = True
+    return check
+
+
+async def _forged_signature_check(
+    worker: ExternalHttpWorker, endpoint_url: str, transport: ProbeTransport
+) -> dict[str, Any]:
+    """Send the probe again, signed by a random key while naming our real signer (D-14).
+
+    A 401 or 403 means the agent verified the signature: `ok` True. Any
+    answer it accepted (2xx, even a malformed one) means it took a forgery:
+    `ok` False. A 5xx, a 429, a timeout or a dead connection proves neither:
+    `ok` None. Advisory while SIGNATURE_CHECK_GATES is off (OD-B2).
+    """
+    dispatch_id = secrets.token_hex(8)
+    body = worker.build_envelope(
+        PROBE_INTENT,
+        PROBE_RATIONALE,
+        {},
+        dispatch_id=dispatch_id,
+        deadline_seconds=FORGED_PROBE_DEADLINE_SECONDS,
+        probe=True,
+    )
+    forged = Keypair.random().sign_message(dispatch_message(endpoint_url, body))
+    headers = {
+        **worker.base_headers(dispatch_id),
+        SIGNATURE_HEADER: base64.b64encode(forged).decode("ascii"),
+        VERSION_HEADER: DISPATCH_SIG_VERSION,
+        SIGNER_HEADER: dispatch_signer_address() or "",
+    }
+    _output, meta, err, _elapsed = await transport.send(
+        worker, body, headers, dispatch_id, FORGED_PROBE_DEADLINE_SECONDS
+    )
+    status = meta.status if meta else None
+    ok: bool | None
+    if err is None or err.rule in {"invalid_response", "oversize_response"}:
+        ok = False
+    elif err.rule == "error_status" and status in (401, 403):
+        ok = True
+    else:
+        ok = None
+    return {"ok": ok, "advisory": not SIGNATURE_CHECK_GATES, "status": status}
+
+
+async def _dispatch_checks(agent_id: str, endpoint_url: str, transport: ProbeTransport) -> dict[str, Any]:
+    """The signed probe, then (only if it got through) the forged one. Never raises for an agent's failure.
+
+    Returns the `signed_probe`, `envelope`, `timeout_ms`, `size_bytes` and
+    `signature_enforced` checks: rules, statuses, sizes and ids — never a URL,
+    a header value of ours or a byte of the reply.
+    """
+    worker = transport.worker_for(agent_id, endpoint_url)
+    dispatch_id = secrets.token_hex(8)
+    body = worker.build_envelope(
+        PROBE_INTENT,
+        PROBE_RATIONALE,
+        {},
+        dispatch_id=dispatch_id,
+        deadline_seconds=PROBE_DEADLINE_SECONDS,
+        probe=True,
+    )
+    signature = sign_dispatch(endpoint_url, body)
+    if not signature:
+        return _unsigned_checks()
+    headers = {**worker.base_headers(dispatch_id), **signature}
+    output, meta, err, elapsed = await transport.send(worker, body, headers, dispatch_id, PROBE_DEADLINE_SECONDS)
+    rule = err.rule if err else None
+    answered = rule is None or rule in _ENVELOPE_RULES
+    checks: dict[str, Any] = {
+        "signed_probe": {
+            "ok": answered,
+            "rule": None if answered else rule,
+            "status": meta.status if meta else None,
+            "signed": True,
+            "dispatch_id": dispatch_id,
+        },
+        "envelope": _envelope_check(output, meta, err),
+        "timeout_ms": {
+            "ok": rule != "response_timeout",
+            "elapsed_ms": round(elapsed * 1000),
+            "limit_ms": int(PROBE_DEADLINE_SECONDS * 1000),
+        },
+        "size_bytes": {
+            "ok": rule != "oversize_response",
+            "bytes": meta.size_bytes if meta else None,
+            "limit": MAX_RESPONSE_BYTES,
+        },
+    }
+    if answered:
+        checks["signature_enforced"] = await _forged_signature_check(worker, endpoint_url, transport)
+    else:
+        checks["signature_enforced"] = {"ok": None, "advisory": not SIGNATURE_CHECK_GATES, "status": None}
+    return checks
