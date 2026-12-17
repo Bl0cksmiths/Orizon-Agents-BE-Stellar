@@ -63,6 +63,20 @@ _DISPUTES_IN_MEMORY = {
 # The registry mirror's status is whatever passes this process has run, which
 # the lifespan's loop and every earlier test decide; pinned so the exact
 # payloads below do not depend on test order.
+# The chain ingester as it ships (S2-12): off, so nothing is followed; the
+# store is the in-memory fallback, which cannot be out of reach.
+_INGEST_OFF = {
+    "enabled": False,
+    "running": False,
+    "last_tick_at": None,
+    "buffered": 0,
+    "store": "memory",
+    "available": True,
+    "unavailable_since": None,
+    "cause": None,
+    "contracts": [],
+}
+
 _REGISTRY_SYNCED = {"synced": True, "syncing": False, "agents": 12, "last_full_sync_at": 1_790_000_000.0}
 
 
@@ -134,6 +148,8 @@ def test_readiness_ready_without_signing_key(client, monkeypatch):
             "idle_pause_seconds": 600.0,
             "pausing_cells": ["adoption", "overview"],
         },
+        # From memory, never a database read: off as it ships.
+        "ingest": _INGEST_OFF,
         # No Claude or jev key in the hermetic suite (app/llm/testing.py).
         "orchestrator": offline_readiness(),
     }
@@ -179,6 +195,8 @@ def test_readiness_reports_a_floor_that_locks_newcomers_out_and_stays_ready(clie
             "idle_pause_seconds": 600.0,
             "pausing_cells": ["adoption", "overview"],
         },
+        # From memory, never a database read: off as it ships.
+        "ingest": _INGEST_OFF,
         # No Claude or jev key in the hermetic suite (app/llm/testing.py).
         "orchestrator": offline_readiness(),
     }
