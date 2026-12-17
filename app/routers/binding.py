@@ -417,6 +417,9 @@ async def bind(
     # A no-op while ADMISSION_ENABLED is off, and it never raises: the binding
     # is stored, and an admission outage must not turn that into a 503.
     await admission.on_bound(agent_id, record.endpoint_url)
+    # And probe it in the background (OD-B9): the bind answers now, the
+    # verdict lands in the agent's admission status. A no-op while off.
+    admission.auto_probe(agent_id)
     replaced = record.previous_endpoint_url is not None
     # The accept path is the one place the full URL is logged — it is now
     # operator-declared configuration, not attacker-controlled text. `replaced`
