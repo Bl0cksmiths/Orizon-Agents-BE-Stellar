@@ -27,7 +27,7 @@ import contextlib
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from stellar_sdk import Address, scval
@@ -243,6 +243,23 @@ AHEAD_TOLERANCE_LEDGERS = 720
 # out of the RPC's seven-day window and come back as a false gap.
 IDLE_CHECKPOINT_LEDGERS = 51_840
 
+# While the API is idle (activity.idle), new rows are HELD in memory rather
+# than written, so an event nobody is waiting for — a stranger's permissionless
+# `authorize`, the hourly v3 release job — does not wake a serverless Postgres.
+# They are written on the first tick after a meaningful request, or once the
+# oldest has been held an hour (CANON §0's floor), or when this many are held.
+# The RPC keeps 120,960 ledgers (seven days), so an hour's delay loses nothing.
+BUFFER_MAX_ROWS = 5_000
+IDLE_FLUSH_SECONDS = 3_600.0
+# A store that failed while the API is idle is not tried again for an hour:
+# a retry every tick would be exactly the sub-hour timer that keeps it awake.
+IDLE_RETRY_SECONDS = 3_600.0
+# At shutdown, a cursor this far (about a day) past its stored position is
+# stored, with anything held, so a long sleep after it is less likely to
+# outrun the retention window. Anything less is re-read at the next boot.
+SHUTDOWN_CHECKPOINT_LEDGERS = 17_280
+SHUTDOWN_CHECKPOINT_TIMEOUT_SECONDS = 10.0
+
 # The node's answer to a cursor or startLedger outside its range, on either
 # side: "startLedger must be within the ledger range: <oldest> - <latest>".
 _RANGE_REFUSED = -32600
@@ -287,6 +304,8 @@ class _Cursor:
     gap: tuple[int, int] | None = None  # (read through, resumed at) when retention was outrun
     lag_ledgers: int | None = None
     last_event_at: float | None = None
+    held: list[ChainEventRow] = field(default_factory=list)  # read, not yet stored
+    held_since: float | None = None  # monotonic, when the oldest held row was read
 
 
 @dataclass(frozen=True)
@@ -338,6 +357,7 @@ class ChainIngester:
         self._loaded = False
         self._failing: dict[str, int] = {}
         self._store_failing = False
+        self._store_failed_at: float | None = None
         self.last_tick_at: float | None = None
 
     def _db(self) -> MetricsStore:
@@ -356,11 +376,14 @@ class ChainIngester:
             if self._clock() - started >= TICK_BUDGET_SECONDS:
                 break
             await self._ingest(self._cursor(watched), health, started)
+        await self._write_due()
 
     async def _load(self) -> bool:
         """Read the stored cursors once; until that succeeds nothing is read."""
         if self._loaded:
             return True
+        if not self._may_touch_store():
+            return False
         try:
             self._stored = await self._db().load_cursors()
         except Exception as e:
@@ -488,14 +511,82 @@ class ChainIngester:
         return start
 
     async def _take(self, cur: _Cursor, rows: list[ChainEventRow], token: str, last: int) -> None:
-        """Store what a pass found and move the cursor; with nothing found, move it in memory."""
+        """Hold what a pass found and move the cursor in memory; `_write_due` stores it.
+
+        A full buffer is written first rather than left to stall the cursor
+        until somebody uses the API; if that write fails too, nothing more is
+        taken and the cursor waits, so memory stays bounded.
+        """
         if rows:
-            if not await self._write(cur, rows, token, last):
-                return  # the cursor stays, and the next tick reads the same events
+            if self._held() + len(rows) > BUFFER_MAX_ROWS and not await self._write_all():
+                return
+            if not cur.held:
+                cur.held_since = self._clock()
+            cur.held.extend(rows)
             cur.last_event_at = max(r.at for r in rows)
         cur.last_ledger, cur.paging_token = last, token
-        if not rows and cur.baseline is not None and last - cur.baseline >= IDLE_CHECKPOINT_LEDGERS:
-            await self._write(cur, [], token, last)
+
+    def _held(self) -> int:
+        return sum(len(cur.held) for cur in self._cursors.values())
+
+    def _due(self, cur: _Cursor, *, idle: bool, now: float) -> bool:
+        """Whether `cur` has rows to write now, or a checkpoint."""
+        if cur.last_ledger is None or cur.paging_token is None:
+            return False
+        if cur.held and (not idle or self._held() >= BUFFER_MAX_ROWS):
+            return True
+        if cur.held and cur.held_since is not None and now - cur.held_since >= IDLE_FLUSH_SECONDS:
+            return True
+        return cur.baseline is not None and cur.last_ledger - cur.baseline >= IDLE_CHECKPOINT_LEDGERS
+
+    async def _write_due(self) -> None:
+        """Write what is due. Once the database is being woken, everything held goes with it."""
+        idle, now = self._idle(), self._clock()
+        due = [cur for cur in self._cursors.values() if self._due(cur, idle=idle, now=now)]
+        if not due or not self._may_touch_store():
+            return
+        if any(cur.held for cur in due):
+            due += [cur for cur in self._cursors.values() if cur.held and cur not in due]
+        for cur in due:
+            if not await self._flush(cur):
+                return
+
+    async def _write_all(self) -> bool:
+        """Write everything held; whether it all landed."""
+        if not self._may_touch_store():
+            return False
+        for cur in self._cursors.values():
+            if cur.held and not await self._flush(cur):
+                return False
+        return True
+
+    async def _flush(self, cur: _Cursor) -> bool:
+        """`cur`'s held rows with its cursor, in one transaction; never a cursor past a held row."""
+        if cur.last_ledger is None or cur.paging_token is None:
+            return True
+        if not await self._write(cur, cur.held, cur.paging_token, cur.last_ledger):
+            return False
+        cur.held = []
+        cur.held_since = None
+        return True
+
+    async def checkpoint(self) -> None:
+        """At shutdown: store each cursor a day or more past its stored position, with what it holds.
+
+        Below that nothing is written: what is held is read again from the
+        stored cursor at the next boot.
+        """
+        for cur in self._cursors.values():
+            if cur.last_ledger is None or cur.baseline is None:
+                continue
+            if cur.last_ledger - cur.baseline >= SHUTDOWN_CHECKPOINT_LEDGERS:
+                await self._flush(cur)
+
+    def _may_touch_store(self) -> bool:
+        """After a failure, wait for a request or an hour before touching the store again."""
+        if self._store_failed_at is None or not self._idle():
+            return True
+        return self._clock() - self._store_failed_at >= IDLE_RETRY_SECONDS
 
     async def _write(self, cur: _Cursor, rows: list[ChainEventRow], token: str, last: int) -> bool:
         """Rows and the cursor in one transaction (or the cursor alone); whether it landed."""
@@ -537,6 +628,7 @@ class ChainIngester:
             logger.info("chain ingest: %s answers again after %d failed reads", label, count)
 
     def _store_failed(self, e: Exception, what: str) -> None:
+        self._store_failed_at = self._clock()
         if not self._store_failing:
             logger.warning(
                 "chain ingest: could not %s (%s); nothing is lost — the rpc keeps the events and the cursor "
@@ -550,6 +642,7 @@ class ChainIngester:
         if self._store_failing:
             logger.info("chain ingest: the metrics store answers again")
         self._store_failing = False
+        self._store_failed_at = None
 
     def status(self, *, enabled: bool | None = None, running: bool = False) -> IngestStatus:
         """This ingester's position, from memory; `enabled` defaults to the setting."""
@@ -562,7 +655,7 @@ class ChainIngester:
                 lag_ledgers=cur.lag_ledgers if cur else None,
                 gap=cur.gap if cur else None,
                 last_event_at=cur.last_event_at if cur else None,
-                buffered=0,
+                buffered=len(cur.held) if cur else 0,
             )
             for w in watched_contracts()
             for cur in (self._cursors.get(w.contract),)
@@ -613,13 +706,18 @@ def start() -> bool:
 
 
 async def stop() -> None:
-    """Stop the loop; safe when it never started."""
+    """Stop the loop and take the shutdown checkpoint; safe when it never started."""
     global _task
     task, _task = _task, None
     if task is not None and not task.done():
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+    if _ingester is not None:
+        try:
+            await asyncio.wait_for(_ingester.checkpoint(), timeout=SHUTDOWN_CHECKPOINT_TIMEOUT_SECONDS)
+        except Exception as e:
+            logger.warning("chain ingest: no shutdown checkpoint (%s); the next boot re-reads", type(e).__name__)
 
 
 def status() -> IngestStatus:
