@@ -242,9 +242,10 @@ def _tx_hash(event: EventInfo) -> str | None:
     The node names it on every event and stellar-sdk declares it REQUIRED
     (`transaction_hash: str = Field(alias="txHash")`, no default, not
     optional), so an event that reaches this function has one: a page whose
-    events omit `txHash` — or send null — fails `GetEventsResponse` validation
-    inside `get_events`, and `_scan_sync` reports that as an unreadable page
-    rather than as entries. Absence therefore never arrives here.
+    events omit `txHash` — or send null — fails validation inside
+    `sc.get_events_page`, which relaxes only the success flag RPC 30 dropped,
+    and `_scan_sync` reports that as an unreadable page rather than as entries.
+    Absence therefore never arrives here.
 
     What the SDK does NOT check is that the string is a hash. Its validation is
     `str` and nothing more, so `""` or a truncated id passes it intact. That is
@@ -376,11 +377,14 @@ def _scan_sync(escrow_id: str, agent_id: str) -> _Scan:
     `_server()` is reused rather than a fresh SorobanServer: it carries the
     read timeout profile (5 s, no retry) that bounds this walk, and stellar-sdk
     already sends a User-Agent, which the public RPC answers 403 without.
+    Every page, the probe included, is read through `sc.get_events_page` on
+    that same server: the SDK's own `get_events` fails validation on any page
+    holding an event since RPC 30 stopped sending `inSuccessfulContractCall`.
     """
     server = sc._server()
     filters = [_event_filter(escrow_id, agent_id)]
     latest = server.get_latest_ledger().sequence
-    probe = server.get_events(start_ledger=latest, filters=filters, limit=1)
+    probe = sc.get_events_page(start_ledger=latest, filters=filters, limit=1)
 
     charges: list[_Charge] = []
     scanned = 0
@@ -395,7 +399,7 @@ def _scan_sync(escrow_id: str, agent_id: str) -> _Scan:
             break
         end = min(cursor + LEDGERS_PER_PAGE, latest + 1)
         try:
-            page = server.get_events(start_ledger=cursor, end_ledger=end, filters=filters, limit=PAGE_EVENT_LIMIT)
+            page = sc.get_events_page(start_ledger=cursor, end_ledger=end, filters=filters, limit=PAGE_EVENT_LIMIT)
         except Exception as e:
             # The FIRST page failing means nothing was scanned at all, which is
             # an `unavailable`, not a zero — let the caller say so. A later one
