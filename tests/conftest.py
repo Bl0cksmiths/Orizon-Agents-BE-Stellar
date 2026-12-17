@@ -61,6 +61,10 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch):
     # 1.02 registry-sync loop (started by lifespan, which every TestClient
     # runs) fire real testnet RPC from inside the hermetic suite.
     monkeypatch.setattr(settings, "stellar_agent_registry", "")
+    # The admission gate (S2-10) is off unless a test turns it on: with it on,
+    # bind and unbind write admission rows and boot loads the mirror, which a
+    # .env that happened to set ADMISSION_ENABLED would do inside every test.
+    monkeypatch.setattr(settings, "admission_enabled", False)
     return settings
 
 
