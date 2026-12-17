@@ -569,7 +569,9 @@ def test_a_failing_bind_probe_is_logged_and_swallowed(client, admission_on, monk
         _settle(client)
 
     assert f"admission: bind probe skipped agent_id={agent_id} reason=NotBound" in caplog.text
-    assert "s3cr3t" not in caplog.text
+    # The bind route logs the accepted URL on purpose (ADR 0003); admission never does.
+    ours = [r.getMessage() for r in caplog.records if r.name.startswith("app.services.admission")]
+    assert ours and not any("s3cr3t" in line for line in ours)
 
 
 def test_the_bind_probe_sets_the_owner_cooldown(admission_on):
