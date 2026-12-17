@@ -35,6 +35,7 @@ from .origin_lock import readiness as origin_lock_readiness
 from .pdax.client import aclose_pdax_client
 from .rate_limit import RouteRateLimitMiddleware
 from .routers import (
+    admission,
     agents,
     binding,
     disputes,
@@ -698,6 +699,7 @@ app.include_router(agents.router, prefix="/api", responses=_ERROR_RESPONSES)
 # Before agents.router would also work, but the binding paths are deliberately
 # shaped so they cannot collide with GET /agents/{agent_id} at any position.
 app.include_router(binding.router, prefix="/api", responses=_ERROR_RESPONSES)
+app.include_router(admission.router, prefix="/api", responses=_ERROR_RESPONSES)
 app.include_router(orchestrator.router, prefix="/api", responses=_ERROR_RESPONSES)
 app.include_router(tasks.router, prefix="/api", responses=_ERROR_RESPONSES)
 # After tasks.router, which owns the other `/tasks/{task_id}/...` reads. Order
