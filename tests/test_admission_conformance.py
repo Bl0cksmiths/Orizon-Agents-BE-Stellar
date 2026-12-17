@@ -394,3 +394,509 @@ def test_the_dispatch_checks_log_nothing_that_names_the_endpoint(platform_key, c
 
     assert SECRET not in caplog.text
     assert "/run" not in caplog.text
+
+
+# ── the probe's verdicts and their records (run_probe) ──────────
+#
+# The state rules, per OD-B13: three failed probes in a row demote only an
+# agent that was routable (canary/admitted). From `bound`, a failure returns to
+# `bound` and retries are limited by the 60 s cooldown. Sequence per OD-B8 and
+# D-15: an un-judged warm-up GET, the timed dispatch, then the toml fetch,
+# under one 100 s deadline.
+
+OWNER = Keypair.random().public_key
+NEW_OWNER = Keypair.random().public_key
+
+
+class Probed:
+    """One bound fake agent with a scripted POST, GET and stellar.toml, and every call in order."""
+
+    def __init__(self, monkeypatch, post: Handler = _good, get: Handler | None = None) -> None:
+        self.events: list[str] = []
+        self.post = post
+        self.get = get or (lambda _r: httpx.Response(200, json={"status": "ok"}))
+        self.toml: dict[str, Any] = {"ok": True, "rule": None}
+        self.owner = OWNER
+        self.endpoint = Endpoint(self._answer)
+        monkeypatch.setattr(admission.external_binding, "resolve_owner", self._resolve_owner)
+        monkeypatch.setattr(admission.stellar_toml, "verify_owner_listed", self._verify)
+
+    async def _answer(self, request: httpx.Request) -> httpx.Response:
+        self.events.append(request.method)
+        answer = (self.get if request.method == "GET" else self.post)(request)
+        if isinstance(answer, Awaitable):
+            answer = await answer
+        return answer
+
+    async def _resolve_owner(self, agent_id: str) -> str | None:
+        return self.owner
+
+    async def _verify(self, endpoint_url: str, owner: str) -> dict[str, Any]:
+        self.events.append("toml")
+        assert endpoint_url == URL and owner == self.owner
+        return dict(self.toml)
+
+    def transport(self) -> admission.PushProbeTransport:
+        client = httpx.AsyncClient(
+            transport=eh._PinnedAddressTransport(httpx.MockTransport(self.endpoint)), follow_redirects=False
+        )
+        warmup = eh._PinnedAddressTransport(httpx.MockTransport(self.endpoint))
+        return admission.PushProbeTransport(client=client, warmup=warmup)
+
+    async def probe(self, trigger: admission.ProbeTrigger = "owner") -> tuple[admission.ProbeRecord, str]:
+        return await admission.run_probe(AGENT, trigger=trigger, transport=self.transport())
+
+
+@pytest.fixture
+def gate(hermetic_settings, monkeypatch, platform_key):
+    """The flag on, a dispatch key, no cooldown, and a fresh binding store holding AGENT -> URL."""
+    from app.services.binding_store import close_binding_store, get_binding_store
+
+    monkeypatch.setattr(hermetic_settings, "admission_enabled", True)
+    monkeypatch.setattr(admission, "PROBE_COOLDOWN_SECONDS", 0.0)
+    asyncio.run(close_binding_store())
+    asyncio.run(get_binding_store().put(AGENT, URL, OWNER))
+    yield hermetic_settings
+    asyncio.run(close_binding_store())
+
+
+def _row(agent_id: str = AGENT) -> admission.AdmissionRecord | None:
+    return asyncio.run(admission.get_admission_store().get(agent_id))
+
+
+def _failing(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(503)
+
+
+def test_a_passing_probe_moves_bound_to_canary_and_records_it(gate, monkeypatch):
+    agent = Probed(monkeypatch, post=_verifies_ours)
+
+    record, state = asyncio.run(agent.probe())
+
+    assert state == "canary"
+    assert record.ok is True
+    assert record.id is not None
+    for name in admission.GATING_CHECKS:
+        assert record.checks[name]["ok"] is True, name
+    assert record.checks["signature_enforced"]["ok"] is True
+    assert record.checks["meta"]["trigger"] == "owner"
+    row = _row()
+    assert row is not None
+    assert (row.state, row.last_probe_ok) == ("canary", True)
+    assert row.endpoint_sha256 == admission.endpoint_digest(URL)
+    assert admission.state_of(AGENT) == "canary"
+    assert admission.routable_state(AGENT) is True
+    stored = asyncio.run(admission.get_admission_store().recent_probes(AGENT))
+    assert [p.id for p in stored] == [record.id]
+
+
+def test_the_advisory_signature_check_does_not_decide_the_verdict(gate, monkeypatch):
+    # Reference agent v1 accepts a forged signature until its operator pins ours.
+    record, state = asyncio.run(Probed(monkeypatch, post=_good).probe())
+
+    assert record.checks["signature_enforced"]["ok"] is False
+    assert (record.ok, state) == (True, "canary")
+
+
+def test_a_failed_probe_from_bound_returns_to_bound(gate, monkeypatch):
+    record, state = asyncio.run(Probed(monkeypatch, post=_failing).probe())
+
+    assert record.ok is False
+    assert state == "bound"
+    row = _row()
+    assert row is not None and row.state == "bound" and row.last_probe_ok is False
+    assert admission.routable_state(AGENT) is False
+
+
+def test_three_failed_probes_from_bound_never_demote(gate, monkeypatch):
+    # OD-B13: an operator still setting up is not locked out for 24 h.
+    agent = Probed(monkeypatch, post=_failing)
+
+    states = [asyncio.run(agent.probe())[1] for _ in range(4)]
+
+    assert states == ["bound"] * 4
+    row = _row()
+    assert row is not None and row.last_demoted_at is None
+
+
+def test_three_failed_probes_in_a_row_demote_a_canary_agent(gate, monkeypatch):
+    agent = Probed(monkeypatch)
+    assert asyncio.run(agent.probe())[1] == "canary"
+    agent.post = _failing
+
+    states = [asyncio.run(agent.probe())[1] for _ in range(3)]
+
+    assert states == ["canary", "canary", "demoted"]
+    row = _row()
+    assert row is not None and row.last_demoted_at is not None
+    assert row.reasons[-1]["code"] == "probe_failed_three_times"
+    assert admission.routable_state(AGENT) is False
+
+
+def test_a_pass_breaks_the_failure_streak(gate, monkeypatch):
+    agent = Probed(monkeypatch)
+    asyncio.run(agent.probe())
+    for post in (_failing, _failing, _good, _failing, _failing):
+        agent.post = post
+        assert asyncio.run(agent.probe())[1] == "canary"
+
+
+def test_lost_toml_demotes_an_admitted_agent_at_once(gate, monkeypatch):
+    agent = Probed(monkeypatch)
+    asyncio.run(agent.probe())
+    store = admission.get_admission_store()
+    assert asyncio.run(store.transition(AGENT, "canary", "admitted", now=1.0))
+    agent.toml = {"ok": False, "rule": "owner_not_listed"}
+
+    record, state = asyncio.run(agent.probe())
+
+    assert record.ok is False
+    assert record.checks["stellar_toml"] == {"ok": False, "rule": "owner_not_listed"}
+    assert state == "demoted"
+    row = _row()
+    assert row is not None
+    assert row.reasons[-1]["code"] == "stellar_toml_lost"
+    assert row.last_demoted_at is not None
+
+
+def test_a_failed_reprobe_of_a_demoted_agent_stays_demoted(gate, monkeypatch):
+    agent = Probed(monkeypatch)
+    asyncio.run(agent.probe())
+    agent.toml = {"ok": False, "rule": "toml_not_found"}
+    assert asyncio.run(agent.probe())[1] == "demoted"
+
+    record, state = asyncio.run(agent.probe(trigger="reprobe"))
+
+    assert (record.ok, state) == (False, "demoted")
+
+
+def test_a_passing_reprobe_of_a_demoted_agent_returns_to_canary(gate, monkeypatch):
+    agent = Probed(monkeypatch)
+    asyncio.run(agent.probe())
+    agent.toml = {"ok": False, "rule": "toml_not_found"}
+    asyncio.run(agent.probe())
+    agent.toml = {"ok": True, "rule": None}
+
+    assert asyncio.run(agent.probe(trigger="reprobe"))[1] == "canary"
+
+
+def test_owner_changed_since_bind_fails_without_dispatching(gate, monkeypatch):
+    agent = Probed(monkeypatch)
+    agent.owner = NEW_OWNER
+
+    record, state = asyncio.run(agent.probe())
+
+    assert agent.events == []
+    assert record.ok is False
+    assert record.checks["signed_probe"]["rule"] == "owner_changed"
+    assert state == "bound"
+
+
+def test_the_platform_without_a_key_never_passes_a_probe(gate, monkeypatch):
+    gate.orizon_dispatch_signing_key = ""
+    agent = Probed(monkeypatch)
+
+    record, state = asyncio.run(agent.probe())
+
+    assert "POST" not in agent.events
+    assert record.ok is False
+    assert record.checks["signed_probe"]["rule"] == "platform_unsigned"
+    assert state == "bound"
+
+
+def test_a_registered_row_with_a_binding_is_probed(gate, monkeypatch):
+    # The bind hook can fail and leave the row behind; the binding store is the truth.
+    asyncio.run(admission.get_admission_store().ensure(AGENT, "registered", 1.0))
+
+    assert asyncio.run(Probed(monkeypatch).probe())[1] == "canary"
+
+
+# ── sequence and deadlines (OD-B8, D-15) ────────────────────────
+
+
+def test_the_warm_up_get_runs_first_and_toml_after_the_dispatch(gate, monkeypatch):
+    agent = Probed(monkeypatch)
+
+    record, _state = asyncio.run(agent.probe())
+
+    assert agent.events == ["GET", "POST", "POST", "toml"]
+    assert record.checks["meta"]["warmup_status"] == 200
+
+
+@pytest.mark.parametrize("status", [404, 405, 500])
+def test_the_warm_up_answer_is_never_judged(gate, monkeypatch, status):
+    agent = Probed(monkeypatch, get=lambda _r: httpx.Response(status))
+
+    record, state = asyncio.run(agent.probe())
+
+    assert (record.ok, state) == (True, "canary")
+    assert record.checks["meta"]["warmup_status"] == status
+
+
+def test_a_warm_up_that_hangs_is_cut_off_and_the_probe_goes_on(gate, monkeypatch):
+    monkeypatch.setattr(admission, "WARMUP_DEADLINE_SECONDS", 0.2)
+
+    async def _hang(_request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(5)
+        return httpx.Response(200)
+
+    agent = Probed(monkeypatch, get=_hang)
+    record, state = asyncio.run(agent.probe())
+
+    assert state == "canary"
+    assert record.checks["meta"]["warmup_status"] is None
+
+
+def test_the_whole_probe_is_bounded_by_one_deadline(gate, monkeypatch):
+    monkeypatch.setattr(admission, "PROBE_TOTAL_SECONDS", 0.3)
+
+    async def _slow(_request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(5)
+        return httpx.Response(200, json={"summary": "late"})
+
+    heard: list[tuple[str, bool, float]] = []
+    admission.on_probe_done(lambda *args: heard.append(args))
+    agent = Probed(monkeypatch, post=_slow)
+
+    record, state = asyncio.run(agent.probe())
+
+    assert record.ok is False
+    assert record.checks["meta"]["rule"] == "probe_deadline"
+    assert "toml" not in agent.events
+    # Recorded, and out of `probing`: a timed-out probe never strands the row.
+    assert state == "bound"
+    assert _row() is not None and _row().state == "bound"  # type: ignore[union-attr]
+    assert heard == [(AGENT, False, record.at)]
+
+
+def test_the_total_deadline_fits_the_vercel_proxy_limit():
+    assert admission.PROBE_TOTAL_SECONDS == 100.0
+    assert admission.WARMUP_DEADLINE_SECONDS + admission.PROBE_DEADLINE_SECONDS < admission.PROBE_TOTAL_SECONDS
+    assert admission.PROBE_TOTAL_SECONDS < 120
+
+
+# ── concurrency, cooldown and stale rows ────────────────────────
+
+
+def test_cooldown_refuses_a_second_owner_probe_within_60s(gate, monkeypatch):
+    monkeypatch.setattr(admission, "PROBE_COOLDOWN_SECONDS", 60.0)
+    agent = Probed(monkeypatch)
+    asyncio.run(agent.probe())
+
+    for trigger in ("owner", "operator"):
+        with pytest.raises(admission.ProbeCooldown) as refused:
+            asyncio.run(agent.probe(trigger=trigger))  # type: ignore[arg-type]
+        assert 0 < refused.value.retry_after <= 60
+    # S2-11's lazy re-probe keeps its own clock.
+    assert asyncio.run(agent.probe(trigger="reprobe"))[0].ok is True
+
+
+def test_the_bind_probe_sets_the_cooldown(gate, monkeypatch):
+    monkeypatch.setattr(admission, "PROBE_COOLDOWN_SECONDS", 60.0)
+    agent = Probed(monkeypatch)
+    asyncio.run(agent.probe(trigger="bind"))
+
+    with pytest.raises(admission.ProbeCooldown):
+        asyncio.run(agent.probe(trigger="owner"))
+    assert admission.cooldown_remaining(AGENT) > 0
+
+
+def test_one_probe_per_agent_at_a_time(gate, monkeypatch):
+    async def _slowish(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.1)
+        return _good(request)
+
+    agent = Probed(monkeypatch, post=_slowish)
+
+    async def both():
+        return await asyncio.gather(agent.probe(trigger="reprobe"), agent.probe(trigger="reprobe"))
+
+    (first, _), (second, _) = asyncio.run(both())
+
+    assert first.id == second.id
+    assert agent.events.count("GET") == 1
+    assert len(asyncio.run(admission.get_admission_store().recent_probes(AGENT))) == 1
+
+
+def test_at_most_four_probes_run_at_once(gate, monkeypatch):
+    from app.services.binding_store import get_binding_store
+
+    agents = [f"agt_op{n}" for n in range(1, 8)]
+    for agent_id in agents[1:]:
+        asyncio.run(get_binding_store().put(agent_id, URL, OWNER))
+    running = 0
+    peak = 0
+
+    async def _counted(request: httpx.Request) -> httpx.Response:
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.05)
+        running -= 1
+        return _good(request)
+
+    agent = Probed(monkeypatch, get=_counted)
+
+    async def all_of_them():
+        return await asyncio.gather(
+            *(admission.run_probe(a, trigger="owner", transport=agent.transport()) for a in agents)
+        )
+
+    results = asyncio.run(all_of_them())
+
+    assert admission.MAX_CONCURRENT_PROBES == 4
+    assert peak == 4
+    assert all(state == "canary" for _record, state in results)
+
+
+def test_a_stale_probing_row_is_probed_again(gate, monkeypatch):
+    import time as clock
+
+    asyncio.run(admission.get_admission_store().ensure(AGENT, "probing", clock.time() - 300))
+
+    assert asyncio.run(Probed(monkeypatch).probe())[1] == "canary"
+
+
+def test_a_fresh_probing_row_from_another_process_is_not_probed_twice(gate, monkeypatch):
+    import time as clock
+
+    asyncio.run(admission.get_admission_store().ensure(AGENT, "probing", clock.time()))
+    agent = Probed(monkeypatch)
+
+    with pytest.raises(admission.ProbeCooldown):
+        asyncio.run(agent.probe())
+    assert agent.events == []
+
+
+def test_probes_last_hour_counts_recorded_probes(gate, monkeypatch):
+    agent = Probed(monkeypatch)
+    assert admission.probes_last_hour() == 0
+
+    asyncio.run(agent.probe())
+    asyncio.run(agent.probe(trigger="reprobe"))
+
+    assert admission.probes_last_hour() == 2
+
+
+# ── refusals before any probe ───────────────────────────────────
+
+
+def test_the_flag_off_refuses_and_builds_no_store(hermetic_settings, monkeypatch):
+    agent = Probed(monkeypatch)
+
+    with pytest.raises(admission.AdmissionDisabled):
+        asyncio.run(agent.probe())
+    assert admission._store is None
+    assert agent.events == []
+
+
+def test_an_agent_not_on_chain_is_refused(gate, monkeypatch):
+    agent = Probed(monkeypatch)
+    agent.owner = None  # type: ignore[assignment]
+
+    with pytest.raises(admission.AgentNotRegistered):
+        asyncio.run(agent.probe())
+    assert agent.events == []
+    assert admission.cooldown_remaining(AGENT) == 0
+
+
+def test_an_unbound_agent_is_refused(gate, monkeypatch):
+    from app.services.binding_store import get_binding_store
+
+    asyncio.run(get_binding_store().delete(AGENT))
+    agent = Probed(monkeypatch)
+
+    with pytest.raises(admission.NotBound):
+        asyncio.run(agent.probe())
+    assert agent.events == []
+    assert _row() is None
+
+
+# ── on_probe_done: after persistence, once per probe ────────────
+
+
+def test_listeners_hear_a_probe_after_it_is_persisted(gate, monkeypatch):
+    heard: list[tuple[str, bool, float, str]] = []
+    admission.on_probe_done(lambda a, ok, at: heard.append((a, ok, at, admission.state_of(a))))
+
+    record, _state = asyncio.run(Probed(monkeypatch).probe())
+
+    # The mirror already shows the verdict when the listener runs.
+    assert heard == [(AGENT, True, record.at, "canary")]
+
+
+def test_listeners_hear_failed_probes(gate, monkeypatch):
+    heard: list[tuple[str, bool, float]] = []
+    admission.on_probe_done(lambda *args: heard.append(args))
+
+    record, _state = asyncio.run(Probed(monkeypatch, post=_failing).probe())
+
+    assert heard == [(AGENT, False, record.at)]
+
+
+def test_a_probe_that_lost_its_cas_is_still_recorded_and_heard(gate, monkeypatch):
+    # D-8: another instance moved the row mid-probe. The probe is evidence
+    # either way, so it is kept; only the state change is not applied.
+    heard: list[tuple[str, bool, float]] = []
+    admission.on_probe_done(lambda *args: heard.append(args))
+    agent = Probed(monkeypatch)
+    verify = agent._verify
+
+    async def _moved_meanwhile(endpoint_url: str, owner: str) -> dict[str, Any]:
+        await admission.get_admission_store().transition(AGENT, "probing", "bound", now=2.0)
+        return await verify(endpoint_url, owner)
+
+    monkeypatch.setattr(admission.stellar_toml, "verify_owner_listed", _moved_meanwhile)
+
+    record, state = asyncio.run(agent.probe())
+
+    assert record.ok is True and record.id is not None
+    assert state == "bound"
+    assert record.checks["meta"]["state_applied"] is False
+    assert heard == [(AGENT, True, record.at)]
+
+
+def test_listeners_are_not_called_when_the_record_fails(gate, monkeypatch):
+    from app.services.store_errors import StoreUnavailable
+
+    heard: list[tuple[str, bool, float]] = []
+    admission.on_probe_done(lambda *args: heard.append(args))
+    store = admission.get_admission_store()
+
+    async def _down(*_args: Any, **_kwargs: Any) -> tuple[int, bool]:
+        raise StoreUnavailable(admission.STORE_NAME, ConnectionRefusedError())
+
+    monkeypatch.setattr(store, "record_probe", _down)
+
+    with pytest.raises(StoreUnavailable):
+        asyncio.run(Probed(monkeypatch).probe())
+    assert heard == []
+
+
+def test_a_raising_listener_never_changes_the_probe(gate, monkeypatch, caplog):
+    def _broken(agent_id: str, ok: bool, at: float) -> None:
+        raise RuntimeError("listener bug")
+
+    admission.on_probe_done(_broken)
+
+    record, state = asyncio.run(Probed(monkeypatch).probe())
+
+    assert (record.ok, state) == (True, "canary")
+    assert "probe listener failed" in caplog.text
+
+
+# ── nothing that names the endpoint is recorded or logged ───────
+
+
+@pytest.mark.parametrize("post", [_good, _failing, lambda _r: httpx.Response(200, text="<html>parked</html>")])
+def test_a_probe_records_and_logs_no_url(gate, monkeypatch, caplog, post):
+    with caplog.at_level("DEBUG"):
+        record, _state = asyncio.run(Probed(monkeypatch, post=post).probe())
+
+    stored = json.dumps(record.checks)
+    for text in (stored, caplog.text):
+        assert SECRET not in text
+        assert "/run" not in text
+    row = _row()
+    assert row is not None
+    assert SECRET not in json.dumps(row.reasons)
