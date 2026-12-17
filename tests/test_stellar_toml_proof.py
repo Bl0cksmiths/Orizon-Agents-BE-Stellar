@@ -162,7 +162,14 @@ def test_an_unparseable_toml_is_toml_invalid(monkeypatch, body):
 
 @pytest.mark.parametrize("coding", ["gzip", "br", "deflate"])
 def test_a_compressed_toml_is_refused(monkeypatch, coding):
-    _serve(monkeypatch, lambda _r: httpx.Response(200, content=b"\x1f\x8b", headers={"Content-Encoding": coding}))
+    async def _compressed() -> AsyncIterator[bytes]:
+        yield b"\x1f\x8b"
+
+    # Streamed, as off a socket: an in-process body would be decoded on construction.
+    _serve(
+        monkeypatch,
+        lambda _r: httpx.Response(200, headers={"Content-Encoding": coding}, stream=_Trickle(_compressed())),
+    )
 
     assert _check() == {"ok": False, "rule": "content_coding"}
 
