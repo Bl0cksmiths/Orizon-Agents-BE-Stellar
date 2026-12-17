@@ -30,14 +30,17 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import time
 from collections import OrderedDict, deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any, Literal, NamedTuple, Protocol
 
 from ..config import settings
+from . import binding_registry
+from .binding_store import get_binding_store
 from .pg_schema import create_schema
 from .store_errors import outage_boundary
 
@@ -660,9 +663,13 @@ async def on_bound(agent_id: str, endpoint_url: str) -> None:
         return
     try:
         await _apply_bound(agent_id, endpoint_url)
+        await _mirror_from_store(agent_id)
     except Exception as exc:
         # The class only: the endpoint URL can carry a credential (ADR 0003).
         logger.warning("admission hook failed: agent_id=%s op=bind error=%s", agent_id, type(exc).__name__)
+        # Fail safe: whatever the row says, this process will not call the
+        # agent routable until a probe or a reload says so.
+        _set_mirror(agent_id, "bound", time.time(), None)
 
 
 async def on_unbound(agent_id: str) -> None:
@@ -671,5 +678,204 @@ async def on_unbound(agent_id: str) -> None:
         return
     try:
         await _apply_unbound(agent_id)
+        await _mirror_from_store(agent_id)
     except Exception as exc:
         logger.warning("admission hook failed: agent_id=%s op=unbind error=%s", agent_id, type(exc).__name__)
+        _set_mirror(agent_id, "registered", time.time(), None)
+
+
+# ── the in-process mirror (R-06) ────────────────────────────────
+#
+# A synchronous answer to "what admission state is this agent in?", for the
+# callers that cannot await a database: the readiness check's routable step
+# now, and S2-23/S2-24's planner in Week 2. `/readiness` reads its counts from
+# here too, so the probe pingers hit never touches Postgres.
+#
+# Loaded once at boot with one SELECT (only while the flag is on), then kept
+# current by every write this process makes: the hooks above and every probe.
+# A failed load is retried LAZILY, by the next request that reads the mirror,
+# and never on a timer: a retry loop would wake a suspended Neon compute while
+# the API is idle, which is exactly what PR #128 stopped. The deploy overlap's
+# other instance can move a row without this one hearing; the SQL CAS is the
+# truth, and this process re-reads at its next boot.
+
+# A `probing` row older than this is a probe whose process died: read it as
+# `bound`, so the agent can be probed again rather than stuck.
+STALE_PROBING_SECONDS = 120.0
+# The least time between two lazy load attempts after a failure.
+MIRROR_RETRY_SECONDS = 30.0
+
+_mirror: dict[str, MirrorRow] = {}
+_mirror_loaded = False
+_mirror_last_attempt = -math.inf
+_mirror_tasks: set[asyncio.Task[bool]] = set()
+
+
+def _set_mirror(agent_id: str, state: AdmissionState, since: float, endpoint_sha256: str | None) -> None:
+    _mirror[agent_id] = MirrorRow(agent_id, state, since, endpoint_sha256)
+
+
+async def _mirror_from_store(agent_id: str) -> None:
+    """Copy one row into the mirror after a write, whoever won the CAS."""
+    record = await get_admission_store().get(agent_id)
+    if record is None:
+        _mirror.pop(agent_id, None)
+    else:
+        _set_mirror(agent_id, record.state, record.since, record.endpoint_sha256)
+
+
+def state_of(agent_id: str) -> AdmissionState:
+    """The agent's admission state, from memory. Never touches a database.
+
+    An agent with no row reads `bound` if the planner's binding set says so and
+    `registered` otherwise — including while that set is not loaded yet (None),
+    so an unknown agent is never routable.
+    """
+    ensure_mirror_loaded()
+    row = _mirror.get(agent_id)
+    if row is None:
+        return "bound" if binding_registry.is_bound(agent_id) is True else "registered"
+    if row.state == "probing" and time.time() - row.since > STALE_PROBING_SECONDS:
+        return "bound"
+    return row.state
+
+
+def routable_state(agent_id: str) -> bool:
+    """Whether the agent's admission state is one a plan may route to (canary or admitted)."""
+    return state_of(agent_id) in ROUTABLE_STATES
+
+
+def mirror_loaded() -> bool:
+    return _mirror_loaded
+
+
+def counts() -> dict[str, int]:
+    """Agents per state, from memory, for `/readiness`. Only states with a row are listed."""
+    tally: dict[str, int] = {}
+    for agent_id in _mirror:
+        state = state_of(agent_id)
+        tally[state] = tally.get(state, 0) + 1
+    return tally
+
+
+async def _reconcile(row: MirrorRow) -> MirrorRow:
+    """A canary/admitted row whose binding changed while nothing was listening goes back (D-10).
+
+    The flag may have been off while the operator rebound or unbound, so no
+    hook ran. Only the routable rows are checked — a handful — one binding
+    read each.
+    """
+    binding = await get_binding_store().get(row.agent_id)
+    now = time.time()
+    if binding is None:
+        new: AdmissionState = "registered"
+        reason = _reason("unbound", "The endpoint was unbound.", now)
+    elif endpoint_digest(binding.endpoint_url) != row.endpoint_sha256:
+        new = "bound"
+        reason = _reason("endpoint_changed", "Rebound to a different endpoint; probe it again to be admitted.", now)
+    else:
+        return row
+    await get_admission_store().transition(row.agent_id, row.state, new, reasons=(reason,), now=now)
+    logger.info("admission: agent_id=%s %s -> %s at mirror load (%s)", row.agent_id, row.state, new, reason["code"])
+    return MirrorRow(row.agent_id, new, now, row.endpoint_sha256)
+
+
+async def load_mirror() -> bool:
+    """Read every row into the mirror. True when loaded; never raises.
+
+    An entry a hook or a probe wrote while this read was in flight is newer
+    than the row read, so it is kept.
+    """
+    global _mirror_loaded, _mirror_last_attempt
+    _mirror_last_attempt = time.monotonic()
+    try:
+        rows = await get_admission_store().mirror_rows()
+        loaded: list[MirrorRow] = []
+        for row in rows:
+            if row.state in ROUTABLE_STATES:
+                try:
+                    row = await _reconcile(row)
+                except Exception as exc:
+                    logger.warning(
+                        "admission: agent_id=%s not reconciled at mirror load (%s) — held as bound",
+                        row.agent_id,
+                        type(exc).__name__,
+                    )
+                    row = MirrorRow(row.agent_id, "bound", row.since, row.endpoint_sha256)
+            loaded.append(row)
+    except Exception as exc:
+        logger.warning(
+            "admission mirror did not load (%s) — every external agent reads as not admitted until the next "
+            "request retries it",
+            type(exc).__name__,
+        )
+        return False
+    for row in loaded:
+        _mirror.setdefault(row.agent_id, row)
+    _mirror_loaded = True
+    logger.info("admission mirror loaded: %d row(s)", len(loaded))
+    return True
+
+
+def ensure_mirror_loaded() -> None:
+    """Start a mirror load if one is owed: the flag on, not loaded, none in flight, spacing passed.
+
+    Called from the request paths that read the mirror; it never waits, and
+    outside a running event loop it does nothing.
+    """
+    if not settings.admission_enabled or _mirror_loaded or any(not t.done() for t in _mirror_tasks):
+        return
+    if time.monotonic() - _mirror_last_attempt < MIRROR_RETRY_SECONDS:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(load_mirror(), name="admission-mirror-load")
+    _mirror_tasks.add(task)
+    task.add_done_callback(_mirror_tasks.discard)
+
+
+# ── on_probe_done: who wants to hear that a probe finished ──────
+#
+# S2-12 registers `agent_metrics.note_seen` here and S2-23 its well-known
+# manifest fetch, so neither edits `run_probe`. The contract:
+#   - a listener is SYNC and called as listener(agent_id, ok, at_epoch_seconds);
+#   - it is called once per probe, after the probe's verdict is persisted;
+#   - its exceptions are caught and logged, and never change the probe result
+#     or stop the other listeners;
+#   - registration happens from app/main.py's lifespan, never at import.
+
+ProbeListener = Callable[[str, bool, float], None]  # (agent_id, ok, at_epoch_seconds)
+
+_listeners: list[ProbeListener] = []
+
+
+def on_probe_done(listener: ProbeListener) -> None:
+    """Register `listener` for every finished probe. Idempotent for the same callable."""
+    if listener not in _listeners:
+        _listeners.append(listener)
+
+
+def clear_probe_listeners() -> None:
+    """Drop every listener. For tests, and for a lifespan that re-registers."""
+    _listeners.clear()
+
+
+def _notify_probe_done(agent_id: str, ok: bool, at: float) -> None:
+    for listener in list(_listeners):
+        try:
+            listener(agent_id, ok, at)
+        except Exception:
+            logger.exception("admission: probe listener failed: agent_id=%s listener=%r", agent_id, listener)
+
+
+def reset_all() -> None:
+    """Forget every piece of this module's process state. Tests only (conftest `fresh_admission`)."""
+    global _store, _mirror_loaded, _mirror_last_attempt
+    _store = None
+    _mirror.clear()
+    _mirror_loaded = False
+    _mirror_last_attempt = -math.inf
+    _mirror_tasks.clear()
+    _listeners.clear()
