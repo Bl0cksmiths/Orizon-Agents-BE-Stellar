@@ -572,7 +572,9 @@ def test_unset_v3_ids_are_not_watched_and_a_new_id_backfills_independently(
     monkeypatch.setattr(settings, "escrow_v3_contract", ESCROW_V3)
     tick(ingester)
 
-    by_contract = {p["filters"][0]["contractIds"][0]: p for p in node.event_calls()}
+    by_contract: dict[str, dict[str, Any]] = {}
+    for params in node.event_calls():
+        by_contract.setdefault(params["filters"][0]["contractIds"][0], params)  # each contract's first call
     assert by_contract[ESCROW]["startLedger"] is None  # v2 carries on from its cursor
     assert by_contract[ESCROW_V3]["startLedger"] == OLDEST + 12 + SAFETY  # v3 backfills on its own
     assert {r.kind for r in store.events.values()} == {"escrow_v2", "escrow_v3"}
