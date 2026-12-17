@@ -845,3 +845,16 @@ def test_start_runs_the_loop_and_stop_ends_it(node: Node, watching: None, monkey
     asyncio.run(body())
 
     assert node.methods().count("getHealth") >= 2
+
+
+def test_stored_events_ask_for_their_agents_metrics(
+    node: Node, make: Callable[..., ChainIngester], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Activity-driven: an event that names an agent refreshes that agent's row; held rows wait."""
+    asked: list[str] = []
+    monkeypatch.setattr(agent_metrics, "request_refresh", lambda ids: asked.extend(ids))
+    node.events = [charged(ESCROW, LATEST - 10, agent="agt_a"), charged(ESCROW, LATEST - 9, agent="agt_b", tx=2)]
+
+    tick(make(InMemoryMetricsStore()))
+
+    assert asked == ["agt_a", "agt_b"]
