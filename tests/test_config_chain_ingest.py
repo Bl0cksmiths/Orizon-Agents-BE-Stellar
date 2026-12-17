@@ -17,7 +17,7 @@ import pytest
 from pydantic import ValidationError
 from stellar_sdk import Keypair, StrKey
 
-from app.config import Settings
+from app.config import ConfigurationError, Settings, _load_settings
 
 V3_FIELDS = ("escrow_v3_contract", "escrow_v3_usdc_contract", "reputation_ledger_v3")
 
@@ -69,12 +69,15 @@ def test_surrounding_whitespace_around_a_v3_id_is_tolerated(field: str) -> None:
     ],
 )
 def test_anything_but_a_contract_strkey_refuses_to_boot(field: str, bad: str) -> None:
-    with pytest.raises(ValidationError) as caught:
+    with pytest.raises(ValidationError, match=field.upper()):
         _settings(**{field: bad})
 
+    # The boot path names the variable and never echoes the value.
+    with pytest.raises(ConfigurationError) as caught:
+        _load_settings(_env_file=None, **{field: bad})
     message = str(caught.value)
     assert field.upper() in message
-    assert bad not in message  # the variable is named, the value never echoed
+    assert bad not in message
 
 
 @pytest.mark.parametrize(
