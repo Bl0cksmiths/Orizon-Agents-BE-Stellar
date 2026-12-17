@@ -147,6 +147,9 @@ def world(monkeypatch):
         w.requests.append(request)
         if w.probe_delay:
             await asyncio.sleep(w.probe_delay)
+        if 200 <= w.probe_status < 300:
+            # An agent's health answer, which names the bound URL back (and must not leak it).
+            return httpx.Response(w.probe_status, json={"ok": True, "endpoint_url": BOUND}, headers={"x-echo": BOUND})
         return httpx.Response(w.probe_status, text=f"body echoing {BOUND}", headers={"x-echo": BOUND})
 
     async def _resolve(host: str) -> tuple[str, ...]:
