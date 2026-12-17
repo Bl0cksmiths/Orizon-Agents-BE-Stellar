@@ -1417,13 +1417,46 @@ async def run_probe(
     return await asyncio.shield(task)
 
 
+# The bind auto-probes still running, held so they are not collected mid-run
+# and so shutdown can stop them.
+_auto_tasks: set[asyncio.Task[None]] = set()
+
+
+async def _auto_probe(agent_id: str) -> None:
+    try:
+        await run_probe(agent_id, trigger="bind")
+    except Exception as exc:
+        # The class only: nothing about the endpoint reaches the log.
+        logger.info("admission: bind probe skipped agent_id=%s reason=%s", agent_id, type(exc).__name__)
+
+
+def auto_probe(agent_id: str) -> None:
+    """Probe a just-bound agent in the background (OD-B9). Never raises, never waits.
+
+    Only with OD-B13's rule, under which a failure from `bound` stays `bound`:
+    binding before the agent or its stellar.toml is up costs nothing but a
+    recorded failed probe. The probe stamps the cooldown, so the owner's next
+    probe waits the usual minute. A no-op while the flag is off, outside a
+    running loop, and while this agent is already being probed.
+    """
+    if not settings.admission_enabled or agent_id in _in_flight:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(_auto_probe(agent_id), name="admission-bind-probe")
+    _auto_tasks.add(task)
+    task.add_done_callback(_auto_tasks.discard)
+
+
 async def stop() -> None:
     """Cancel every probe and lazy mirror load still running. Lifespan shutdown, before the store closes.
 
     A probe cut off here leaves its row in `probing`, which reads as `bound`
     once STALE_PROBING_SECONDS pass: the next process can probe it again.
     """
-    tasks: list[asyncio.Task[Any]] = [t for t in (*_in_flight.values(), *_mirror_tasks) if not t.done()]
+    tasks: list[asyncio.Task[Any]] = [t for t in (*_auto_tasks, *_in_flight.values(), *_mirror_tasks) if not t.done()]
     for task in tasks:
         task.cancel()
     if tasks:
@@ -1432,6 +1465,7 @@ async def stop() -> None:
 
 def _reset_probe_state() -> None:
     global _semaphore
+    _auto_tasks.clear()
     _in_flight.clear()
     _last_started.clear()
     _probe_times.clear()
