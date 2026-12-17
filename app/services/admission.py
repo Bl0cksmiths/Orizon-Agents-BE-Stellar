@@ -27,8 +27,10 @@ rather than 500. Nothing here is touched while ADMISSION_ENABLED is off.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import time
 from collections import OrderedDict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
@@ -44,6 +46,47 @@ logger = logging.getLogger(__name__)
 AdmissionState = Literal["registered", "bound", "probing", "canary", "admitted", "demoted"]
 ADMISSION_STATES: tuple[AdmissionState, ...] = ("registered", "bound", "probing", "canary", "admitted", "demoted")
 Transport = Literal["push", "pull"]
+
+# The states a buyer's plan may route to (S2-24, Week 2). Everything else is
+# a step on the way or a step back.
+ROUTABLE_STATES: frozenset[AdmissionState] = frozenset({"canary", "admitted"})
+
+# CANON §7 as a table, with the OD-B13 ruling applied: a failed probe from
+# `bound` returns to `bound`, so three failures in a row demote only an agent
+# that was routable (canary/admitted) — an operator still setting up is
+# limited by the probe cooldown, never locked out for a day. Every edge back
+# to `registered` is an unbind; `→ bound` from canary/admitted is a rebind to
+# a different URL. Only a probe reaches `canary`, and only `canary` graduates
+# (S2-11). A rebind never lifts a demotion; a probe after the cooldown does.
+TRANSITIONS: dict[AdmissionState, frozenset[AdmissionState]] = {
+    "registered": frozenset({"bound"}),
+    "bound": frozenset({"probing", "registered"}),
+    "probing": frozenset({"canary", "bound", "demoted", "registered"}),
+    "canary": frozenset({"admitted", "demoted", "bound", "registered"}),
+    "admitted": frozenset({"demoted", "bound", "registered"}),
+    "demoted": frozenset({"probing", "registered"}),
+}
+
+
+class IllegalTransition(ValueError):
+    """A move the state machine does not have. Raised before anything is written."""
+
+    def __init__(self, old: str, new: str) -> None:
+        super().__init__(f"admission: {old} -> {new} is not a transition")
+        self.old = old
+        self.new = new
+
+
+def check_transition(old: AdmissionState, new: AdmissionState) -> None:
+    """Refuse `old → new` unless TRANSITIONS has it."""
+    if new not in TRANSITIONS.get(old, frozenset()):
+        raise IllegalTransition(old, new)
+
+
+def endpoint_digest(endpoint_url: str) -> str:
+    """sha256 of the endpoint URL: what a row stores instead of the URL itself (ADR 0003)."""
+    return hashlib.sha256(endpoint_url.encode("utf-8")).hexdigest()
+
 
 # How this store is named when its database cannot be reached — the 503's
 # message, and `with_store_outage`'s description on the routes.
@@ -350,6 +393,7 @@ class InMemoryAdmissionStore:
         now: float,
         endpoint_sha256: str | None = None,
     ) -> bool:
+        check_transition(expected, new)
         return self._cas(agent_id, expected, new, reasons, now, endpoint_sha256)
 
     async def record_probe(
@@ -362,6 +406,8 @@ class InMemoryAdmissionStore:
         reasons: Sequence[dict[str, Any]] = (),
         endpoint_sha256: str | None = None,
     ) -> tuple[int, bool]:
+        if expected is not None and new is not None:
+            check_transition(expected, new)
         probe_id = self._next_probe_id
         self._next_probe_id += 1
         kept = self._probes.setdefault(agent_id, deque(maxlen=MEMORY_MAX_PROBES_PER_AGENT))
@@ -479,6 +525,7 @@ class PostgresAdmissionStore:
         now: float,
         endpoint_sha256: str | None = None,
     ) -> bool:
+        check_transition(expected, new)
         pool = await self._ready_pool()
         row = await pool.fetchrow(_CAS_SQL, agent_id, expected, new, now, _reasons_json(reasons), endpoint_sha256)
         return row is not None
@@ -494,6 +541,8 @@ class PostgresAdmissionStore:
         reasons: Sequence[dict[str, Any]] = (),
         endpoint_sha256: str | None = None,
     ) -> tuple[int, bool]:
+        if expected is not None and new is not None:
+            check_transition(expected, new)
         pool = await self._ready_pool()
         checks = json.dumps(probe.checks, separators=(",", ":"))
         async with pool.acquire() as conn, conn.transaction():
@@ -562,3 +611,65 @@ async def close_admission_store() -> None:
     store, _store = _store, None
     if store is not None:
         await store.close()
+
+
+# ── the bind and unbind hooks ───────────────────────────────────
+
+
+def _reason(code: str, detail: str, at: float) -> dict[str, Any]:
+    """One entry of a row's `reasons`: a code and a fixed sentence, never operator bytes."""
+    return {"code": code, "detail": detail, "at": at}
+
+
+async def _apply_bound(agent_id: str, endpoint_url: str) -> None:
+    store = get_admission_store()
+    now = time.time()
+    record = await store.get(agent_id)
+    if record is None:
+        await store.ensure(agent_id, "bound", now)
+        return
+    if record.state == "registered":
+        await store.transition(agent_id, "registered", "bound", now=now)
+    elif record.state in ROUTABLE_STATES and record.endpoint_sha256 != endpoint_digest(endpoint_url):
+        # What the probe proved was the OLD url. A rebind keeps the binding's
+        # owner proof but not the admission, or the new host would inherit
+        # an admission it never earned (F-035).
+        reason = _reason("endpoint_changed", "Rebound to a different endpoint; probe it again to be admitted.", now)
+        await store.transition(agent_id, record.state, "bound", reasons=(reason,), now=now)
+
+
+async def _apply_unbound(agent_id: str) -> None:
+    store = get_admission_store()
+    record = await store.get(agent_id)
+    if record is None or record.state == "registered":
+        return
+    # last_demoted_at is untouched: the 24 h cooldown after a demotion
+    # survives an unbind and a rebind (S2-11 keys on it).
+    reason = _reason("unbound", "The endpoint was unbound.", time.time())
+    await store.transition(agent_id, record.state, "registered", reasons=(reason,), now=time.time())
+
+
+async def on_bound(agent_id: str, endpoint_url: str) -> None:
+    """After a binding is stored: make sure the agent has a `bound` row. Never raises.
+
+    A no-op while ADMISSION_ENABLED is off — no store, no DDL, no Postgres. On,
+    any failure is logged and swallowed: the binding is already stored, and an
+    admission outage must not turn a successful bind into a 503.
+    """
+    if not settings.admission_enabled:
+        return
+    try:
+        await _apply_bound(agent_id, endpoint_url)
+    except Exception as exc:
+        # The class only: the endpoint URL can carry a credential (ADR 0003).
+        logger.warning("admission hook failed: agent_id=%s op=bind error=%s", agent_id, type(exc).__name__)
+
+
+async def on_unbound(agent_id: str) -> None:
+    """After an unbind: the agent goes back to `registered`. Never raises; a no-op while the flag is off."""
+    if not settings.admission_enabled:
+        return
+    try:
+        await _apply_unbound(agent_id)
+    except Exception as exc:
+        logger.warning("admission hook failed: agent_id=%s op=unbind error=%s", agent_id, type(exc).__name__)
