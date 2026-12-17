@@ -1409,6 +1409,19 @@ async def run_probe(
     return await asyncio.shield(task)
 
 
+async def stop() -> None:
+    """Cancel every probe and lazy mirror load still running. Lifespan shutdown, before the store closes.
+
+    A probe cut off here leaves its row in `probing`, which reads as `bound`
+    once STALE_PROBING_SECONDS pass: the next process can probe it again.
+    """
+    tasks: list[asyncio.Task[Any]] = [t for t in (*_in_flight.values(), *_mirror_tasks) if not t.done()]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.wait(tasks, timeout=5)
+
+
 def _reset_probe_state() -> None:
     global _semaphore
     _in_flight.clear()
