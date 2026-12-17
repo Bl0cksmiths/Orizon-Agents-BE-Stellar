@@ -687,3 +687,158 @@ async def close_metrics_store() -> None:
     store, _store = _store, None
     if store is not None:
         await store.close()
+
+
+# ── dispatch outcomes: recorded from the run loop, written in batches ─────
+#
+# `record_dispatch` is called on the run's own path, so it never awaits the
+# database and never raises: it queues. One writer task drains the queue in
+# batches and exits once it has had nothing to write for
+# OUTCOME_WRITER_IDLE_SECONDS, so an idle process holds no timer and touches
+# no database (CANON §0); the next dispatch starts it again.
+
+OUTCOME_QUEUE_MAX = 1_000
+OUTCOME_BATCH_MAX = 200
+OUTCOME_WRITER_IDLE_SECONDS = 60.0
+
+RecordedListener = Callable[[list[str]], None]
+
+_outcomes: deque[DispatchOutcome] = deque()
+_writer: asyncio.Task[None] | None = None
+_wake: asyncio.Event | None = None
+_writing = False
+_dropped = 0
+_write_failing = False
+_recorded_listeners: list[RecordedListener] = []
+
+
+def record_dispatch(outcome: DispatchOutcome) -> None:
+    """Queue one dispatched step's outcome for the writer. Never raises, never awaits."""
+    try:
+        _enqueue(outcome)
+    except Exception:
+        logger.exception("could not queue a dispatch outcome for %s; the run carries on", outcome.agent_id)
+
+
+def _enqueue(outcome: DispatchOutcome) -> None:
+    global _dropped
+    if len(_outcomes) >= OUTCOME_QUEUE_MAX:
+        _outcomes.popleft()
+        _dropped += 1
+        if _dropped == 1:
+            logger.warning(
+                "dispatch outcome queue is full (%d): the oldest are dropped until the writer catches up — "
+                "said once until it does",
+                OUTCOME_QUEUE_MAX,
+            )
+    _outcomes.append(outcome)
+    _ensure_writer()
+
+
+def _ensure_writer() -> None:
+    """Start the writer if it is not running in this loop; otherwise wake it."""
+    global _writer, _wake
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return  # no loop: the outcome waits in the queue for the next dispatch
+    if _writer is not None and not _writer.done() and _writer.get_loop() is loop:
+        if _wake is not None:
+            _wake.set()
+        return
+    _wake = None  # the new task makes its own, on its own loop
+    _writer = loop.create_task(_write_outcomes(), name="dispatch-outcome-writer")
+
+
+async def _write_outcomes() -> None:
+    global _wake, _writing, _dropped
+    wake = _wake = asyncio.Event()
+    while True:
+        if not _outcomes:
+            wake.clear()
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=OUTCOME_WRITER_IDLE_SECONDS)
+            except TimeoutError:
+                if not _outcomes:
+                    return
+            continue
+        batch = [_outcomes.popleft() for _ in range(min(len(_outcomes), OUTCOME_BATCH_MAX))]
+        if _dropped:
+            logger.info("dispatch outcome queue caught up after dropping %d", _dropped)
+            _dropped = 0
+        _writing = True
+        try:
+            written = await _write_batch(batch)
+        finally:
+            _writing = False
+        if written:
+            _announce(batch)
+
+
+async def _write_batch(batch: list[DispatchOutcome]) -> bool:
+    """Store one batch; whether it landed. A failure drops it: outcomes are best effort."""
+    global _write_failing
+    try:
+        await get_metrics_store().record_outcomes(batch)
+    except Exception as e:
+        if not _write_failing:
+            logger.warning(
+                "could not store %d dispatch outcomes (%s); they are dropped, and selection metrics miss them — "
+                "said once per outage",
+                len(batch),
+                type(e).__name__,
+            )
+        _write_failing = True
+        return False
+    if _write_failing:
+        logger.info("dispatch outcomes are stored again")
+    _write_failing = False
+    return True
+
+
+def _announce(batch: list[DispatchOutcome]) -> None:
+    """Tell the listeners which external agents have new outcomes (S2-11)."""
+    external = list(dict.fromkeys(o.agent_id for o in batch if o.executor == "external"))
+    if not external:
+        return
+    for listener in list(_recorded_listeners):
+        try:
+            listener(external)
+        except Exception:
+            logger.exception("a dispatch outcome listener failed; the others still run")
+
+
+def on_recorded(listener: RecordedListener) -> None:
+    """Call `listener` with the external agent ids of each stored batch of outcomes."""
+    if listener not in _recorded_listeners:
+        _recorded_listeners.append(listener)
+
+
+def writer_running() -> bool:
+    """Whether the outcome writer task is alive (it exits when idle)."""
+    return _writer is not None and not _writer.done()
+
+
+async def drain_outcomes(timeout: float = 5.0) -> None:
+    """Wait until every queued outcome has been written (or dropped); at shutdown, and in tests."""
+    if _outcomes:
+        _ensure_writer()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while (_outcomes or _writing) and writer_running() and loop.time() < deadline:
+        await asyncio.sleep(0.005)
+    if _outcomes or _writing:
+        logger.warning("dispatch outcomes: %d still queued at the drain deadline", len(_outcomes))
+
+
+def reset() -> None:
+    """Forget the queue, the writer, the listeners and the store (tests)."""
+    global _writer, _wake, _writing, _dropped, _write_failing, _store
+    _outcomes.clear()
+    _writer = None
+    _wake = None
+    _writing = False
+    _dropped = 0
+    _write_failing = False
+    _recorded_listeners.clear()
+    _store = None
