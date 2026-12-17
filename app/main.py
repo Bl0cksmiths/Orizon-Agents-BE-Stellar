@@ -83,7 +83,7 @@ from .services import (
     task_warmup,
 )
 from .services.activity import ActivityMiddleware
-from .services.agent_metrics import close_metrics_store
+from .services.agent_metrics import close_metrics_store, drain_outcomes
 from .services.binding_registry import refresh_bound_ids, start_refresh_retry, stop_refresh_retry
 from .services.binding_store import close_binding_store
 from .services.dispute_store import STORE_NAME as DISPUTE_STORE_NAME
@@ -380,7 +380,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     await close_binding_store()
     # The selection metrics store's pool (S2-12): after the drain, so the runs'
     # last dispatch outcomes and the ingester's shutdown checkpoint are in,
-    # and a no-op in memory like the two around it.
+    # and a no-op in memory like the two around it. The outcome writer is
+    # drained first: the drained runs queued their last outcomes on it.
+    await drain_outcomes()
     await close_metrics_store()
     # The dispute store's pool, on the same terms: also a no-op in-memory, and
     # also the one place its Postgres connections are handed back — a settlement
