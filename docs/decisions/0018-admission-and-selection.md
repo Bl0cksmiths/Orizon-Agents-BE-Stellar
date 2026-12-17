@@ -59,10 +59,11 @@ that names the endpoint.
 
 **Verdicts.** `probing` + pass → `canary` (the endpoint's sha256 is stamped,
 so a later rebind to another URL takes it back to `bound`). `probing` + fail →
-`bound`. A failure from `canary` or `admitted`: a lost stellar.toml proof or a
-changed owner demotes at once; otherwise three failed probes in a row demote
-(OD-B13: never from `bound`, so an operator still setting up is not locked out
-for S2-11's 24 h). A failed re-probe of a `demoted` agent stays `demoted`.
+`bound`. A failure from `canary` or `admitted`: a lost stellar.toml proof
+demotes at once; any other failure, a changed owner included, demotes on the
+third in a row (OD-B13: never from `bound`, so an operator still setting up is
+not locked out for S2-11's 24 h). A failed re-probe of a `demoted` agent stays
+`demoted`, and re-stamps `last_demoted_at`, so S2-11's 24 h starts again.
 
 **Who may probe.** The owner, with a wallet signature over a single-use
 challenge (`orizon-admission:v1:{agent_id}:{nonce}`, its own budget of 100 in
@@ -136,6 +137,9 @@ the routes answer 503 `admission_disabled` and the status read says
   so its stellar.toml is invalid (OD-B4).
 - Cooldown, single-flight and the probe counter are per process and reset on a
   restart; the SQL CAS keeps the state consistent across instances.
+- The 100 s bound starts when a probe gets one of the 4 slots. A fifth
+  concurrent probe waits for a slot first and can outlast Vercel's 120 s; it
+  is still recorded, and the caller can read the verdict from the status.
 
 ## Metrics and ingest
 
