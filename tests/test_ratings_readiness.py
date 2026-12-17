@@ -129,6 +129,18 @@ def test_a_scorer_deployment_reports_the_full_payload(client, monkeypatch):
             "idle_pause_seconds": 600.0,
             "pausing_cells": ["adoption", "overview"],
         },
+        # The chain ingester as it ships (S2-12): off, nothing followed, from memory.
+        "ingest": {
+            "enabled": False,
+            "running": False,
+            "last_tick_at": None,
+            "buffered": 0,
+            "store": "memory",
+            "available": True,
+            "unavailable_since": None,
+            "cause": None,
+            "contracts": [],
+        },
         # No Claude or jev key in the hermetic suite (app/llm/testing.py).
         "orchestrator": offline_readiness(),
     }
