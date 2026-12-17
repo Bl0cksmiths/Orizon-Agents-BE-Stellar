@@ -840,8 +840,18 @@ def get_metrics_store() -> MetricsStore:
 
 
 async def close_metrics_store() -> None:
-    """Release the store at shutdown, and forget it; safe to call twice."""
+    """Stop the background work, then release the store and forget it; safe to call twice.
+
+    A refresh or liveness write still pending would otherwise run after the
+    close and open a new store (on Postgres, a pool nothing closes). Drain the
+    outcome writer before this: queued outcomes are dropped here.
+    """
     global _store
+    for task in (_refresher, _liveness_writer, _writer):
+        if task is not None and not task.done() and task.get_loop() is asyncio.get_running_loop():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
     store, _store = _store, None
     if store is not None:
         await store.close()
