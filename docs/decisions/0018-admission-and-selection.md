@@ -57,8 +57,12 @@ while idle.**
   position, so a quiet week cannot age it out of retention.
 - **Idle API:** while the API is idle (`activity.idle()`), new rows are held
   in memory. They are written on the first tick after a meaningful request,
-  once the oldest has been held an hour (measured from when it was held, not
-  from its ledger), or when 5,000 are held.
+  or once the oldest has been held an hour (measured from when it was held,
+  not from its ledger).
+- **Full buffer:** at most 5,000 rows are held. While idle, a pass that does
+  not fit is not taken and its contract's cursor waits, so a burst of
+  permissionless events cannot make an idle process write sooner. The RPC
+  still has the events.
 - **Never ahead of the rows:** a cursor is never stored past a row it has not
   stored. Rows and cursor go in one transaction.
 - **No idle retry timer:** a failed cursor read or write is not retried every
