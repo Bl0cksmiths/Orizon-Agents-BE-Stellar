@@ -83,6 +83,7 @@ from .services import (
     task_warmup,
 )
 from .services.activity import ActivityMiddleware
+from .services.agent_metrics import STORE_NAME as METRICS_STORE_NAME
 from .services.agent_metrics import close_metrics_store, drain_outcomes
 from .services.binding_registry import refresh_bound_ids, start_refresh_retry, stop_refresh_retry
 from .services.binding_store import close_binding_store
@@ -911,6 +912,63 @@ class TreasuryReadiness(BaseModel):
     agents: dict[str, registry_sync.PlatformVerdict]
 
 
+class IngestContractReadiness(BaseModel):
+    contract: str
+    kind: str
+    last_ledger: int | None  # read through, in memory
+    stored_ledger: int | None  # what the database holds
+    lag_ledgers: int | None
+    # {"from": read through, "to": resumed at}: ledgers the RPC no longer had
+    # when the ingester came back for them.
+    gap: dict[str, int] | None
+    last_event_at: float | None
+    buffered: int  # read while idle, not yet stored
+
+
+class IngestReadiness(BaseModel):
+    """The chain ingester (S2-12) and its store, from memory: never a database read."""
+
+    enabled: bool
+    running: bool
+    last_tick_at: float | None
+    buffered: int
+    store: str  # "postgres" | "memory"
+    available: bool | None  # None: the database store has not been used since boot
+    unavailable_since: float | None = None
+    cause: str | None = None
+    contracts: list[IngestContractReadiness]
+
+
+def _ingest_readiness() -> IngestReadiness:
+    status = chain_ingest.status()
+    contracts = [
+        IngestContractReadiness(
+            contract=c.contract,
+            kind=c.kind,
+            last_ledger=c.last_ledger,
+            stored_ledger=c.stored_ledger,
+            lag_ledgers=c.lag_ledgers,
+            gap={"from": c.gap[0], "to": c.gap[1]} if c.gap else None,
+            last_event_at=c.last_event_at,
+            buffered=c.buffered,
+        )
+        for c in status.contracts
+    ]
+    postgres = bool(settings.database_url.strip())
+    health = store_health(METRICS_STORE_NAME) if postgres else None
+    return IngestReadiness(
+        enabled=status.enabled,
+        running=status.running,
+        last_tick_at=status.last_tick_at,
+        buffered=status.buffered,
+        store="postgres" if postgres else "memory",
+        available=health.available if health else True,
+        unavailable_since=health.since if health else None,
+        cause=health.cause if health else None,
+        contracts=contracts,
+    )
+
+
 def _disputes_readiness() -> DisputesReadiness:
     """The dispute store's kind and its last known reachability, from memory."""
     reconcile = RefundReconcileReadiness(**refund_reconcile.status())
@@ -973,6 +1031,7 @@ class ReadinessResponse(BaseModel):
     treasury: TreasuryReadiness  # informational, never gates readiness
     origin_lock: OriginLockReadiness  # informational, never gates readiness
     keep_warm: snapshots.KeepWarmReadiness  # informational, never gates readiness
+    ingest: IngestReadiness  # informational, never gates readiness
     # Informational. Anyone: provider and planning active|paused (+ when a
     # pause lifts). With the operator X-API-Key: keys present, models, and
     # today's spend against the cap — numbers an abuser must not see.
@@ -1058,6 +1117,8 @@ async def readiness(
         origin_lock=origin_lock_readiness(),
         # From memory: whether the database-reading rebuilds are paused (idle).
         keep_warm=snapshots.keep_warm_readiness(),
+        # From memory: the chain ingester's position per contract (S2-12).
+        ingest=_ingest_readiness(),
         # A wrong or absent key is simply the public view: a probe never 401s.
         orchestrator=llm_provider.readiness(operator=header_secret_matches(x_api_key, settings.api_key)),
     )
