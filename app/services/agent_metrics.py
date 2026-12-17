@@ -27,14 +27,18 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import time
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from ..agents.registry import get_worker
 from ..config import settings
+from ..state import state
+from . import platform_treasury
 from .pg_schema import create_schema
 from .store_errors import outage_boundary
 
@@ -169,6 +173,14 @@ class MetricsStore(Protocol):
         """
         ...
 
+    async def derive(self, agent_id: str, *, since: float, owner: str | None, now: float) -> AgentMetrics:
+        """One agent's signals from `since`, as of `now`; nothing is written.
+
+        Settled work counts only charges whose `authd` names a payer other than
+        `owner`; with no `owner`, none (self-pay cannot be ruled out).
+        """
+        ...
+
     async def close(self) -> None: ...
 
 
@@ -270,6 +282,51 @@ class InMemoryMetricsStore:
                 added += 1
         return added
 
+    async def derive(self, agent_id: str, *, since: float, owner: str | None, now: float) -> AgentMetrics:
+        mine = [o for o in self.outcomes if o.agent_id == agent_id and o.at >= since]
+        delivered = [o for o in mine if o.outcome == "delivered"]
+        latencies = sorted(o.latency_ms for o in delivered)
+        fail_by_class: dict[str, int] = {}
+        for o in mine:
+            if o.failure_class is not None:
+                fail_by_class[o.failure_class] = fail_by_class.get(o.failure_class, 0) + 1
+        events = [e for e in self.events.values() if e.agent_id == agent_id and e.at >= since]
+        jobs: set[str] = set()
+        stroops = 0
+        if owner is not None:
+            for c in events:
+                if c.kind == "escrow_v2" and c.topic[0] == "charged" and self._paid_by_other(c, owner):
+                    jobs.add(_text(c.data[3]))
+                    stroops += int(c.data[2])
+        disputes = sum(
+            1 for e in events if e.kind == "ledger_v2" and e.topic[0] == "rated" and _text(e.data[3]) == "dispute"
+        )
+        return AgentMetrics(
+            agent_id=agent_id,
+            window_days=WINDOW_DAYS,
+            dispatches=len(mine),
+            delivered=len(delivered),
+            fail_by_class=fail_by_class,
+            # percentile_disc(0.9): the smallest value with at least 90% at or below it.
+            p90_ms=latencies[math.ceil(0.9 * len(latencies)) - 1] if latencies else None,
+            upheld_disputes=disputes,
+            disputes=disputes,
+            settled_jobs=len(jobs),
+            settled_stroops=stroops,
+            last_seen_at=max((o.at for o in delivered), default=None),
+            last_claim_at=None,
+            updated_at=now,
+        )
+
+    def _paid_by_other(self, charge: ChainEventRow, owner: str) -> bool:
+        """Whether `charge`'s authorization was read and names a payer other than `owner`."""
+        payers = {
+            _text(a.data[1])
+            for a in self.events.values()
+            if a.contract == charge.contract and a.topic[0] == "authd" and _text(a.data[0]) == _text(charge.data[1])
+        }
+        return bool(payers) and owner not in payers
+
     def _put_row(self, row: AgentMetrics) -> None:
         self.metrics[row.agent_id] = row
         self.metrics.move_to_end(row.agent_id)
@@ -287,6 +344,11 @@ def _later(a: float | None, b: float | None) -> float | None:
     if b is None:
         return a
     return max(a, b)
+
+
+def _text(value: Any) -> str:
+    """Postgres `->>`: a JSON string as itself, anything else as its JSON text."""
+    return value if isinstance(value, str) else json.dumps(value)
 
 
 def _never_computed(agent_id: str) -> AgentMetrics:
@@ -466,6 +528,41 @@ ON CONFLICT (agent_id) DO NOTHING
 """
 
 _SELECT_METRICS_SQL = "SELECT * FROM agent_metrics WHERE agent_id = ANY($1::text[])"
+
+# The derivation, over one agent's window ($2 = its start). p90 is of the
+# DELIVERED latencies: a failure's latency says how it failed, not how fast.
+_DERIVE_DISPATCHES_SQL = """
+SELECT count(*) AS dispatches,
+       count(*) FILTER (WHERE outcome = 'delivered') AS delivered,
+       percentile_disc(0.9) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE outcome = 'delivered') AS p90_ms,
+       max(at) FILTER (WHERE outcome = 'delivered') AS last_seen_at
+  FROM dispatch_outcomes WHERE agent_id = $1 AND at >= $2
+"""
+_DERIVE_FAILURES_SQL = """
+SELECT COALESCE(jsonb_object_agg(failure_class, n), '{}'::jsonb)::text
+  FROM (SELECT failure_class, count(*) AS n FROM dispatch_outcomes
+         WHERE agent_id = $1 AND at >= $2 AND outcome = 'failed' GROUP BY failure_class) f
+"""
+# v2 settled work (OD-B6): a `charged` (data: receipt, auth id, amount, job)
+# counts only when an `authd` for its auth id (data: auth id, payer, amount)
+# was read on the same contract and names a payer other than the owner. A
+# charge whose authd was never read is not counted: fail closed.
+_DERIVE_SETTLED_SQL = """
+SELECT count(DISTINCT c.data->>3) AS jobs, COALESCE(sum((c.data->>2)::numeric), 0) AS stroops
+  FROM chain_events c
+ WHERE c.kind = 'escrow_v2' AND c.agent_id = $1 AND c.topic[1] = 'charged' AND c.at >= $2
+   AND EXISTS (SELECT 1 FROM chain_events a
+                WHERE a.contract = c.contract AND a.topic[1] = 'authd' AND a.data->>0 = c.data->>1)
+   AND NOT EXISTS (SELECT 1 FROM chain_events a
+                    WHERE a.contract = c.contract AND a.topic[1] = 'authd' AND a.data->>0 = c.data->>1
+                      AND a.data->>1 = $3)
+"""
+# v2 disputes are off-chain; only an upheld one reaches the ledger, as a
+# `rated` (data: score, amount, job, kind) of kind `dispute`.
+_DERIVE_DISPUTES_SQL = """
+SELECT count(*) FROM chain_events
+ WHERE kind = 'ledger_v2' AND agent_id = $1 AND topic[1] = 'rated' AND data->>3 = 'dispute' AND at >= $2
+"""
 _SELECT_CURSORS_SQL = "SELECT contract, last_ledger, paging_token, updated_at FROM chain_cursor"
 _COUNT_EVENTS_SQL = "SELECT count(*) FROM chain_events WHERE contract = $1"
 _COUNT_OUTCOMES_SQL = "SELECT count(*) FROM dispatch_outcomes WHERE agent_id = $1"
@@ -614,6 +711,29 @@ class PostgresMetricsStore:
             return 0
         async with self._connection() as conn:
             return _affected(await conn.execute(_ENSURE_ROWS_SQL, list(agent_ids), WINDOW_DAYS))
+
+    @outage_boundary(STORE_NAME)
+    async def derive(self, agent_id: str, *, since: float, owner: str | None, now: float) -> AgentMetrics:
+        async with self._connection() as conn:
+            dispatch = await conn.fetchrow(_DERIVE_DISPATCHES_SQL, agent_id, since)
+            failures = await conn.fetchval(_DERIVE_FAILURES_SQL, agent_id, since)
+            settled = await conn.fetchrow(_DERIVE_SETTLED_SQL, agent_id, since, owner) if owner else None
+            disputes = int(await conn.fetchval(_DERIVE_DISPUTES_SQL, agent_id, since))
+        return AgentMetrics(
+            agent_id=agent_id,
+            window_days=WINDOW_DAYS,
+            dispatches=dispatch["dispatches"],
+            delivered=dispatch["delivered"],
+            fail_by_class={str(k): int(v) for k, v in json.loads(failures).items()},
+            p90_ms=dispatch["p90_ms"],
+            upheld_disputes=disputes,
+            disputes=disputes,
+            settled_jobs=settled["jobs"] if settled else 0,
+            settled_stroops=int(settled["stroops"]) if settled else 0,
+            last_seen_at=dispatch["last_seen_at"],
+            last_claim_at=None,
+            updated_at=now,
+        )
 
     async def close(self) -> None:
         # Cleared before the await, so a close racing a call cannot hand out
@@ -773,6 +893,7 @@ async def _write_outcomes() -> None:
         finally:
             _writing = False
         if written:
+            request_refresh(o.agent_id for o in batch)
             await _announce(batch)
 
 
@@ -843,3 +964,160 @@ def reset() -> None:
     _write_failing = False
     _recorded_callbacks.clear()
     _store = None
+    _reset_refresh()
+
+
+# ── derivation: one agent's row, refreshed on activity ────────────────────
+#
+# Nothing here runs on a timer. A refresh is requested after a batch of
+# outcomes is stored and after ingested events name an agent, and S2-13
+# requests one for a stale row during a decompose; requests for one agent are
+# coalesced to at most one refresh per REFRESH_COALESCE_SECONDS (with one
+# trailing refresh, so the last activity is never missed). The refresher task
+# exits as soon as nothing is due.
+
+REFRESH_COALESCE_SECONDS = 10.0
+# S2-13 schedules a refresh for a row older than this.
+STALE_AFTER_SECONDS = 86_400.0
+
+RefreshedCallback = Callable[[AgentMetrics], Awaitable[None]]
+
+_refreshed_callbacks: list[RefreshedCallback] = []
+_dirty: dict[str, None] = {}  # an ordered set
+_last_refresh: dict[str, float] = {}  # monotonic, per agent, pruned past the coalescing window
+_refresher: asyncio.Task[None] | None = None
+_refresh_wake: asyncio.Event | None = None
+_refresh_failing = False
+
+
+def _owner_of(agent_id: str) -> str | None:
+    """Who may not pay an agent and have it count: its owner, or the treasury for a built-in.
+
+    None when that cannot be known (an agent not in the mirror, no treasury
+    declared, a register naming two), and then no settled work counts.
+    """
+    if get_worker(agent_id) is not None:
+        try:
+            return platform_treasury.treasury_address()
+        except platform_treasury.TreasuryError as e:
+            logger.warning("selection metrics: no treasury to compare built-in payers with (%s)", e)
+            return None
+    agent = state.agents.get(agent_id)
+    owner = getattr(agent, "owner", None) if agent is not None else None
+    return owner if isinstance(owner, str) and owner else None
+
+
+async def refresh(agent_id: str, *, owner: str | None = None, now: float | None = None) -> AgentMetrics:
+    """Derive `agent_id`'s row from the last WINDOW_DAYS, store it and return it as stored.
+
+    `owner` defaults to the registry's (or the treasury, for a built-in).
+    Raises StoreUnavailable when the store cannot be reached.
+    """
+    at = time.time() if now is None else now
+    whose = owner if owner is not None else _owner_of(agent_id)
+    store = get_metrics_store()
+    derived = await store.derive(agent_id, since=at - WINDOW_SECONDS, owner=whose, now=at)
+    stored = await store.upsert_metrics(derived)
+    for callback in list(_refreshed_callbacks):
+        try:
+            await callback(stored)
+        except Exception:
+            logger.exception("a selection metrics callback failed; the next one still runs")
+    return stored
+
+
+async def refresh_many(agent_ids: Iterable[str]) -> None:
+    """Refresh each agent once, in order."""
+    for agent_id in dict.fromkeys(agent_ids):
+        await refresh(agent_id)
+
+
+async def get_many(agent_ids: Sequence[str]) -> dict[str, AgentMetrics]:
+    """The stored rows for `agent_ids`, in one read; a missing agent is absent."""
+    return await get_metrics_store().get_many(agent_ids)
+
+
+async def ensure_rows(agent_ids: Sequence[str]) -> int:
+    """A never-computed row for each agent without one; never overwrites or deletes."""
+    return await get_metrics_store().ensure_rows(agent_ids)
+
+
+def on_refreshed(callback: RefreshedCallback) -> None:
+    """Await `callback` with each row a refresh stores (S2-11)."""
+    if callback not in _refreshed_callbacks:
+        _refreshed_callbacks.append(callback)
+
+
+def request_refresh(agent_ids: Iterable[str]) -> None:
+    """Ask for these agents' rows to be refreshed soon; coalesced, never raises."""
+    global _refresher, _refresh_wake
+    try:
+        for agent_id in agent_ids:
+            _dirty[agent_id] = None
+        if not _dirty:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # no loop: the request waits for the next one
+        if _refresher is not None and not _refresher.done() and _refresher.get_loop() is loop:
+            if _refresh_wake is not None:
+                _refresh_wake.set()
+            return
+        _refresh_wake = None
+        _refresher = loop.create_task(_refresh_dirty(), name="selection-metrics-refresh")
+    except Exception:
+        logger.exception("could not request a selection metrics refresh")
+
+
+async def _refresh_dirty() -> None:
+    global _refresh_wake, _refresh_failing
+    wake = _refresh_wake = asyncio.Event()
+    while _dirty:
+        now = time.monotonic()
+        due = [a for a in _dirty if now - _last_refresh.get(a, -math.inf) >= REFRESH_COALESCE_SECONDS]
+        if not due:
+            next_due = min(_last_refresh[a] for a in _dirty) + REFRESH_COALESCE_SECONDS
+            wake.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(wake.wait(), timeout=max(next_due - now, 0.001))
+            continue
+        for agent_id in due:
+            _dirty.pop(agent_id, None)
+            _last_refresh[agent_id] = time.monotonic()
+            try:
+                await refresh(agent_id)
+            except Exception as e:
+                if not _refresh_failing:
+                    logger.warning(
+                        "could not refresh selection metrics for %s (%s); rows stay as they were until the next "
+                        "activity — said once per outage",
+                        agent_id,
+                        type(e).__name__,
+                    )
+                _refresh_failing = True
+            else:
+                if _refresh_failing:
+                    logger.info("selection metrics refresh works again")
+                _refresh_failing = False
+        cutoff = time.monotonic() - REFRESH_COALESCE_SECONDS
+        for agent_id in [a for a, t in _last_refresh.items() if t < cutoff and a not in _dirty]:
+            del _last_refresh[agent_id]
+
+
+async def drain_refreshes(timeout: float = 5.0) -> None:
+    """Wait for every requested refresh to run; at shutdown, and in tests."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while _refresher is not None and not _refresher.done() and loop.time() < deadline:
+        await asyncio.sleep(0.005)
+
+
+def _reset_refresh() -> None:
+    global _refresher, _refresh_wake, _refresh_failing
+    _refreshed_callbacks.clear()
+    _dirty.clear()
+    _last_refresh.clear()
+    _refresher = None
+    _refresh_wake = None
+    _refresh_failing = False
