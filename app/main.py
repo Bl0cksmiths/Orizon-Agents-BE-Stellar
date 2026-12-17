@@ -349,6 +349,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # The boot tasks and the snapshot builds first: each may still be reading
     # through the stores and the read pool that the steps below close.
     await _stop_boot_tasks()
+    # The admission probes and lazy mirror loads still running: they read the
+    # binding store, which closes below, and must not rebuild it once it has.
+    await admission_svc.stop()
     await snapshots.stop()
     # Before anything else in the shutdown: a retry sitting in a 120 s sleep
     # would otherwise still be pending when the loop closes.
@@ -382,9 +385,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # Release the binding store's connection pool. A no-op for the in-memory
     # store, which is what runs whenever DATABASE_URL is unset.
     await close_binding_store()
-    # Admission: stop the probes still running, then hand back its pool. A
-    # no-op when the flag was off, since nothing built the store.
-    await admission_svc.stop()
+    # Admission's pool, handed back. A no-op when the flag was off, since
+    # nothing built the store.
     await admission_svc.close_admission_store()
     # The dispute store's pool, on the same terms: also a no-op in-memory, and
     # also the one place its Postgres connections are handed back — a settlement
