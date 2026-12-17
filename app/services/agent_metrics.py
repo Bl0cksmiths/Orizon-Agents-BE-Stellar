@@ -173,6 +173,15 @@ class MetricsStore(Protocol):
         """
         ...
 
+    async def touch_liveness(
+        self, agent_id: str, *, last_claim_at: float | None = None, last_seen_at: float | None = None
+    ) -> None:
+        """Move an agent's liveness forward, making a never-computed row if it has none.
+
+        Each time only ever moves forward; the derived signals are untouched.
+        """
+        ...
+
     async def derive(self, agent_id: str, *, since: float, owner: str | None, now: float) -> AgentMetrics:
         """One agent's signals from `since`, as of `now`; nothing is written.
 
@@ -316,6 +325,18 @@ class InMemoryMetricsStore:
             last_seen_at=max((o.at for o in delivered), default=None),
             last_claim_at=None,
             updated_at=now,
+        )
+
+    async def touch_liveness(
+        self, agent_id: str, *, last_claim_at: float | None = None, last_seen_at: float | None = None
+    ) -> None:
+        current = self.metrics.get(agent_id) or _never_computed(agent_id)
+        self._put_row(
+            replace(
+                current,
+                last_claim_at=_later(current.last_claim_at, last_claim_at),
+                last_seen_at=_later(current.last_seen_at, last_seen_at),
+            )
         )
 
     def _paid_by_other(self, charge: ChainEventRow, owner: str) -> bool:
@@ -529,6 +550,16 @@ ON CONFLICT (agent_id) DO NOTHING
 
 _SELECT_METRICS_SQL = "SELECT * FROM agent_metrics WHERE agent_id = ANY($1::text[])"
 
+# Liveness only (S2-10's probe, S2-40's claims): GREATEST ignores a NULL, so
+# a time not given leaves the stored one, and neither ever moves backwards.
+_TOUCH_LIVENESS_SQL = """
+INSERT INTO agent_metrics (agent_id, window_days, last_claim_at, last_seen_at, updated_at)
+VALUES ($1, $2, $3, $4, 0)
+ON CONFLICT (agent_id) DO UPDATE SET
+    last_claim_at = GREATEST(agent_metrics.last_claim_at, EXCLUDED.last_claim_at),
+    last_seen_at = GREATEST(agent_metrics.last_seen_at, EXCLUDED.last_seen_at)
+"""
+
 # The derivation, over one agent's window ($2 = its start). p90 is of the
 # DELIVERED latencies: a failure's latency says how it failed, not how fast.
 _DERIVE_DISPATCHES_SQL = """
@@ -711,6 +742,13 @@ class PostgresMetricsStore:
             return 0
         async with self._connection() as conn:
             return _affected(await conn.execute(_ENSURE_ROWS_SQL, list(agent_ids), WINDOW_DAYS))
+
+    @outage_boundary(STORE_NAME)
+    async def touch_liveness(
+        self, agent_id: str, *, last_claim_at: float | None = None, last_seen_at: float | None = None
+    ) -> None:
+        async with self._connection() as conn:
+            await conn.execute(_TOUCH_LIVENESS_SQL, agent_id, WINDOW_DAYS, last_claim_at, last_seen_at)
 
     @outage_boundary(STORE_NAME)
     async def derive(self, agent_id: str, *, since: float, owner: str | None, now: float) -> AgentMetrics:
@@ -965,6 +1003,7 @@ def reset() -> None:
     _recorded_callbacks.clear()
     _store = None
     _reset_refresh()
+    _reset_liveness()
 
 
 # ── derivation: one agent's row, refreshed on activity ────────────────────
@@ -1121,3 +1160,80 @@ def _reset_refresh() -> None:
     _refresher = None
     _refresh_wake = None
     _refresh_failing = False
+
+
+# ── liveness hooks: S2-10's probe and S2-40's pull lane ───────────────────
+
+
+async def touch_liveness(agent_id: str, last_claim_at: float | None = None, last_seen_at: float | None = None) -> None:
+    """Move `agent_id`'s claim and seen times forward (S2-40's write-behind flush).
+
+    Makes a never-computed row for an agent without one; never moves a time
+    backwards; never touches the derived signals. Raises StoreUnavailable.
+    """
+    if last_claim_at is None and last_seen_at is None:
+        return
+    await get_metrics_store().touch_liveness(agent_id, last_claim_at=last_claim_at, last_seen_at=last_seen_at)
+
+
+_seen: dict[str, float] = {}  # agent -> latest passing probe, waiting to be written
+_liveness_writer: asyncio.Task[None] | None = None
+_liveness_failing = False
+
+
+def note_seen(agent_id: str, ok: bool, at: float) -> None:
+    """S2-10's probe listener: a passing probe marks the agent seen at `at`.
+
+    Never raises, never awaits: the time is queued and written by a task that
+    exits once there is nothing left. A probe is not a dispatch outcome, and a
+    failed one says nothing about when the agent was last seen.
+    """
+    global _liveness_writer
+    try:
+        if not ok:
+            return
+        _seen[agent_id] = max(at, _seen.get(agent_id, at))
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # no loop: written with the next probe
+        if _liveness_writer is None or _liveness_writer.done() or _liveness_writer.get_loop() is not loop:
+            _liveness_writer = loop.create_task(_write_seen(), name="selection-metrics-liveness")
+    except Exception:
+        logger.exception("could not note a passing probe for %s", agent_id)
+
+
+async def _write_seen() -> None:
+    global _liveness_failing
+    while _seen:
+        agent_id = next(iter(_seen))
+        at = _seen.pop(agent_id)
+        try:
+            await touch_liveness(agent_id, last_seen_at=at)
+        except Exception as e:
+            if not _liveness_failing:
+                logger.warning(
+                    "could not store an agent's liveness (%s); it is dropped, and the next probe tries again — "
+                    "said once per outage",
+                    type(e).__name__,
+                )
+            _liveness_failing = True
+        else:
+            if _liveness_failing:
+                logger.info("agent liveness is stored again")
+            _liveness_failing = False
+
+
+async def drain_liveness(timeout: float = 5.0) -> None:
+    """Wait for every noted probe to be written; at shutdown, and in tests."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while _liveness_writer is not None and not _liveness_writer.done() and loop.time() < deadline:
+        await asyncio.sleep(0.005)
+
+
+def _reset_liveness() -> None:
+    global _liveness_writer, _liveness_failing
+    _seen.clear()
+    _liveness_writer = None
+    _liveness_failing = False
