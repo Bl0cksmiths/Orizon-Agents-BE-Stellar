@@ -129,6 +129,8 @@ def test_a_scorer_deployment_reports_the_full_payload(client, monkeypatch):
             "idle_pause_seconds": 600.0,
             "pausing_cells": ["adoption", "overview"],
         },
+        # The admission gate is off in the hermetic suite (S2-10): nothing counted.
+        "admission": {"enabled": False, "states": {}, "probes_last_hour": 0},
         # No Claude or jev key in the hermetic suite (app/llm/testing.py).
         "orchestrator": offline_readiness(),
     }
