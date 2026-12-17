@@ -22,14 +22,22 @@ rotated keeps the kind its rows were stored under.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from stellar_sdk import Address, scval
-from stellar_sdk.soroban_rpc import EventInfo
+from stellar_sdk.exceptions import SorobanRpcErrorResponse
+from stellar_sdk.soroban_rpc import EventFilter, EventFilterType, EventInfo, GetHealthResponse
 
 from ..config import settings
+from ..stellar import client as sc
+from . import activity, agent_metrics
+from .agent_metrics import InMemoryMetricsStore, MetricsStore, StoredCursor
 
 logger = logging.getLogger(__name__)
 
@@ -115,8 +123,11 @@ _warned: set[tuple[str, str]] = set()
 
 
 def reset() -> None:
-    """Forget what this process has warned about (tests)."""
+    """Forget the process's ingester and what it has warned about (tests)."""
+    global _ingester, _task
     _warned.clear()
+    _ingester = None
+    _task = None
 
 
 def _warn_once(contract: str, reason: str, detail: str) -> None:
@@ -201,3 +212,418 @@ def _jsonable(value: Any) -> Any:
         return {str(_jsonable(k)): _jsonable(v) for k, v in value.items()}
     to_xdr = getattr(value, "to_xdr", None)
     return str(to_xdr()) if callable(to_xdr) else str(value).replace(_NUL, _REPLACEMENT)
+
+
+# ── the ingest loop ────────────────────────────────────────────────────────
+#
+# Every INGEST_POLL_SECONDS: one getHealth (about 200 B; never getLatestLedger,
+# which on RPC 30 is about 600 KB of ledger metadata for the same integer),
+# then getEvents per watched contract from its own cursor. Postgres is written
+# only when there is something new to store, or when a cursor has run
+# IDLE_CHECKPOINT_LEDGERS past its stored position with nothing to show for it.
+
+INGEST_POLL_SECONDS = 60.0
+# Events per getEvents call. One call also scans at most 10,000 ledgers
+# (observed on testnet), so a full 120,960-ledger backfill is 13 calls.
+PAGE_EVENT_LIMIT = 200
+# Per contract per tick: enough for a whole backfill in one tick.
+MAX_PAGES_PER_TICK = 14
+# The whole tick, every contract included: RPC reads hold a thread of the
+# bounded pool route handlers share, so a slow node cannot hold it for long.
+TICK_BUDGET_SECONDS = 20.0
+# The node's oldest ledger moves about one ledger every five seconds while we
+# work; a cursor this close to it would race into a refusal, so it is treated
+# as already out of range and the read starts this far inside.
+RETENTION_SAFETY_LEDGERS = 60
+# How far past the node's latest ledger a cursor may sit and still be lag (a
+# node behind a balancer) rather than a network reset: about an hour.
+AHEAD_TOLERANCE_LEDGERS = 720
+# With nothing new to store, the stored cursor is still moved once it falls
+# this far behind (about three days), so a quiet week does not leave it to age
+# out of the RPC's seven-day window and come back as a false gap.
+IDLE_CHECKPOINT_LEDGERS = 51_840
+
+# The node's answer to a cursor or startLedger outside its range, on either
+# side: "startLedger must be within the ledger range: <oldest> - <latest>".
+_RANGE_REFUSED = -32600
+
+Position = Literal["stale", "in_range", "ahead", "regressed"]
+
+
+def classify(ledger: int, *, oldest: int, latest: int) -> Position:
+    """Where a cursor's ledger sits against the node's range.
+
+    stale: below the oldest ledger (or within the safety margin of it), so
+    the ledgers in between are gone; ahead: past the latest ledger by no more
+    than AHEAD_TOLERANCE_LEDGERS, which is lag; regressed: further past it,
+    which is a network that went backwards (a testnet reset).
+    """
+    if ledger < oldest + RETENTION_SAFETY_LEDGERS:
+        return "stale"
+    if ledger > latest + AHEAD_TOLERANCE_LEDGERS:
+        return "regressed"
+    if ledger > latest:
+        return "ahead"
+    return "in_range"
+
+
+def token_ledger(token: str) -> int | None:
+    """The ledger of a getEvents cursor (a TOID: the ledger is its top 32 bits)."""
+    try:
+        return int(token.split("-", 1)[0]) >> 32
+    except ValueError:
+        return None
+
+
+@dataclass
+class _Cursor:
+    """One contract's position, in memory. The stored one may be behind it."""
+
+    watched: Watched
+    last_ledger: int | None = None  # read through (in memory)
+    paging_token: str | None = None
+    stored_ledger: int | None = None  # what `chain_cursor` holds
+    baseline: int | None = None  # what the next checkpoint counts from
+    gap: tuple[int, int] | None = None  # (read through, resumed at) when retention was outrun
+    lag_ledgers: int | None = None
+    last_event_at: float | None = None
+
+
+@dataclass(frozen=True)
+class ContractStatus:
+    contract: str
+    kind: ContractKind
+    last_ledger: int | None
+    stored_ledger: int | None
+    lag_ledgers: int | None
+    gap: tuple[int, int] | None
+    last_event_at: float | None
+    buffered: int
+
+
+@dataclass(frozen=True)
+class IngestStatus:
+    """What `/readiness` shows, from memory only."""
+
+    enabled: bool
+    running: bool
+    last_tick_at: float | None
+    buffered: int
+    contracts: tuple[ContractStatus, ...]
+
+
+def _filter(contract: str) -> list[EventFilter]:
+    return [EventFilter(type=EventFilterType.CONTRACT, contractIds=[contract])]
+
+
+class ChainIngester:
+    """Follows every watched contract from its own cursor and stores what it finds.
+
+    `store` defaults to the process's metrics store; `clock` (monotonic) times
+    the tick budget; `idle` says whether the API is idle (activity.idle).
+    """
+
+    def __init__(
+        self,
+        store: MetricsStore | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        idle: Callable[[], bool] | None = None,
+    ) -> None:
+        self._store = store
+        self._clock = clock
+        self._idle = idle or activity.idle
+        self._cursors: dict[str, _Cursor] = {}
+        self._stored: dict[str, StoredCursor] = {}
+        self._loaded = False
+        self._failing: dict[str, int] = {}
+        self._store_failing = False
+        self.last_tick_at: float | None = None
+
+    def _db(self) -> MetricsStore:
+        return self._store if self._store is not None else agent_metrics.get_metrics_store()
+
+    async def tick(self) -> None:
+        """One pass over every watched contract, bounded by pages and time."""
+        started = self._clock()
+        self.last_tick_at = time.time()
+        if not await self._load():
+            return
+        health = await self._health()
+        if health is None:
+            return
+        for watched in watched_contracts():
+            if self._clock() - started >= TICK_BUDGET_SECONDS:
+                break
+            await self._ingest(self._cursor(watched), health, started)
+
+    async def _load(self) -> bool:
+        """Read the stored cursors once; until that succeeds nothing is read."""
+        if self._loaded:
+            return True
+        try:
+            self._stored = await self._db().load_cursors()
+        except Exception as e:
+            self._store_failed(e, "read the stored cursors")
+            return False
+        self._store_ok()
+        self._loaded = True
+        return True
+
+    def _cursor(self, watched: Watched) -> _Cursor:
+        cur = self._cursors.get(watched.contract)
+        if cur is None:
+            cur = _Cursor(watched)
+            stored = self._stored.get(watched.contract)
+            if stored is not None:
+                cur.last_ledger = cur.stored_ledger = cur.baseline = stored.last_ledger
+                cur.paging_token = stored.paging_token
+            self._cursors[watched.contract] = cur
+        return cur
+
+    async def _health(self) -> GetHealthResponse | None:
+        try:
+            health = await asyncio.to_thread(sc.get_health)
+        except Exception as e:
+            self._rpc_failed("health", "the rpc's health", e)
+            return None
+        self._rpc_ok("health", "the rpc's health")
+        return health
+
+    async def _ingest(self, cur: _Cursor, health: GetHealthResponse, started: float) -> None:
+        w = cur.watched
+        token = cur.paging_token
+        start: int | None = None
+        if cur.last_ledger is None:
+            # A contract never read: backfill the node's whole retention window.
+            start = max(
+                health.oldest_ledger + RETENTION_SAFETY_LEDGERS,
+                health.latest_ledger - health.ledger_retention_window + 1,
+            )
+            cur.baseline = start
+        else:
+            position = classify(cur.last_ledger, oldest=health.oldest_ledger, latest=health.latest_ledger)
+            if position == "ahead":
+                cur.lag_ledgers = 0
+                return
+            if position != "in_range":
+                start, token = self._reset(cur, position, health, cur.last_ledger), None
+            elif token is None:
+                start = cur.last_ledger  # inclusive: a re-read ledger costs nothing
+        label = f"{w.kind} {w.contract}"
+        rows: list[ChainEventRow] = []
+        last, latest = cur.last_ledger, health.latest_ledger
+        pages, retried = 0, False
+        while pages < MAX_PAGES_PER_TICK and self._clock() - started < TICK_BUDGET_SECONDS:
+            try:
+                page = await asyncio.to_thread(
+                    sc.get_events_page,
+                    start_ledger=start if token is None else None,
+                    filters=_filter(w.contract),
+                    cursor=token,
+                    limit=PAGE_EVENT_LIMIT,
+                )
+            except SorobanRpcErrorResponse as e:
+                if e.code != _RANGE_REFUSED or retried:
+                    self._rpc_failed(w.contract, label, e)
+                    break
+                # Refused as out of range. Never retried as it is: the range is
+                # read again, and the position judged against that.
+                retried = True
+                fresh = await self._health()
+                sent = token_ledger(token) if token else start
+                if fresh is None or sent is None:
+                    break
+                position = classify(sent, oldest=fresh.oldest_ledger, latest=fresh.latest_ledger)
+                if position in ("in_range", "ahead"):
+                    self._rpc_failed(w.contract, label, e)
+                    break
+                start, token = self._reset(cur, position, fresh, sent), None
+                continue
+            except Exception as e:  # a timeout, a dropped connection, a page that fails validation
+                self._rpc_failed(w.contract, label, e)
+                break
+            pages += 1
+            self._rpc_ok(w.contract, label)
+            rows.extend(row for row in (decode_event(w, ev) for ev in page.events) if row is not None)
+            next_token = page.cursor or (page.events[-1].id if page.events else "")
+            if not next_token:
+                break
+            token, start = next_token, None
+            last = token_ledger(token) or last
+            latest = page.latest_ledger
+            if len(page.events) < PAGE_EVENT_LIMIT and last is not None and last >= latest:
+                break
+        if token is None or last is None or (token == cur.paging_token and not rows):
+            return
+        cur.lag_ledgers = max(0, latest - last)
+        await self._take(cur, rows, token, last)
+
+    def _reset(self, cur: _Cursor, position: Position, health: GetHealthResponse, read_through: int) -> int:
+        """Move a stale or regressed cursor to just inside the node's range; the new start."""
+        w = cur.watched
+        start = health.oldest_ledger + RETENTION_SAFETY_LEDGERS
+        if position == "stale":
+            cur.gap = (read_through, start)
+            logger.warning(
+                "chain ingest: %s %s outran the rpc's retention — read through ledger %d, resuming at %d; "
+                "the ledgers between are a gap, shown on /readiness",
+                w.kind,
+                w.contract,
+                read_through,
+                start,
+            )
+        else:
+            logger.warning(
+                "chain ingest: %s %s cursor at ledger %d is far past the node's latest %d — the ledger "
+                "regressed (a network reset?); re-reading from %d",
+                w.kind,
+                w.contract,
+                read_through,
+                health.latest_ledger,
+                start,
+            )
+        cur.paging_token = None
+        cur.baseline = start
+        return start
+
+    async def _take(self, cur: _Cursor, rows: list[ChainEventRow], token: str, last: int) -> None:
+        """Store what a pass found and move the cursor; with nothing found, move it in memory."""
+        if rows:
+            if not await self._write(cur, rows, token, last):
+                return  # the cursor stays, and the next tick reads the same events
+            cur.last_event_at = max(r.at for r in rows)
+        cur.last_ledger, cur.paging_token = last, token
+        if not rows and cur.baseline is not None and last - cur.baseline >= IDLE_CHECKPOINT_LEDGERS:
+            await self._write(cur, [], token, last)
+
+    async def _write(self, cur: _Cursor, rows: list[ChainEventRow], token: str, last: int) -> bool:
+        """Rows and the cursor in one transaction (or the cursor alone); whether it landed."""
+        w = cur.watched
+        try:
+            if rows:
+                added = await self._db().append_events(rows, contract=w.contract, last_ledger=last, paging_token=token)
+            else:
+                await self._db().put_cursor(w.contract, last, token)
+        except Exception as e:
+            self._store_failed(e, f"store {len(rows)} events of {w.kind} {w.contract}")
+            return False
+        self._store_ok()
+        cur.stored_ledger = max(cur.stored_ledger or last, last)
+        cur.baseline = last
+        if rows:
+            logger.info(
+                "chain ingest: stored %d new events of %s %s through ledger %d", added, w.kind, w.contract, last
+            )
+        return True
+
+    def _rpc_failed(self, key: str, label: str, e: Exception) -> None:
+        count = self._failing.get(key, 0) + 1
+        self._failing[key] = count
+        if count == 1:
+            logger.warning(
+                "chain ingest: reading %s failed (%s: %s); the cursor stays and the next tick tries again — "
+                "said once per outage",
+                label,
+                type(e).__name__,
+                e,
+            )
+        else:
+            logger.debug("chain ingest: reading %s failed again (%s)", label, type(e).__name__)
+
+    def _rpc_ok(self, key: str, label: str) -> None:
+        count = self._failing.pop(key, 0)
+        if count:
+            logger.info("chain ingest: %s answers again after %d failed reads", label, count)
+
+    def _store_failed(self, e: Exception, what: str) -> None:
+        if not self._store_failing:
+            logger.warning(
+                "chain ingest: could not %s (%s); nothing is lost — the rpc keeps the events and the cursor "
+                "waits — said once per outage",
+                what,
+                type(e).__name__,
+            )
+        self._store_failing = True
+
+    def _store_ok(self) -> None:
+        if self._store_failing:
+            logger.info("chain ingest: the metrics store answers again")
+        self._store_failing = False
+
+    def status(self, *, enabled: bool | None = None, running: bool = False) -> IngestStatus:
+        """This ingester's position, from memory; `enabled` defaults to the setting."""
+        contracts = tuple(
+            ContractStatus(
+                contract=w.contract,
+                kind=w.kind,
+                last_ledger=cur.last_ledger if cur else None,
+                stored_ledger=cur.stored_ledger if cur else None,
+                lag_ledgers=cur.lag_ledgers if cur else None,
+                gap=cur.gap if cur else None,
+                last_event_at=cur.last_event_at if cur else None,
+                buffered=0,
+            )
+            for w in watched_contracts()
+            for cur in (self._cursors.get(w.contract),)
+        )
+        return IngestStatus(
+            enabled=settings.chain_ingest_enabled if enabled is None else enabled,
+            running=running,
+            last_tick_at=self.last_tick_at,
+            buffered=sum(c.buffered for c in contracts),
+            contracts=contracts,
+        )
+
+
+# The process's ingester and its loop.
+_ingester: ChainIngester | None = None
+_task: asyncio.Task[None] | None = None
+
+
+async def _loop(ingester: ChainIngester) -> None:
+    while True:
+        try:
+            await ingester.tick()
+        except Exception:
+            logger.exception("chain ingest: a tick failed; every cursor stays where it was")
+        await asyncio.sleep(INGEST_POLL_SECONDS)
+
+
+def start() -> bool:
+    """Start the loop; whether it runs. A no-op unless CHAIN_INGEST_ENABLED and an id is set."""
+    global _ingester, _task
+    if _task is not None and not _task.done():
+        return True
+    if not settings.chain_ingest_enabled:
+        logger.info("chain ingest: off (CHAIN_INGEST_ENABLED is false)")
+        return False
+    watched = watched_contracts()
+    if not watched:
+        logger.warning("chain ingest: CHAIN_INGEST_ENABLED is on but no escrow or ledger id is set; nothing to watch")
+        return False
+    _ingester = ChainIngester()
+    _task = asyncio.get_running_loop().create_task(_loop(_ingester), name="chain-ingest")
+    logger.info(
+        "chain ingest: following %s every %.0f s",
+        ", ".join(f"{w.kind} {w.contract}" for w in watched),
+        INGEST_POLL_SECONDS,
+    )
+    return True
+
+
+async def stop() -> None:
+    """Stop the loop; safe when it never started."""
+    global _task
+    task, _task = _task, None
+    if task is not None and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+def status() -> IngestStatus:
+    """The ingester as `/readiness` shows it: memory only, never a database read."""
+    running = _task is not None and not _task.done()
+    ingester = _ingester or ChainIngester(InMemoryMetricsStore())
+    return ingester.status(enabled=settings.chain_ingest_enabled, running=running)
