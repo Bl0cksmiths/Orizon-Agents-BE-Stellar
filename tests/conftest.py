@@ -159,6 +159,21 @@ def isolated_snapshots(monkeypatch):
     snapshot_store.forget_persisted()
 
 
+@pytest.fixture(autouse=True)
+def fresh_admission():
+    """Every test starts with no admission store, mirror, listeners or probe state (S2-10).
+
+    All of it is module-global, like the snapshots above, so one test's
+    admission rows, probe cooldowns or registered `on_probe_done` listeners
+    would otherwise reach the next.
+    """
+    from app.services import admission
+
+    admission.reset_all()
+    yield
+    admission.reset_all()
+
+
 @pytest.fixture
 def pre_pipeline_routing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Routing policy as it stood before the agent-pipelines work.
