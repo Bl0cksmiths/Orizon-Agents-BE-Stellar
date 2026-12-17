@@ -389,13 +389,28 @@ class ExternalHttpWorker(Worker):
         self.endpoint_url = endpoint_url
         self._client = client
 
-    async def run(
+    def build_envelope(
         self,
         intent: str,
         rationale: str,
-        context: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        dispatch_id = secrets.token_hex(8)
+        context: dict[str, Any] | None,
+        *,
+        dispatch_id: str,
+        deadline_seconds: float | None = None,
+        probe: bool = False,
+    ) -> bytes:
+        """The envelope v2 bytes for one dispatch: what is signed and what is sent.
+
+        Shared by the paid step (`run`) and the admission probe
+        (`app/services/admission.py`), so "passed admission" and "can be
+        dispatched to" are judged on the same envelope. `probe` adds
+        `"probe": true` and nothing else, and only when set: a paid envelope is
+        byte-identical to the one before this split (pinned in
+        tests/test_external_http_dispatch_hardening.py). `deadline_seconds`
+        defaults to DISPATCH_DEADLINE_SECONDS, read at call time.
+        """
+        if deadline_seconds is None:
+            deadline_seconds = DISPATCH_DEADLINE_SECONDS
         payload: dict[str, Any] = {
             "v": ENVELOPE_VERSION,
             "agent_id": self.id,
@@ -413,13 +428,28 @@ class ExternalHttpWorker(Worker):
             # absolute deadline, because the operator doc tells verifiers to
             # tolerate ±300 s of clock skew — three times this whole budget —
             # so an absolute timestamp could not be turned into a usable one.
-            # Emitted from the constant so the wire value can never drift from
-            # what is actually enforced. NOTE it is conservative by design: our
-            # clock starts BEFORE connect, so an operator timing from receipt
-            # always has less real budget than this number, never more.
-            "deadline_ms": int(DISPATCH_DEADLINE_SECONDS * 1000),
+            # Emitted from the deadline actually enforced, so the wire value can
+            # never drift from it. NOTE it is conservative by design: our clock
+            # starts BEFORE connect, so an operator timing from receipt always
+            # has less real budget than this number, never more.
+            "deadline_ms": int(deadline_seconds * 1000),
         }
-        headers = {
+        if probe:
+            # Unknown keys are ignored by the reference agent's envelope check,
+            # so an agent that does not know the flag still answers the probe.
+            payload["probe"] = True
+        # Serialized ONCE, here, and those exact bytes are what we sign and what
+        # we send. httpx's `json=` encodes with separators=(",", ":") and
+        # ensure_ascii=False, which differs from json.dumps() defaults — so
+        # signing json.dumps(payload) while sending json=payload would sign
+        # bytes the operator never receives. That breaks only when the payload
+        # contains non-ASCII, i.e. it passes every ASCII test and fails in
+        # production on the first accented character.
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    def base_headers(self, dispatch_id: str) -> dict[str, str]:
+        """The request headers every dispatch carries, before its signature."""
+        return {
             "Content-Type": "application/json",
             "Idempotency-Key": dispatch_id,
             "User-Agent": _USER_AGENT,
@@ -433,14 +463,16 @@ class ExternalHttpWorker(Worker):
             # is the cheaper side of the trade.
             "Accept-Encoding": "identity",
         }
-        # Serialized ONCE, here, and those exact bytes are what we sign and what
-        # we send. httpx's `json=` encodes with separators=(",", ":") and
-        # ensure_ascii=False, which differs from json.dumps() defaults — so
-        # signing json.dumps(payload) while sending json=payload would sign
-        # bytes the operator never receives. That breaks only when the payload
-        # contains non-ASCII, i.e. it passes every ASCII test and fails in
-        # production on the first accented character.
-        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    async def run(
+        self,
+        intent: str,
+        rationale: str,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        dispatch_id = secrets.token_hex(8)
+        body = self.build_envelope(intent, rationale, context, dispatch_id=dispatch_id)
+        headers = self.base_headers(dispatch_id)
         # Signed over the destination URL AND these bytes, so a signature
         # captured by one operator cannot be replayed at another — the verifier
         # has to supply their own endpoint URL to rebuild the message. Empty
@@ -450,7 +482,14 @@ class ExternalHttpWorker(Worker):
         headers.update(sign_dispatch(self.endpoint_url, body))
         return await self._dispatch(body, headers, dispatch_id)
 
-    async def _dispatch(self, body: bytes, headers: dict[str, str], dispatch_id: str) -> dict[str, Any]:
+    async def _dispatch(
+        self,
+        body: bytes,
+        headers: dict[str, str],
+        dispatch_id: str,
+        *,
+        deadline_seconds: float | None = None,
+    ) -> dict[str, Any]:
         # Validated HERE, per dispatch, rather than in __init__, for two reasons.
         # (1) Blast radius: execution_svc._run calls get_worker OUTSIDE its
         #     per-step try/except, so a worker that raised at construction would
@@ -490,7 +529,11 @@ class ExternalHttpWorker(Worker):
         try:
             # One deadline for the whole dispatch, retry included — a monotonic
             # clock so a wall-clock adjustment mid-dispatch cannot extend it.
-            deadline = time.monotonic() + DISPATCH_DEADLINE_SECONDS
+            # The paid step's 100 s unless the caller set its own (the
+            # admission probe's 30 s); read at call time, not bound at import.
+            if deadline_seconds is None:
+                deadline_seconds = DISPATCH_DEADLINE_SECONDS
+            deadline = time.monotonic() + deadline_seconds
             attempts = 0
             while True:
                 attempts += 1
@@ -499,9 +542,11 @@ class ExternalHttpWorker(Worker):
                     raise ExternalDispatchError(
                         "response_timeout",
                         f"external dispatch {dispatch_id} to {self.id}: "
-                        f"exceeded the {DISPATCH_DEADLINE_SECONDS:.0f}s dispatch deadline",
+                        f"exceeded the {deadline_seconds:.0f}s dispatch deadline",
                     )
-                result = await self._attempt(client, body, headers, dispatch_id, remaining, attempts)
+                result = await self._attempt(
+                    client, body, headers, dispatch_id, remaining, attempts, deadline_seconds=deadline_seconds
+                )
                 if result is not None:
                     return result
         finally:
@@ -516,6 +561,8 @@ class ExternalHttpWorker(Worker):
         dispatch_id: str,
         remaining: float,
         attempts: int,
+        *,
+        deadline_seconds: float | None = None,
     ) -> dict[str, Any] | None:
         """One send of the dispatch within `remaining` seconds: the operator's
         answer, or None when a first attempt could not connect and is retried.
@@ -528,7 +575,8 @@ class ExternalHttpWorker(Worker):
             # retried — the request was on the wire and may have run.
             raise ExternalDispatchError(
                 "response_timeout",
-                f"external dispatch {dispatch_id} to {self.id}: no response within {DISPATCH_DEADLINE_SECONDS:.0f}s",
+                f"external dispatch {dispatch_id} to {self.id}: no response within "
+                f"{DISPATCH_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds:.0f}s",
             ) from e
         except EndpointPolicyError as e:
             # The host resolved into a blocked range at CONNECT time —
