@@ -426,6 +426,7 @@ def _unbind(client, agent_id: str, owner: Keypair):
 
 def test_a_bind_creates_a_bound_row_and_an_unbind_takes_it_back(client, admission_on, monkeypatch, agent_id, owner):
     owned_by(monkeypatch, owner.public_key)
+    probes_to(monkeypatch, state="bound")  # the bind auto-probe (OD-B9), kept off the network
 
     assert _bind(client, monkeypatch, agent_id, owner).status_code == 200
     row = asyncio.run(admission.get_admission_store().get(agent_id))
@@ -450,6 +451,7 @@ def test_bind_and_unbind_never_build_the_store_while_the_flag_is_off(client, mon
 
 def test_an_admission_outage_never_fails_a_bind(client, admission_on, monkeypatch, agent_id, owner):
     owned_by(monkeypatch, owner.public_key)
+    probes_to(monkeypatch, error=StoreUnavailable(admission.STORE_NAME, ConnectionRefusedError()))
 
     def _down() -> Any:
         raise StoreUnavailable(admission.STORE_NAME, ConnectionRefusedError())
@@ -524,3 +526,54 @@ def test_readiness_counts_admission_from_memory_and_opens_no_pool(client, admiss
 
     assert block == {"enabled": True, "states": {"canary": 1, "bound": 2}, "probes_last_hour": 0}
     assert not admission._mirror_tasks
+
+
+# ── the bind auto-probe (OD-B9) ─────────────────────────────────
+
+
+def _settle(client) -> None:
+    """Let the TestClient's loop run the background probe a bind scheduled."""
+    for _ in range(50):
+        if not admission._auto_tasks:
+            return
+        client.get("/health")
+        time.sleep(0.01)
+
+
+def test_a_bind_probes_the_agent_in_the_background(client, admission_on, monkeypatch, agent_id, owner):
+    owned_by(monkeypatch, owner.public_key)
+    calls = probes_to(monkeypatch)
+
+    assert _bind(client, monkeypatch, agent_id, owner).status_code == 200
+    _settle(client)
+
+    assert calls == [(agent_id, "bind")]
+
+
+def test_a_bind_while_the_flag_is_off_probes_nothing(client, monkeypatch, agent_id, owner):
+    owned_by(monkeypatch, owner.public_key)
+    calls = probes_to(monkeypatch)
+
+    assert _bind(client, monkeypatch, agent_id, owner).status_code == 200
+
+    assert calls == []
+    assert not admission._auto_tasks
+
+
+def test_a_failing_bind_probe_is_logged_and_swallowed(client, admission_on, monkeypatch, agent_id, owner, caplog):
+    owned_by(monkeypatch, owner.public_key)
+    probes_to(monkeypatch, error=admission.NotBound(agent_id))
+
+    with caplog.at_level("INFO"):
+        assert _bind(client, monkeypatch, agent_id, owner).status_code == 200
+        _settle(client)
+
+    assert f"admission: bind probe skipped agent_id={agent_id} reason=NotBound" in caplog.text
+    assert "s3cr3t" not in caplog.text
+
+
+def test_the_bind_probe_sets_the_owner_cooldown(admission_on):
+    # run_probe stamps the cooldown for every trigger, the bind one included.
+    admission._last_started["agt_cool1"] = time.monotonic()
+
+    assert admission.cooldown_remaining("agt_cool1") > 59
