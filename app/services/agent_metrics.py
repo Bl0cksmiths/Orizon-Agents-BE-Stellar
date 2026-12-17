@@ -24,8 +24,10 @@ asks for an agent's row to be refreshed — all of them activity.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
-from dataclasses import dataclass
+import time
+from collections import OrderedDict, deque
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 
 from .chain_ingest import ChainEventRow
@@ -157,3 +159,139 @@ class MetricsStore(Protocol):
         ...
 
     async def close(self) -> None: ...
+
+
+# Caps for the in-memory store: a DB-less demo or test run must not grow
+# without bound. Sized from a busy testnet month: a few hundred events, a few
+# thousand dispatches, the whole agent registry.
+_MAX_MEMORY_EVENTS = 20_000
+_MAX_MEMORY_OUTCOMES = 20_000
+_MAX_MEMORY_AGENTS = 2_000
+
+
+class InMemoryMetricsStore:
+    """The four tables in process memory, for the hermetic suite and a DB-less demo.
+
+    Same contract as the Postgres store, bounded: past a cap the oldest event,
+    outcome or least recently written row goes. Nothing here survives a
+    restart, and the boot line says so (`get_metrics_store`).
+    """
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.time,
+        max_events: int = _MAX_MEMORY_EVENTS,
+        max_outcomes: int = _MAX_MEMORY_OUTCOMES,
+        max_agents: int = _MAX_MEMORY_AGENTS,
+    ) -> None:
+        self._clock = clock
+        self._max_events = max_events
+        self._max_agents = max_agents
+        self.events: OrderedDict[tuple[str, str], ChainEventRow] = OrderedDict()
+        self.cursors: dict[str, StoredCursor] = {}
+        self.outcomes: deque[DispatchOutcome] = deque(maxlen=max_outcomes)
+        self.metrics: OrderedDict[str, AgentMetrics] = OrderedDict()
+        self._pruned_at: float | None = None
+
+    async def load_cursors(self) -> dict[str, StoredCursor]:
+        return dict(self.cursors)
+
+    async def append_events(
+        self, rows: Sequence[ChainEventRow], *, contract: str, last_ledger: int, paging_token: str | None
+    ) -> int:
+        added = 0
+        for row in rows:
+            key = (row.contract, row.event_id)
+            if key in self.events:
+                continue
+            self.events[key] = row
+            added += 1
+            while len(self.events) > self._max_events:
+                self.events.popitem(last=False)
+        self._move_cursor(contract, last_ledger, paging_token)
+        return added
+
+    async def put_cursor(self, contract: str, last_ledger: int, paging_token: str | None) -> None:
+        self._move_cursor(contract, last_ledger, paging_token)
+
+    def _move_cursor(self, contract: str, last_ledger: int, paging_token: str | None) -> None:
+        current = self.cursors.get(contract)
+        if current is not None and current.last_ledger > last_ledger:
+            self.cursors[contract] = replace(current, updated_at=self._clock())
+            return
+        self.cursors[contract] = StoredCursor(contract, last_ledger, paging_token, self._clock())
+
+    async def count_events(self, contract: str) -> int:
+        return sum(1 for c, _ in self.events if c == contract)
+
+    async def record_outcomes(self, outcomes: Sequence[DispatchOutcome]) -> None:
+        now = self._clock()
+        if self._pruned_at is None or now - self._pruned_at >= PRUNE_INTERVAL_SECONDS:
+            self._pruned_at = now
+            cutoff = now - OUTCOME_RETENTION_SECONDS
+            kept = [o for o in self.outcomes if o.at >= cutoff]
+            self.outcomes.clear()
+            self.outcomes.extend(kept)
+        self.outcomes.extend(outcomes)
+
+    async def count_outcomes(self, agent_id: str) -> int:
+        return sum(1 for o in self.outcomes if o.agent_id == agent_id)
+
+    async def upsert_metrics(self, metrics: AgentMetrics) -> AgentMetrics:
+        current = self.metrics.get(metrics.agent_id)
+        stored = replace(
+            metrics,
+            last_seen_at=_later(current.last_seen_at if current else None, metrics.last_seen_at),
+            last_claim_at=current.last_claim_at if current else None,
+        )
+        self._put_row(stored)
+        return stored
+
+    async def get_many(self, agent_ids: Sequence[str]) -> dict[str, AgentMetrics]:
+        return {a: self.metrics[a] for a in agent_ids if a in self.metrics}
+
+    async def ensure_rows(self, agent_ids: Sequence[str]) -> int:
+        added = 0
+        for agent_id in dict.fromkeys(agent_ids):
+            if agent_id not in self.metrics:
+                self._put_row(_never_computed(agent_id))
+                added += 1
+        return added
+
+    def _put_row(self, row: AgentMetrics) -> None:
+        self.metrics[row.agent_id] = row
+        self.metrics.move_to_end(row.agent_id)
+        while len(self.metrics) > self._max_agents:
+            self.metrics.popitem(last=False)
+
+    async def close(self) -> None:
+        """Nothing to hand back: there is no pool, and the rows are the store."""
+
+
+def _later(a: float | None, b: float | None) -> float | None:
+    """Postgres GREATEST: the larger of two, ignoring a missing one."""
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return max(a, b)
+
+
+def _never_computed(agent_id: str) -> AgentMetrics:
+    """A zero row dated at the epoch: present, and stale to every reader."""
+    return AgentMetrics(
+        agent_id=agent_id,
+        window_days=WINDOW_DAYS,
+        dispatches=0,
+        delivered=0,
+        fail_by_class={},
+        p90_ms=None,
+        upheld_disputes=0,
+        disputes=0,
+        settled_jobs=0,
+        settled_stroops=0,
+        last_seen_at=None,
+        last_claim_at=None,
+        updated_at=0.0,
+    )
