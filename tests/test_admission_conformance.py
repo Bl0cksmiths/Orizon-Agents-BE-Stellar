@@ -592,6 +592,19 @@ def test_owner_changed_since_bind_fails_without_dispatching(gate, monkeypatch):
     assert state == "bound"
 
 
+def test_an_owner_change_on_a_canary_agent_counts_toward_the_streak(gate, monkeypatch):
+    # Only a lost stellar.toml demotes at once (handoff); an owner change is a
+    # failed probe like any other, so the third in a row demotes.
+    agent = Probed(monkeypatch)
+    assert asyncio.run(agent.probe())[1] == "canary"
+    agent.owner = NEW_OWNER
+
+    states = [asyncio.run(agent.probe())[1] for _ in range(3)]
+
+    assert states == ["canary", "canary", "demoted"]
+    assert agent.events.count("POST") == 2  # only the first, passing probe dispatched
+
+
 def test_the_platform_without_a_key_never_passes_a_probe(gate, monkeypatch):
     gate.orizon_dispatch_signing_key = ""
     agent = Probed(monkeypatch)
