@@ -386,6 +386,16 @@ def admission_on(hermetic_settings, monkeypatch):
     return hermetic_settings
 
 
+@pytest.fixture
+def fresh_bindings():
+    """The binding store is a process singleton too; the reconcile tests write to it."""
+    from app.services.binding_store import close_binding_store
+
+    asyncio.run(close_binding_store())
+    yield
+    asyncio.run(close_binding_store())
+
+
 def _row(agent_id: str = AGENT):
     return asyncio.run(admission.get_admission_store().get(agent_id))
 
@@ -557,7 +567,7 @@ def test_load_mirror_reads_every_row_in_one_select(admission_on):
     assert admission.counts() == {"bound": 1, "demoted": 1}
 
 
-def test_load_mirror_takes_back_an_admission_whose_endpoint_changed_while_off(admission_on):
+def test_load_mirror_takes_back_an_admission_whose_endpoint_changed_while_off(admission_on, fresh_bindings):
     # D-10: the flag was off while the operator rebound, so no hook ran. The
     # load compares what the canary proved with what is bound now.
     from app.services.binding_store import get_binding_store
@@ -579,20 +589,23 @@ def test_load_mirror_takes_back_an_admission_whose_endpoint_changed_while_off(ad
     assert _row(AGENT).state == "bound"
 
 
-def test_a_failed_mirror_load_is_retried_lazily_never_on_a_timer(admission_on, monkeypatch):
+def test_a_failed_mirror_load_is_retried_lazily_never_on_a_timer(admission_on, monkeypatch, fresh_bindings):
+    from app.services.binding_store import get_binding_store
+
     calls: list[int] = []
 
     async def flaky() -> list[admission.MirrorRow]:
         calls.append(1)
         if len(calls) == 1:
             raise StoreUnavailable(admission.STORE_NAME, ConnectionRefusedError())
-        return [admission.MirrorRow(AGENT, "canary", 1.0, None)]
+        return [admission.MirrorRow(AGENT, "canary", 1.0, admission.endpoint_digest(URL))]
 
     store = InMemoryAdmissionStore()
     monkeypatch.setattr(store, "mirror_rows", flaky)
     monkeypatch.setattr(admission, "_store", store)
 
     async def scenario():
+        await get_binding_store().put(AGENT, URL, "GOWNER")
         assert await admission.load_mirror() is False
         assert not admission.mirror_loaded()
         # Nothing retries by itself...
