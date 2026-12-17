@@ -34,6 +34,7 @@ from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from typing import Any, Literal, Protocol
 
+from ..config import settings
 from .chain_ingest import ChainEventRow
 from .pg_schema import create_schema
 from .store_errors import outage_boundary
@@ -651,3 +652,34 @@ def _metrics_from(row: Any) -> AgentMetrics:
         last_claim_at=row["last_claim_at"],
         updated_at=row["updated_at"],
     )
+
+
+# The process's store: an explicit singleton, never lru_cache, so a
+# DATABASE_URL set after import is honoured and close_metrics_store() can clear
+# it (binding_store's reasoning).
+_store: MetricsStore | None = None
+
+
+def get_metrics_store() -> MetricsStore:
+    """The process's metrics store, chosen on first use from `database_url`."""
+    global _store
+    if _store is None:
+        dsn = settings.database_url.strip()
+        if dsn:
+            _store = PostgresMetricsStore(dsn)
+            logger.info("selection metrics store: postgres (DATABASE_URL is set)")
+        else:
+            _store = InMemoryMetricsStore()
+            logger.info(
+                "selection metrics store: in-memory (DATABASE_URL is unset) — chain events, dispatch outcomes "
+                "and metrics are LOST on restart"
+            )
+    return _store
+
+
+async def close_metrics_store() -> None:
+    """Release the store at shutdown, and forget it; safe to call twice."""
+    global _store
+    store, _store = _store, None
+    if store is not None:
+        await store.close()
