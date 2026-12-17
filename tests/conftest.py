@@ -175,6 +175,20 @@ def fresh_chain_ingest():
     chain_ingest.reset()
 
 
+@pytest.fixture(autouse=True)
+def fresh_agent_metrics():
+    """Every test starts with no queued outcome, no writer, no listener and no store (S2-12).
+
+    The outcome queue and the in-memory store live for the process, so a
+    test's dispatches would otherwise be the next test's metrics.
+    """
+    from app.services import agent_metrics
+
+    agent_metrics.reset()
+    yield
+    agent_metrics.reset()
+
+
 @pytest.fixture
 def pre_pipeline_routing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Routing policy as it stood before the agent-pipelines work.
