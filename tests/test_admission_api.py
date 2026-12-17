@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import itertools
+import time
 from typing import Any
 
 import pytest
@@ -458,3 +459,49 @@ def test_an_admission_outage_never_fails_a_bind(client, admission_on, monkeypatc
     assert _bind(client, monkeypatch, agent_id, owner).status_code == 200
     assert admission.state_of(agent_id) == "bound"
     assert admission.routable_state(agent_id) is False
+
+
+# ── boot and shutdown ───────────────────────────────────────────
+
+
+def test_boot_loads_the_mirror_while_the_flag_is_on(admission_on):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    store = admission.get_admission_store()
+    asyncio.run(store.ensure("agt_boot1", "bound", 1.0))
+
+    with TestClient(app):
+        for _ in range(100):
+            if admission.mirror_loaded():
+                break
+            time.sleep(0.01)
+        assert admission.mirror_loaded() is True
+        assert admission.has_row("agt_boot1")
+    # Shutdown handed the store back.
+    assert admission._store is None
+
+
+def test_boot_and_shutdown_never_build_the_store_while_the_flag_is_off(hermetic_settings):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    with TestClient(app) as c:
+        assert c.get("/health").status_code == 200
+    assert admission._store is None
+    assert admission.mirror_loaded() is False
+
+
+def test_shutdown_cancels_a_probe_still_running(admission_on):
+    async def scenario() -> bool:
+        async def forever() -> Any:
+            await asyncio.sleep(60)
+
+        task = asyncio.ensure_future(forever())
+        admission._in_flight["agt_stop1"] = task  # type: ignore[assignment]
+        await admission.stop()
+        return task.cancelled()
+
+    assert asyncio.run(scenario()) is True
