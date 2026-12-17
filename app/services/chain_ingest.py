@@ -37,7 +37,7 @@ from stellar_sdk.soroban_rpc import EventFilter, EventFilterType, EventInfo, Get
 from ..config import settings
 from ..stellar import client as sc
 from . import activity, agent_metrics
-from .agent_metrics import InMemoryMetricsStore, MetricsStore, StoredCursor
+from .agent_metrics import MetricsStore, StoredCursor
 
 logger = logging.getLogger(__name__)
 
@@ -725,5 +725,10 @@ async def stop() -> None:
 def status() -> IngestStatus:
     """The ingester as `/readiness` shows it: memory only, never a database read."""
     running = _task is not None and not _task.done()
-    ingester = _ingester or ChainIngester(InMemoryMetricsStore())
-    return ingester.status(enabled=settings.chain_ingest_enabled, running=running)
+    if _ingester is None:
+        # Never started in this process: nothing is followed, so no contract is
+        # listed (a configured id is not a position).
+        return IngestStatus(
+            enabled=settings.chain_ingest_enabled, running=False, last_tick_at=None, buffered=0, contracts=()
+        )
+    return _ingester.status(enabled=settings.chain_ingest_enabled, running=running)
