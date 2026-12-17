@@ -393,3 +393,30 @@ def test_not_ready_when_any_of_the_first_five_is_not_done(key, status):
 
 def test_ready_needs_the_steps_present_not_merely_absent_of_failures():
     assert not readiness.is_ready(())
+
+
+# --- a 2xx that is not an agent (S2-10, F-033) --------------------------------
+
+
+def test_a_2xx_that_is_not_an_agent_fails_reachable():
+    step = readiness.reachable_step(_endpoint(probe=readiness.ProbeResult("not_an_agent", 200)))
+
+    assert step.status == "failed"
+    assert "200" in step.detail
+    assert '{"ok": true' in step.detail
+    assert "parked domain" in step.detail
+
+
+def test_an_agent_that_names_another_url_fails_reachable_with_the_fix():
+    step = readiness.reachable_step(_endpoint(probe=readiness.ProbeResult("endpoint_mismatch", 200)))
+
+    assert step.status == "failed"
+    assert "ORIZON_ENDPOINT_URL" in (step.action or "")
+    assert "signed dispatches" in step.detail
+
+
+def test_a_405_to_get_still_reads_reachable():
+    # OD-B11: a POST-only agent is legitimate; the admission probe is the real test.
+    step = readiness.reachable_step(_endpoint(probe=readiness.ProbeResult("http_status", 405)))
+
+    assert step.status == "done"
