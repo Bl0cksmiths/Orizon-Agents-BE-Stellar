@@ -958,6 +958,29 @@ def _escrow_readiness() -> EscrowReadiness:
     return EscrowReadiness(contract=escrow, version=version)
 
 
+class AdmissionReadiness(BaseModel):
+    """The admission gate (S2-10), from this process's memory alone.
+
+    `states` counts the agents with an admission row, per state, as the
+    in-process mirror holds them; `probes_last_hour` is the probes this
+    process recorded. Both are empty while the gate is off. Reading them
+    opens no pool and starts no load: `/readiness` is what pingers hit while
+    the API is idle.
+    """
+
+    enabled: bool
+    states: dict[str, int]
+    probes_last_hour: int
+
+
+def _admission_readiness() -> AdmissionReadiness:
+    if not settings.admission_enabled:
+        return AdmissionReadiness(enabled=False, states={}, probes_last_hour=0)
+    return AdmissionReadiness(
+        enabled=True, states=admission_svc.counts(), probes_last_hour=admission_svc.probes_last_hour()
+    )
+
+
 class ReadinessResponse(BaseModel):
     """Per-dependency readiness report. No live network calls, so the probe
     stays cheap and deterministic: everything is config-derived except
@@ -976,6 +999,7 @@ class ReadinessResponse(BaseModel):
     treasury: TreasuryReadiness  # informational, never gates readiness
     origin_lock: OriginLockReadiness  # informational, never gates readiness
     keep_warm: snapshots.KeepWarmReadiness  # informational, never gates readiness
+    admission: AdmissionReadiness  # informational, never gates readiness
     # Informational. Anyone: provider and planning active|paused (+ when a
     # pause lifts). With the operator X-API-Key: keys present, models, and
     # today's spend against the cap — numbers an abuser must not see.
@@ -1061,6 +1085,8 @@ async def readiness(
         origin_lock=origin_lock_readiness(),
         # From memory: whether the database-reading rebuilds are paused (idle).
         keep_warm=snapshots.keep_warm_readiness(),
+        # From memory: never builds the admission store or starts a mirror load.
+        admission=_admission_readiness(),
         # A wrong or absent key is simply the public view: a probe never 401s.
         orchestrator=llm_provider.readiness(operator=header_secret_matches(x_api_key, settings.api_key)),
     )
