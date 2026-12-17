@@ -160,6 +160,21 @@ def isolated_snapshots(monkeypatch):
     snapshot_store.forget_persisted()
 
 
+@pytest.fixture(autouse=True)
+def fresh_chain_ingest():
+    """Every test starts with no chain ingester and no warnings remembered (S2-12).
+
+    The process's ingester, its cursors and the events it has warned about
+    live for the process, so one test's position would otherwise be the next
+    test's /readiness. Each test that starts the loop gets its own.
+    """
+    from app.services import chain_ingest
+
+    chain_ingest.reset()
+    yield
+    chain_ingest.reset()
+
+
 @pytest.fixture
 def pre_pipeline_routing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Routing policy as it stood before the agent-pipelines work.
