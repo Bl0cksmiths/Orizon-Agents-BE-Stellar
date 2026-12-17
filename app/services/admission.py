@@ -48,9 +48,10 @@ from ..agents.workers.external_http import (
     ExternalDispatchError,
     ExternalHttpWorker,
     ReplyMeta,
+    _PinnedAddressTransport,
 )
 from ..config import settings
-from . import binding_registry
+from . import binding_registry, external_binding, stellar_toml
 from .binding_store import get_binding_store
 from .dispatch_signing import (
     DISPATCH_SIG_VERSION,
@@ -899,6 +900,7 @@ def reset_all() -> None:
     _mirror_last_attempt = -math.inf
     _mirror_tasks.clear()
     _listeners.clear()
+    _reset_probe_state()
 
 
 # ── the probe's dispatch checks ─────────────────────────────────
@@ -939,6 +941,10 @@ SendResult = tuple[dict[str, Any] | None, ReplyMeta | None, ExternalDispatchErro
 class ProbeTransport(Protocol):
     """How a probe envelope reaches the agent. Push (HTTP POST) now; S2-40 adds pull."""
 
+    async def warm_up(self, endpoint_url: str, deadline_seconds: float) -> int | None:
+        """Wake the agent before the timed probe; the status it answered with, or None. Never raises."""
+        ...
+
     def worker_for(self, agent_id: str, endpoint_url: str) -> ExternalHttpWorker:
         """The worker that builds the envelope (and, for push, sends it)."""
         ...
@@ -963,8 +969,39 @@ class PushProbeTransport:
     none, and the worker builds the pinned client a paid step gets.
     """
 
-    def __init__(self, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(self, client: httpx.AsyncClient | None = None, warmup: httpx.AsyncBaseTransport | None = None) -> None:
         self._client = client
+        self._warmup = warmup
+
+    async def warm_up(self, endpoint_url: str, deadline_seconds: float) -> int | None:
+        """One un-judged GET of the endpoint, to wake a host that sleeps when idle (D-15). Never raises.
+
+        Over the bare pinned transport, never an `httpx.AsyncClient`: the
+        client logs every request's full URL at INFO, follows no pin of ours
+        through a proxy, and would read a body nobody needs. Only the status
+        comes back; the body is never read.
+        """
+        transport = self._warmup or _PinnedAddressTransport(httpx.AsyncHTTPTransport())
+
+        async def _get() -> int:
+            request = httpx.Request(
+                "GET", endpoint_url, headers={"User-Agent": "orizon-admission/1", "Accept-Encoding": "identity"}
+            )
+            response = await transport.handle_async_request(request)
+            try:
+                return response.status_code
+            finally:
+                await response.aclose()
+
+        try:
+            return await asyncio.wait_for(_get(), deadline_seconds)
+        except Exception as exc:
+            # The class only: the endpoint URL can carry a credential.
+            logger.info("admission: warm-up GET got no answer error=%s", type(exc).__name__)
+            return None
+        finally:
+            if self._warmup is None:
+                await transport.aclose()
 
     def worker_for(self, agent_id: str, endpoint_url: str) -> ExternalHttpWorker:
         return ExternalHttpWorker(agent_id, f"external.{agent_id}", endpoint_url, client=self._client)
@@ -1120,3 +1157,256 @@ async def _dispatch_checks(agent_id: str, endpoint_url: str, transport: ProbeTra
     else:
         checks["signature_enforced"] = {"ok": None, "advisory": not SIGNATURE_CHECK_GATES, "status": None}
     return checks
+
+
+# ── run_probe: one probe, recorded, and the state moved on its verdict ──
+
+# OD-B8 / D-15: an un-judged warm-up GET (Render's free tier takes about a
+# minute to wake), the 30 s timed probe, the 10 s forged probe and the 5 s toml
+# fetch, all under one deadline that fits Vercel's 120 s proxy limit.
+WARMUP_DEADLINE_SECONDS = 45.0
+PROBE_TOTAL_SECONDS = 100.0
+# Between two owner or operator probes of one agent. Any probe sets it, the
+# bind auto-probe included (OD-B9). Per process; it resets on a restart, and
+# the per-client rate limit still holds.
+PROBE_COOLDOWN_SECONDS = 60.0
+MAX_CONCURRENT_PROBES = 4
+# OD-B13: this many failed probes in a row demote a canary or admitted agent.
+# A `bound` agent is never demoted by them: it is not routable anyway, and a
+# demotion would lock an operator who is still setting up out for 24 h.
+DEMOTE_AFTER_FAILURES = 3
+
+ProbeTrigger = Literal["owner", "operator", "bind", "reprobe"]
+_COOLDOWN_TRIGGERS: frozenset[str] = frozenset({"owner", "operator"})
+
+
+class AdmissionDisabled(Exception):
+    """ADMISSION_ENABLED is off: no probe runs and no store is built."""
+
+
+class AgentNotRegistered(Exception):
+    """The agent is not on chain, so it has no owner to prove anything."""
+
+
+class NotBound(Exception):
+    """The agent has no endpoint binding to probe."""
+
+
+class ProbeCooldown(Exception):
+    """Too soon after this agent's last probe, or another instance is probing it now."""
+
+    def __init__(self, retry_after: float) -> None:
+        super().__init__("probe_cooldown")
+        self.retry_after = max(1, math.ceil(retry_after))
+
+
+_in_flight: dict[str, asyncio.Task[tuple[ProbeRecord, AdmissionState]]] = {}
+_last_started: dict[str, float] = {}
+_probe_times: deque[float] = deque()
+# Created lazily, per loop: an asyncio.Semaphore binds to the first loop that
+# contends it, and the suite runs one loop per asyncio.run.
+_semaphore: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+
+
+def _probe_slots() -> asyncio.Semaphore:
+    global _semaphore
+    loop = asyncio.get_running_loop()
+    if _semaphore is None or _semaphore[0] is not loop:
+        _semaphore = (loop, asyncio.Semaphore(MAX_CONCURRENT_PROBES))
+    return _semaphore[1]
+
+
+def cooldown_remaining(agent_id: str) -> float:
+    """Seconds until this agent may be probed again by its owner or operator; 0 if now."""
+    started = _last_started.get(agent_id)
+    if started is None:
+        return 0.0
+    return max(0.0, PROBE_COOLDOWN_SECONDS - (time.monotonic() - started))
+
+
+def probes_last_hour() -> int:
+    """Probes this process recorded in the last hour, for `/readiness`. Memory only."""
+    horizon = time.monotonic() - 3600
+    while _probe_times and _probe_times[0] < horizon:
+        _probe_times.popleft()
+    return len(_probe_times)
+
+
+def _not_judged() -> dict[str, Any]:
+    return {"ok": None, "rule": None}
+
+
+def _owner_changed_checks() -> dict[str, Any]:
+    """The chain owner is no longer the wallet that bound the endpoint: fail without calling the agent."""
+    checks: dict[str, Any] = {name: _not_judged() for name in GATING_CHECKS}
+    checks["signed_probe"] = {"ok": False, "rule": "owner_changed", "status": None, "signed": False}
+    checks["signature_enforced"] = {"ok": None, "advisory": not SIGNATURE_CHECK_GATES, "status": None}
+    return checks
+
+
+def _verdict(checks: dict[str, Any]) -> bool:
+    gating = GATING_CHECKS + (("signature_enforced",) if SIGNATURE_CHECK_GATES else ())
+    return all(checks.get(name, {}).get("ok") is True for name in gating)
+
+
+async def _run_checks(
+    agent_id: str, endpoint_url: str, owner: str, transport: ProbeTransport, checks: dict[str, Any]
+) -> None:
+    """Warm-up, the dispatch checks, then the toml proof, filling `checks` as each finishes.
+
+    Filled in place so a probe cut off by the total deadline still records
+    what it learned before the cut.
+    """
+    checks["meta"]["warmup_status"] = await transport.warm_up(endpoint_url, WARMUP_DEADLINE_SECONDS)
+    checks.update(await _dispatch_checks(agent_id, endpoint_url, transport))
+    # After the dispatch, so the host is warm (D-15).
+    checks["stellar_toml"] = await stellar_toml.verify_owner_listed(endpoint_url, owner)
+
+
+async def _next_state(
+    store: AdmissionStore, agent_id: str, before: AdmissionState, working: AdmissionState, checks: dict[str, Any]
+) -> tuple[AdmissionState | None, tuple[dict[str, Any], ...]]:
+    """(the state to move to, or None to stay; its reasons). Reads the failure streak from the store."""
+    now = time.time()
+    ok = _verdict(checks)
+    if working == "probing":
+        if ok:
+            return "canary", (_reason("probe_passed", "Passed the admission probe.", now),)
+        if before == "demoted":
+            return "demoted", (_reason("probe_failed", "Failed the re-probe; still demoted.", now),)
+        return "bound", (_reason("probe_failed", "Failed the admission probe; fix it and probe again.", now),)
+    # canary / admitted: routable now, so a failure can cost the agent its place.
+    if ok:
+        return None, ()
+    if checks.get("stellar_toml", {}).get("ok") is False:
+        detail = "The stellar.toml no longer lists the owner."
+        return "demoted", (_reason("stellar_toml_lost", detail, now),)
+    if checks.get("signed_probe", {}).get("rule") == "owner_changed":
+        return "demoted", (_reason("owner_changed", "The agent's owner changed since it was bound.", now),)
+    earlier = await store.recent_probes(agent_id, limit=DEMOTE_AFTER_FAILURES - 1)
+    if len(earlier) == DEMOTE_AFTER_FAILURES - 1 and not any(p.ok for p in earlier):
+        detail = "Failed three admission probes in a row."
+        return "demoted", (_reason("probe_failed_three_times", detail, now),)
+    return None, ()
+
+
+async def _probe(
+    agent_id: str, owner: str, binding_owner: str, endpoint_url: str, trigger: ProbeTrigger, transport: ProbeTransport
+) -> tuple[ProbeRecord, AdmissionState]:
+    async with _probe_slots():
+        store = get_admission_store()
+        now = time.time()
+        record = await store.get(agent_id) or await store.ensure(agent_id, "bound", now)
+        before: AdmissionState = record.state
+        if before == "registered":
+            # The binding store says bound; a bind hook that failed left this row behind.
+            await store.transition(agent_id, "registered", "bound", now=now)
+            before = "bound"
+        if before == "probing":
+            age = now - record.since
+            if age <= STALE_PROBING_SECONDS:
+                # Another instance (the deploy overlap) is probing it right now.
+                raise ProbeCooldown(STALE_PROBING_SECONDS - age)
+            before = "bound"  # its process died mid-probe
+            working: AdmissionState = "probing"
+        elif before in ("bound", "demoted"):
+            if not await store.transition(agent_id, before, "probing", now=now):
+                raise ProbeCooldown(1)
+            working = "probing"
+        else:
+            working = before
+        _set_mirror(agent_id, working, now, record.endpoint_sha256)
+
+        started = time.monotonic()
+        checks: dict[str, Any] = {"meta": {"trigger": trigger, "warmup_status": None, "rule": None}}
+        if binding_owner != owner:
+            checks.update(_owner_changed_checks())
+        else:
+            try:
+                await asyncio.wait_for(
+                    _run_checks(agent_id, endpoint_url, owner, transport, checks), PROBE_TOTAL_SECONDS
+                )
+            except TimeoutError:
+                checks["meta"]["rule"] = "probe_deadline"
+                for name in GATING_CHECKS:
+                    if checks.get(name, {}).get("ok") is not True:
+                        checks[name] = {**checks.get(name, {}), "ok": False, "rule": "probe_deadline"}
+        checks["meta"]["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+        ok = _verdict(checks)
+
+        new, reasons = await _next_state(store, agent_id, before, working, checks)
+        at = time.time()
+        expected = working if new is not None else None
+        digest = endpoint_digest(endpoint_url) if new == "canary" else None
+        probe = ProbeRecord(agent_id=agent_id, at=at, ok=ok, checks=checks)
+        # D-8: the probe is recorded whether or not the CAS wins.
+        probe_id, applied = await store.record_probe(
+            agent_id, probe, expected=expected, new=new, reasons=reasons, endpoint_sha256=digest
+        )
+        # Whether the state change landed is known only after the write, so it
+        # rides on the returned record, not the stored one.
+        meta = {**checks["meta"], "state_applied": applied if new is not None else None}
+        recorded = replace(probe, id=probe_id, checks={**checks, "meta": meta})
+        _probe_times.append(time.monotonic())
+        try:
+            await _mirror_from_store(agent_id)
+        except Exception as exc:
+            logger.warning(
+                "admission: mirror refresh failed after a probe agent_id=%s error=%s", agent_id, type(exc).__name__
+            )
+            _set_mirror(
+                agent_id, new if (new and applied) else ("bound" if working == "probing" else working), at, None
+            )
+        state = state_of(agent_id)
+        logger.info(
+            "admission: probe agent_id=%s trigger=%s ok=%s state=%s applied=%s", agent_id, trigger, ok, state, applied
+        )
+        _notify_probe_done(agent_id, ok, at)
+        return recorded, state
+
+
+async def run_probe(
+    agent_id: str, *, trigger: ProbeTrigger, transport: ProbeTransport | None = None
+) -> tuple[ProbeRecord, AdmissionState]:
+    """Probe one bound agent, record the probe, and move its state on the verdict.
+
+    Raises AdmissionDisabled (flag off), ProbeCooldown (too soon, or being
+    probed elsewhere), AgentNotRegistered, NotBound, OwnerLookupError (chain
+    unreadable) and StoreUnavailable. An agent's own failure never raises: it
+    is a recorded probe with `ok` false. One probe per agent at a time: a
+    second caller while one runs gets the same result.
+    """
+    if not settings.admission_enabled:
+        raise AdmissionDisabled()
+    running = _in_flight.get(agent_id)
+    if running is not None and trigger not in _COOLDOWN_TRIGGERS:
+        return await asyncio.shield(running)
+    if trigger in _COOLDOWN_TRIGGERS and (wait := cooldown_remaining(agent_id)) > 0:
+        raise ProbeCooldown(wait)
+    if running is not None:
+        return await asyncio.shield(running)
+    owner = await external_binding.resolve_owner(agent_id)
+    if owner is None:
+        raise AgentNotRegistered(agent_id)
+    binding = await get_binding_store().get(agent_id)
+    if binding is None:
+        raise NotBound(agent_id)
+    running = _in_flight.get(agent_id)  # another caller may have started one while we read the chain
+    if running is not None:
+        return await asyncio.shield(running)
+    _last_started[agent_id] = time.monotonic()
+    task = asyncio.ensure_future(
+        _probe(agent_id, owner, binding.owner, binding.endpoint_url, trigger, transport or PushProbeTransport())
+    )
+    _in_flight[agent_id] = task
+    task.add_done_callback(lambda _t: _in_flight.pop(agent_id, None))
+    # Shielded: a caller that hangs up does not cancel a probe half-recorded.
+    return await asyncio.shield(task)
+
+
+def _reset_probe_state() -> None:
+    global _semaphore
+    _in_flight.clear()
+    _last_started.clear()
+    _probe_times.clear()
+    _semaphore = None
