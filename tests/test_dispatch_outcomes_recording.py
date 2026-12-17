@@ -273,20 +273,32 @@ def test_a_full_queue_drops_the_oldest_with_one_warning(
 
 
 def test_external_ids_are_announced_after_each_batch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """S2-11 re-judges an external agent from its recorded outcomes."""
-    seen: list[list[str]] = []
-    agent_metrics.on_recorded(seen.append)
-    agent_metrics.on_recorded(lambda ids: (_ for _ in ()).throw(RuntimeError("a listener's bug")))
+    """S2-11 re-judges an external agent from its recorded outcomes: its
+    callbacks are awaited in order, and one that raises stops neither the
+    writer nor the next callback."""
+    seen: list[tuple[str, frozenset[str]]] = []
+
+    async def first(ids: frozenset[str]) -> None:
+        seen.append(("first", ids))
+        raise RuntimeError("a listener's bug")
+
+    async def second(ids: frozenset[str]) -> None:
+        seen.append(("second", ids))
+
+    agent_metrics.on_recorded(first)
+    agent_metrics.on_recorded(second)
 
     async def body() -> None:
         agent_metrics.record_dispatch(_outcome("agt_a", executor="built_in"))
         agent_metrics.record_dispatch(_outcome("agt_ext"))
         agent_metrics.record_dispatch(_outcome("agt_ext"))
         await agent_metrics.drain_outcomes()
+        agent_metrics.record_dispatch(_outcome("agt_a", executor="built_in"))  # nothing external: no call
+        await agent_metrics.drain_outcomes()
 
     asyncio.run(body())
 
-    assert seen == [["agt_ext"]]
+    assert seen == [("first", frozenset({"agt_ext"})), ("second", frozenset({"agt_ext"}))]
 
 
 def _outcome(agent_id: str, *, executor: str = "external") -> DispatchOutcome:
