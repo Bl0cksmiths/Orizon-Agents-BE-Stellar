@@ -247,7 +247,9 @@ IDLE_CHECKPOINT_LEDGERS = 51_840
 # than written, so an event nobody is waiting for — a stranger's permissionless
 # `authorize`, the hourly v3 release job — does not wake a serverless Postgres.
 # They are written on the first tick after a meaningful request, or once the
-# oldest has been held an hour (CANON §0's floor), or when this many are held.
+# oldest has been held an hour (CANON §0's floor). At most this many are held:
+# while idle, a pass that does not fit is not taken and its contract's cursor
+# waits, so a burst of events cannot make an idle process write sooner.
 # The RPC keeps 120,960 ledgers (seven days), so an hour's delay loses nothing.
 BUFFER_MAX_ROWS = 5_000
 IDLE_FLUSH_SECONDS = 3_600.0
@@ -513,12 +515,18 @@ class ChainIngester:
     async def _take(self, cur: _Cursor, rows: list[ChainEventRow], token: str, last: int) -> None:
         """Hold what a pass found and move the cursor in memory; `_write_due` stores it.
 
-        A full buffer is written first rather than left to stall the cursor
-        until somebody uses the API; if that write fails too, nothing more is
-        taken and the cursor waits, so memory stays bounded.
+        When the pass does not fit in the buffer: while the API is in use, what
+        is held is written first; while idle, the pass is not taken and the
+        cursor waits for a request or the hourly write (the RPC keeps the
+        events for seven days). Either way memory stays bounded.
         """
         if rows:
-            if self._held() + len(rows) > BUFFER_MAX_ROWS and not await self._write_all():
+            if self._held() + len(rows) > BUFFER_MAX_ROWS and (self._idle() or not await self._write_all()):
+                logger.debug(
+                    "chain ingest: %d events of %s do not fit in the buffer; the cursor waits",
+                    len(rows),
+                    cur.watched.contract,
+                )
                 return
             if not cur.held:
                 cur.held_since = self._clock()
@@ -533,7 +541,7 @@ class ChainIngester:
         """Whether `cur` has rows to write now, or a checkpoint."""
         if cur.last_ledger is None or cur.paging_token is None:
             return False
-        if cur.held and (not idle or self._held() >= BUFFER_MAX_ROWS):
+        if cur.held and not idle:
             return True
         if cur.held and cur.held_since is not None and now - cur.held_since >= IDLE_FLUSH_SECONDS:
             return True
