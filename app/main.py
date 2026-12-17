@@ -71,6 +71,7 @@ from .security import (
 )
 from .seed import seed_registry
 from .services import (
+    chain_ingest,
     execution_svc,
     platform_treasury,
     rating_writer,
@@ -280,6 +281,13 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # DISPUTE_REFUNDS_ENABLED are both on; its chain reads go through the
     # bounded pool bound above, and it signs nothing.
     refund_reconcile.start()
+    # Copy the escrow and reputation ledger events into Postgres (S2-12), so
+    # selection metrics outlive the RPC's seven-day window. Off unless
+    # CHAIN_INGEST_ENABLED and an escrow or ledger id are set, which keeps the
+    # hermetic suite offline. Its timer reads only the RPC, through the bounded
+    # pool above; Postgres is written when there is something new, and while
+    # the API is idle that waits for a request or the hour.
+    chain_ingest.start()
     # Seed the planner's routability set from the binding store. Without this a
     # binding made before this process started would stay unroutable until the
     # operator bound it again — which is precisely the restart AC-5 is about.
@@ -348,6 +356,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # Before the drain below: a pass must not start writing dispute records
     # while the store it writes to is about to be closed.
     await refund_reconcile.stop()
+    # Same reason, and its shutdown checkpoint is written here, while the
+    # metrics store it writes to is still open.
+    await chain_ingest.stop()
     # Drain in-flight background executions: a bounded grace window to let
     # them finish, then cancel stragglers and reap the cancellations so the
     # process exits without "task was destroyed but it is pending" noise.
