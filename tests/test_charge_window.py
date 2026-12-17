@@ -14,6 +14,10 @@ are never revenue); the window claimed is the window read; and every way the
 scan can fall short — out of time, a page that failed, a range too dense to
 read whole, a payer not yet read — is reported as such and resumed, never
 dressed up as a complete zero.
+
+The node is a real SorobanServer over a scripted wire (`rpc_wire`): events go
+out as RPC 30 sends them, without `inSuccessfulContractCall`, and are parsed by
+the model the scan reads them with in production.
 """
 
 from __future__ import annotations
@@ -26,8 +30,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from rpc_wire import WireServer, events_page, wire_event
 from stellar_sdk import scval
-from stellar_sdk.soroban_rpc import EventInfo, GetEventsResponse
 
 from app.config import settings
 from app.services import charge_window, settlement_svc, snapshot_store
@@ -53,7 +57,7 @@ def _auth(n: int) -> bytes:
     return bytes([n]) * 16
 
 
-def _event(agent_id: str, ledger: int, auth: int, job: int, *, index: int = 0) -> EventInfo:
+def _event(agent_id: str, ledger: int, auth: int, job: int, *, index: int = 0) -> dict[str, Any]:
     value = scval.to_vec(
         [
             scval.to_bytes(b"\xee" * 16),
@@ -62,25 +66,28 @@ def _event(agent_id: str, ledger: int, auth: int, job: int, *, index: int = 0) -
             scval.to_bytes(bytes([0x80 | job]) * 16),
         ]
     )
-    return EventInfo(
-        type="contract",
+    return wire_event(
         ledger=ledger,
-        ledgerClosedAt="2026-10-05T08:57:00Z",
-        contractId=ESCROW_ID,
-        id=f"{ledger:019d}-{index:010d}",
+        closed_at="2026-10-05T08:57:00Z",
+        contract_id=ESCROW_ID,
+        event_id=f"{ledger:019d}-{index:010d}",
         topic=[scval.to_symbol("charged").to_xdr(), scval.to_symbol(agent_id).to_xdr()],
         value=value.to_xdr(),
-        inSuccessfulContractCall=True,
-        operationIndex=0,
-        transactionIndex=index,
-        txHash=f"{ledger:032x}{index:032x}",
+        transaction_index=index,
+        tx_hash=f"{ledger:032x}{index:032x}",
     )
 
 
-class _Rpc:
-    """getLatestLedger + getEvents over a list of events, recording each page."""
+class _Rpc(WireServer):
+    """getLatestLedger + getEvents over a list of events, recording each page.
 
-    def __init__(self, events: list[EventInfo] | None = None) -> None:
+    `serve_page` takes the request's fields and returns the wire `result`, so a
+    subclass can fail or watch pages by ledger. It is deliberately not named
+    `get_events`: that is the SDK's own strict reader, and it must stay the
+    SDK's, so a scan that calls it fails here as it does against a real node."""
+
+    def __init__(self, events: list[dict[str, Any]] | None = None) -> None:
+        super().__init__()
         self.events = events or []
         self.latest = LATEST
         self.oldest = OLDEST
@@ -99,14 +106,14 @@ class _Rpc:
             raise TimeoutError("read timed out")
         return SimpleNamespace(sequence=self.latest)
 
-    def get_events(
+    def serve_page(
         self,
         start_ledger: int | None = None,
         end_ledger: int | None = None,
         filters: Any = None,
         cursor: str | None = None,
         limit: int | None = None,
-    ) -> GetEventsResponse:
+    ) -> dict[str, Any]:
         self.filters.append(filters)
         if end_ledger is None:  # the retention probe
             return self._response([])
@@ -118,17 +125,26 @@ class _Rpc:
         error = self.page_errors.get(len(self.pages))
         if error is not None:
             raise error
-        hits = sorted((e for e in self.events if start_ledger <= e.ledger < end_ledger), key=lambda e: e.id)
+        hits = sorted((e for e in self.events if start_ledger <= e["ledger"] < end_ledger), key=lambda e: e["id"])
         return self._response(hits[:limit] if limit else hits)
 
-    def _response(self, events: list[EventInfo]) -> GetEventsResponse:
-        return GetEventsResponse(
-            events=events,
-            latestLedger=self.latest,
-            oldestLedger=self.oldest,
-            latestLedgerCloseTime=CLOSE + (self.latest - self.oldest) * SECONDS_PER_LEDGER,
-            oldestLedgerCloseTime=CLOSE,
-            cursor="",
+    def answer(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        assert method == "getEvents", method
+        return self.serve_page(
+            start_ledger=params["startLedger"],
+            end_ledger=params["endLedger"],
+            filters=params["filters"],
+            cursor=params["pagination"]["cursor"],
+            limit=params["pagination"]["limit"],
+        )
+
+    def _response(self, events: list[dict[str, Any]]) -> dict[str, Any]:
+        return events_page(
+            events,
+            latest=self.latest,
+            oldest=self.oldest,
+            latest_close=CLOSE + (self.latest - self.oldest) * SECONDS_PER_LEDGER,
+            oldest_close=CLOSE,
         )
 
 
@@ -214,9 +230,9 @@ def test_the_scan_filters_on_the_topic_wildcard_server_side(chain: Any) -> None:
 
     _fetch({"ext_a": OWNER_A})
 
-    (topic,) = rpc.filters[-1][0].topics
+    (topic,) = rpc.filters[-1][0]["topics"]
     assert topic == [scval.to_symbol("charged").to_xdr(), "*"]
-    assert rpc.filters[-1][0].contract_ids == [ESCROW_ID]
+    assert rpc.filters[-1][0]["contractIds"] == [ESCROW_ID]
 
 
 def test_attribution_is_settlement_svcs_own_rule(chain: Any) -> None:

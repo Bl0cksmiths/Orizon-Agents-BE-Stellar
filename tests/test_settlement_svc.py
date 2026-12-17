@@ -17,7 +17,12 @@ pin is not arithmetic but ATTRIBUTION and HONESTY ABOUT IGNORANCE:
     resolves to nothing.
 
 Hermetic: `sc._server` and `sc.simulate_read` are monkeypatched everywhere, and
-nothing here touches the network. There is no pytest-asyncio, so async entry
+nothing here touches the network. `sc._server` is a real SorobanServer over a
+scripted wire (`rpc_wire`): events go out as the JSON a node running RPC 30
+sends, without `inSuccessfulContractCall`, and are parsed by the same model the
+service reads them with in production. Pre-built SDK `EventInfo` objects would
+skip that model, and that is how the removed field once passed CI while every
+real page failed. There is no pytest-asyncio, so async entry
 points are driven with a bare `asyncio.run` per the repo idiom.
 """
 
@@ -30,8 +35,9 @@ from typing import Any, get_args
 
 import pydantic
 import pytest
+from rpc_wire import WireServer, events_page, recorded, wire_event
 from stellar_sdk import scval
-from stellar_sdk.soroban_rpc import EventInfo, GetEventsResponse
+from stellar_sdk.soroban_rpc import GetEventsResponse
 
 from app.config import settings
 from app.routers import stellar as routes
@@ -83,13 +89,14 @@ def _charged_event(
     job_id: bytes,
     amount: int,
     tx_hash: str | None = None,
-) -> EventInfo:
-    """A real `charged` EventInfo, encoded exactly as PaymentEscrow emits it:
+) -> dict[str, Any]:
+    """A real `charged` event, encoded exactly as PaymentEscrow emits it and as
+    RPC 30 puts it on the wire:
     topics `("charged", agent_id)`, data `(receipt_id, auth_id, amount, job_id)`
     — note the payload carries NO payer and NO owner, which is the whole reason
     this service has to resolve them itself. `txHash` is the node's, not the
     contract's: it sits beside the payload on every event rather than inside
-    it."""
+    it. `tx_hash=None` means a well-formed hash for the ledger."""
     value = scval.to_vec(
         [
             scval.to_bytes(b"\xee" * 16),
@@ -98,23 +105,19 @@ def _charged_event(
             scval.to_bytes(job_id),
         ]
     )
-    return EventInfo(
-        type="contract",
+    return wire_event(
         ledger=ledger,
-        ledgerClosedAt="2026-09-16T08:57:00Z",
-        contractId=ESCROW_ID,
-        id=f"{ledger}-0",
+        closed_at="2026-09-16T08:57:00Z",
+        contract_id=ESCROW_ID,
+        event_id=f"{ledger}-0",
         topic=[scval.to_symbol(svc.CHARGED_TOPIC).to_xdr(), scval.to_symbol(AGENT_ID).to_xdr()],
         value=value.to_xdr(),
-        inSuccessfulContractCall=True,
-        operationIndex=0,
-        transactionIndex=0,
-        txHash=_tx_hash(ledger) if tx_hash is None else tx_hash,
+        tx_hash=_tx_hash(ledger) if tx_hash is None else tx_hash,
     )
 
 
-class _FakeRpc:
-    """A SorobanServer stand-in that serves events out of a ledger range.
+class _FakeRpc(WireServer):
+    """A node that serves events out of a ledger range, over the wire.
 
     Records the [start, end) of every page it is asked for, which is what lets
     the paging tests assert that `scanned_ledgers` reports the ledgers actually
@@ -124,13 +127,14 @@ class _FakeRpc:
     def __init__(
         self,
         *,
-        events: list[EventInfo] | None = None,
+        events: list[dict[str, Any]] | None = None,
         latest: int = LATEST_LEDGER,
         oldest: int = OLDEST_LEDGER,
         page_errors: dict[int, BaseException] | None = None,
         latest_error: BaseException | None = None,
         page_delay: float = 0.0,
     ) -> None:
+        super().__init__()
         self.events = events or []
         self.latest = latest
         self.oldest = oldest
@@ -145,14 +149,10 @@ class _FakeRpc:
             raise self.latest_error
         return SimpleNamespace(sequence=self.latest)
 
-    def get_events(
-        self,
-        start_ledger: int | None = None,
-        end_ledger: int | None = None,
-        filters: Any = None,
-        cursor: str | None = None,
-        limit: int | None = None,
-    ) -> GetEventsResponse:
+    def answer(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        assert method == "getEvents", method
+        start_ledger, end_ledger = params["startLedger"], params["endLedger"]
+        limit = params["pagination"]["limit"]
         if end_ledger is None:
             # The one-event probe: its job is to report the node's own retention
             # bounds, and its events are deliberately discarded by the scanner.
@@ -163,16 +163,16 @@ class _FakeRpc:
         error = self.page_errors.get(len(self.pages))
         if error is not None:
             raise error
-        hits = [e for e in self.events if start_ledger is not None and start_ledger <= e.ledger < end_ledger]
+        hits = [e for e in self.events if start_ledger is not None and start_ledger <= e["ledger"] < end_ledger]
         return self._response(hits[:limit] if limit else hits)
 
-    def _response(self, events: list[EventInfo]) -> GetEventsResponse:
-        return GetEventsResponse(
-            events=events,
-            latestLedger=self.latest,
-            oldestLedger=self.oldest,
-            latestLedgerCloseTime=self.latest_close,
-            oldestLedgerCloseTime=OLDEST_CLOSE,
+    def _response(self, events: list[dict[str, Any]]) -> dict[str, Any]:
+        return events_page(
+            events,
+            latest=self.latest,
+            oldest=self.oldest,
+            latest_close=self.latest_close,
+            oldest_close=OLDEST_CLOSE,
             cursor="cursor",
         )
 
@@ -280,6 +280,29 @@ def test_a_third_party_payment_is_counted_as_revenue(monkeypatch: pytest.MonkeyP
     assert (entry.amount_stroops, entry.ledger) == (120_000, 1_000_050)
     assert entry.at == "2026-09-16T08:57:00+00:00"
     assert (result.total_stroops, result.self_payment_stroops) == (120_000, 0)
+
+
+def test_a_recorded_rpc30_page_reports_the_agents_charges(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bug this file once missed, end to end on a real page. Testnet RPC 30
+    sends events without `inSuccessfulContractCall`, and the scan read every
+    such page as unreadable, so agt_02k2's charges came back as no entries
+    with nothing flagged. The node filters by topic, so it is served only the
+    agent's own events from the recorded escrow v2 page."""
+    page = recorded("get_events_v2_p30.json")
+    mine = [e for e in page["events"] if scval.to_native(e["topic"][1]) == "agt_02k2"]
+    rpc = _FakeRpc(events=mine, oldest=6_198_000, latest=6_205_000)
+    auths = {bytes(scval.to_native(e["value"])[1]).hex() for e in mine}
+    reader = _reader(payers=dict.fromkeys(auths, BUYER))
+
+    result = _run(monkeypatch, rpc, reader, agent_id="agt_02k2")
+
+    assert result.unavailable is None
+    assert result.truncated is False
+    assert [(e.ledger, e.amount_stroops, e.tx_hash) for e in result.entries] == [
+        (e["ledger"], 180_000, e["txHash"]) for e in mine
+    ]
+    assert [e.ledger for e in result.entries] == [6_198_014, 6_204_714, 6_204_790]
+    assert result.total_stroops == 540_000
 
 
 def test_a_charge_the_owner_paid_is_excluded_but_still_reported(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -640,21 +663,17 @@ def test_the_route_answers_200_when_the_chain_cannot_be_read(monkeypatch: pytest
     assert (body["entries"], body["total_stroops"]) == ([], 0)
 
 
-def _event_with_value(value_xdr: str) -> EventInfo:
+def _event_with_value(value_xdr: str) -> dict[str, Any]:
     """A `charged` event carrying an arbitrary payload — for the cases where
     the deployed ABI no longer matches what this service decodes."""
-    return EventInfo(
-        type="contract",
+    return wire_event(
         ledger=1_000_010,
-        ledgerClosedAt="2026-09-16T08:57:00Z",
-        contractId=ESCROW_ID,
-        id="1000010-0",
+        closed_at="2026-09-16T08:57:00Z",
+        contract_id=ESCROW_ID,
+        event_id="1000010-0",
         topic=[scval.to_symbol(svc.CHARGED_TOPIC).to_xdr(), scval.to_symbol(AGENT_ID).to_xdr()],
         value=value_xdr,
-        inSuccessfulContractCall=True,
-        operationIndex=0,
-        transactionIndex=0,
-        txHash="cd" * 32,
+        tx_hash="cd" * 32,
     )
 
 
@@ -878,31 +897,32 @@ def test_every_entry_carries_its_own_transaction(monkeypatch: pytest.MonkeyPatch
     assert len({e.tx_hash for e in result.entries}) == 3
 
 
-def test_the_sdk_never_hands_us_an_event_without_a_transaction_hash() -> None:
+@pytest.mark.parametrize("missing", ["absent", "null"])
+def test_an_event_without_a_transaction_hash_makes_the_page_unreadable(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
     """Why `tx_hash` is only ever None for a MALFORMED hash and never a missing
-    one. stellar-sdk declares `transaction_hash: str` — required, no default,
-    not optional — so an event without `txHash` fails validation inside
-    `get_events` and the page raises before anything is decoded. `_scan_sync`
-    already reports that as an unreadable page rather than as entries.
+    one. The page reader (`sc.get_events_page`) tolerates the success flag RPC
+    30 dropped and nothing else: it keeps stellar-sdk's `transaction_hash: str`
+    — required, no default, not optional — so an event without `txHash` fails
+    validation and the page raises before anything is decoded. `_scan_sync`
+    reports that as an unreadable page rather than as entries.
 
-    Pinned as a test because the entire absence argument rests on it: if a
-    future SDK relaxes this field to optional, the service starts receiving
-    events it cannot decode at all and this is where that shows up."""
-    assert EventInfo.model_fields["transaction_hash"].is_required()
-    value = scval.to_vec([]).to_xdr()
-    with pytest.raises(pydantic.ValidationError):
-        EventInfo(
-            type="contract",
-            ledger=1_000_010,
-            ledgerClosedAt="2026-09-16T08:57:00Z",
-            contractId=ESCROW_ID,
-            id="1000010-0",
-            topic=[],
-            value=value,
-            inSuccessfulContractCall=True,
-            operationIndex=0,
-            transactionIndex=0,
-        )
+    Pinned as a test because the entire absence argument rests on it: if the
+    reader ever relaxes this field, the service starts receiving events it
+    cannot link and this is where that shows up."""
+    assert sc._LenientEventInfo.model_fields["transaction_hash"].is_required()
+    event = _charged_event(1_000_050, _auth_id(1), _job_id(1), 120_000)
+    if missing == "absent":
+        del event["txHash"]
+    else:
+        event["txHash"] = None
+    rpc = _FakeRpc(events=[event])
+
+    result = _run(monkeypatch, rpc, _reader(payers={_auth_id(1).hex(): BUYER}))
+
+    assert result.unavailable == "soroban rpc unreachable"
+    assert (result.entries, result.total_stroops) == ([], 0)
 
 
 @pytest.mark.parametrize(

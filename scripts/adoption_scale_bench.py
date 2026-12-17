@@ -231,6 +231,24 @@ class FakeRpc:
             cursor="",
         )
 
+    def _post(self, request: Any, response_type: Any) -> Any:
+        """Where `sc.get_events_page` sends its request. Answered by `get_events`,
+        re-serialised as RPC 30 sends it (no `inSuccessfulContractCall`) and parsed
+        by the reader's own model, as a real node's answer would be."""
+        assert request.method == "getEvents", request.method
+        params = request.params
+        page = self.get_events(
+            start_ledger=params.start_ledger,
+            end_ledger=params.end_ledger,
+            filters=params.filters,
+            cursor=params.pagination.cursor if params.pagination else None,
+            limit=params.pagination.limit if params.pagination else None,
+        )
+        raw = page.model_dump(mode="json", by_alias=True)
+        for event in raw["events"]:
+            event.pop("inSuccessfulContractCall", None)
+        return response_type.model_validate(raw)
+
     def get_ledger_entries(self, keys: list[stellar_xdr.LedgerKey]) -> GetLedgerEntriesResponse:
         self._wait("get_ledger_entries")
         entries = []

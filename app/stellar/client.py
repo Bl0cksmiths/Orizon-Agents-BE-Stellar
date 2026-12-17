@@ -20,12 +20,13 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
+from pydantic import Field
 from stellar_sdk import (
     Account,
     Address,
@@ -39,9 +40,20 @@ from stellar_sdk import (
     scval,
 )
 from stellar_sdk import xdr as stellar_xdr
+from stellar_sdk.base_soroban_server import _generate_unique_request_id
 from stellar_sdk.client.requests_client import RequestsClient
 from stellar_sdk.exceptions import PrepareTransactionException
-from stellar_sdk.soroban_rpc import GetLedgerEntriesResponse, GetTransactionStatus, SendTransactionStatus
+from stellar_sdk.soroban_rpc import (
+    EventFilter,
+    EventInfo,
+    GetEventsRequest,
+    GetEventsResponse,
+    GetLedgerEntriesResponse,
+    GetTransactionStatus,
+    PaginationOptions,
+    Request,
+    SendTransactionStatus,
+)
 from stellar_sdk.xdr import SCVal, SCValType
 
 from ..config import settings
@@ -228,6 +240,60 @@ def _server(*, submit: bool = False) -> SorobanServer:
 
 
 # ── reads ──────────────────────────────────────────────────────────────
+class _LenientEventInfo(EventInfo):
+    """stellar-sdk's `EventInfo` without the success flag that RPC 30 dropped.
+
+    stellar-sdk 13.2.1 declares `inSuccessfulContractCall` required. Testnet
+    RPC 30.0.1 no longer sends it, so the SDK's own `get_events` fails
+    validation on every page that holds an event. Only that field changes
+    here: absent means unknown (None), never a guessed True. Every other field,
+    `txHash` included, is inherited unchanged and stays as required as the SDK
+    makes it.
+    """
+
+    in_successful_contract_call: bool | None = Field(  # type: ignore[assignment]
+        default=None, alias="inSuccessfulContractCall"
+    )
+
+
+class _LenientGetEventsResponse(GetEventsResponse):
+    """`GetEventsResponse` whose events parse as `_LenientEventInfo`."""
+
+    events: list[_LenientEventInfo] = Field(alias="events")  # type: ignore[assignment]
+
+
+def get_events_page(
+    *,
+    start_ledger: int | None = None,
+    end_ledger: int | None = None,
+    filters: Sequence[EventFilter] | None = None,
+    cursor: str | None = None,
+    limit: int | None = None,
+) -> GetEventsResponse:
+    """One getEvents page: `SorobanServer.get_events`, minus the removed flag.
+
+    Takes the same arguments and sends the same JSON-RPC request through this
+    thread's read server (`_server()`: 5 s, no retry, the SDK's User-Agent), so
+    timeouts, transport errors and `SorobanRpcErrorResponse` behave exactly as
+    they do for `get_events`. Only the response model differs
+    (`_LenientGetEventsResponse`). An empty page reads identically either way.
+
+    Every getEvents read goes through here; the SDK's own `get_events` fails on
+    every page a node running RPC 30 or later returns with an event in it.
+    """
+    request = Request[GetEventsRequest](
+        id=_generate_unique_request_id(),
+        method="getEvents",
+        params=GetEventsRequest(
+            startLedger=start_ledger,
+            endLedger=end_ledger,
+            filters=filters,
+            pagination=PaginationOptions(cursor=cursor, limit=limit),
+        ),
+    )
+    return _server()._post(request, _LenientGetEventsResponse)
+
+
 def simulate_read(
     contract_id: str,
     function_name: str,

@@ -44,7 +44,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, TypeVar
+from typing import TypeVar
 
 from stellar_sdk import scval
 from stellar_sdk.soroban_rpc import EventFilter, EventFilterType, EventInfo
@@ -188,14 +188,18 @@ class _Dense(Exception):
         self.events = events
 
 
-def _read_range(server: Any, filters: list[EventFilter], start: int, end: int, deadline: float) -> list[EventInfo]:
+def _read_range(filters: list[EventFilter], start: int, end: int, deadline: float) -> list[EventInfo]:
     """Every event in `[start, end)`, splitting any range whose page came back
     full. Raises `_Dense` for a single ledger that overflows a page (carrying
     what it did return), `_OutOfTime` past the deadline, and whatever the node
     raises — a read that timed out included, which is a failed read and not
-    the build running out of time."""
+    the build running out of time.
+
+    Pages come through `sc.get_events_page`, on this thread's read server: the
+    SDK's own `get_events` fails validation on any page holding an event since
+    RPC 30 stopped sending `inSuccessfulContractCall`."""
     page = _twice(
-        lambda: server.get_events(start_ledger=start, end_ledger=end, filters=filters, limit=PAGE_EVENT_LIMIT),
+        lambda: sc.get_events_page(start_ledger=start, end_ledger=end, filters=filters, limit=PAGE_EVENT_LIMIT),
         deadline,
     )
     events = [e for e in page.events if start <= e.ledger < end]
@@ -206,7 +210,7 @@ def _read_range(server: Any, filters: list[EventFilter], start: int, end: int, d
     if time.monotonic() >= deadline:
         raise _OutOfTime("out of time splitting a full page")
     middle = (start + end) // 2
-    return _read_range(server, filters, start, middle, deadline) + _read_range(server, filters, middle, end, deadline)
+    return _read_range(filters, start, middle, deadline) + _read_range(filters, middle, end, deadline)
 
 
 _T = TypeVar("_T")
@@ -242,7 +246,7 @@ def _resume_or_start(escrow_id: str, held: _Index | None, window_start: int, sec
 
 
 def _read_past_dense(
-    server: Any, filters: list[EventFilter], dense: _Dense, cursor: int, end: int, deadline: float
+    filters: list[EventFilter], dense: _Dense, cursor: int, end: int, deadline: float
 ) -> tuple[list[EventInfo], int]:
     """The page `[cursor, end)` around a dense ledger: what that ledger returned, then the rest of the range.
 
@@ -253,7 +257,7 @@ def _read_past_dense(
     events = dense.events
     # The rest of the range is still readable: carry on past the ledger.
     try:
-        events += _read_range(server, filters, dense.ledger + 1, end, deadline) if dense.ledger + 1 < end else []
+        events += _read_range(filters, dense.ledger + 1, end, deadline) if dense.ledger + 1 < end else []
     except Exception as e:
         logger.warning("[charges] page [%d, %d) failed after a dense ledger: %s", cursor, end, e)
         end = dense.ledger + 1
@@ -287,7 +291,7 @@ def _advance_sync(escrow_id: str, held: _Index | None, deadline: float) -> _Adva
     server = sc._server()
     filters = [_window_filter(escrow_id)]
     latest = _twice(server.get_latest_ledger, deadline).sequence
-    probe = _twice(lambda: server.get_events(start_ledger=latest, filters=filters, limit=1), deadline)
+    probe = _twice(lambda: sc.get_events_page(start_ledger=latest, filters=filters, limit=1), deadline)
     window_start = max(probe.oldest_ledger, latest - settlement_svc.RETENTION_LEDGERS + 1, 1)
     seconds_per_ledger = settlement_svc._seconds_per_ledger(probe)
     in_window = latest - window_start + 1
@@ -309,9 +313,9 @@ def _advance_sync(escrow_id: str, held: _Index | None, deadline: float) -> _Adva
             break
         end = min(cursor + settlement_svc.LEDGERS_PER_PAGE, latest + 1)
         try:
-            events = _read_range(server, filters, cursor, end, deadline)
+            events = _read_range(filters, cursor, end, deadline)
         except _Dense as dense:
-            events, end = _read_past_dense(server, filters, dense, cursor, end, deadline)
+            events, end = _read_past_dense(filters, dense, cursor, end, deadline)
             lossy = max(lossy, dense.ledger)
         except _OutOfTime:
             out_of_time = True
