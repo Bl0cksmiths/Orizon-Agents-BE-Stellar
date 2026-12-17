@@ -462,3 +462,88 @@ def test_refresh_many_refreshes_each_once(monkeypatch: pytest.MonkeyPatch) -> No
     got = asyncio.run(body())
 
     assert set(got) == {"agt_a", "agt_b"} and all(m.updated_at > 0 for m in got.values())
+
+
+# ── liveness: the admission probe (S2-10) and the pull lane (S2-40) ────────
+
+
+def test_touch_liveness_makes_a_never_computed_row(with_store: Any) -> None:
+    async def body(store: MetricsStore) -> dict[str, AgentMetrics]:
+        await agent_metrics.touch_liveness("agt_pull1", last_claim_at=NOW)
+        return await agent_metrics.get_many(["agt_pull1"])
+
+    got = with_store(body)["agt_pull1"]
+
+    assert (got.last_claim_at, got.last_seen_at, got.updated_at, got.dispatches) == (NOW, None, 0.0, 0)
+
+
+def test_touch_liveness_only_moves_forward(with_store: Any) -> None:
+    async def body(store: MetricsStore) -> dict[str, AgentMetrics]:
+        await agent_metrics.touch_liveness(AGENT, last_claim_at=NOW, last_seen_at=NOW)
+        await agent_metrics.touch_liveness(AGENT, last_claim_at=NOW - 60, last_seen_at=NOW + 5)
+        await agent_metrics.touch_liveness(AGENT)  # nothing to say: nothing changes
+        return await agent_metrics.get_many([AGENT])
+
+    got = with_store(body)[AGENT]
+
+    assert (got.last_claim_at, got.last_seen_at) == (NOW, NOW + 5)
+
+
+def test_touch_liveness_keeps_the_derived_signals(with_store: Any) -> None:
+    async def body(store: MetricsStore) -> AgentMetrics:
+        await store.record_outcomes([outcome(NOW - DAY)])
+        await agent_metrics.refresh(AGENT, owner=OWNER, now=NOW)
+        await agent_metrics.touch_liveness(AGENT, last_claim_at=NOW + 1)
+        return (await agent_metrics.get_many([AGENT]))[AGENT]
+
+    got = with_store(body)
+
+    assert (got.dispatches, got.updated_at, got.last_claim_at) == (1, NOW, NOW + 1)
+
+
+def test_a_passing_probe_marks_the_agent_seen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """S2-10's probe listener: (agent_id, ok, at). A probe is not a dispatch
+    outcome, so it writes no `dispatch_outcomes` row; a failed probe writes nothing."""
+    monkeypatch.setattr(agent_metrics.settings, "database_url", "")
+
+    async def body() -> tuple[dict[str, AgentMetrics], int]:
+        agent_metrics.note_seen("agt_probed", True, NOW)
+        agent_metrics.note_seen("agt_probed", True, NOW - 30)  # an older probe finishing late
+        agent_metrics.note_seen("agt_failed", False, NOW)
+        await agent_metrics.drain_liveness()
+        store = agent_metrics.get_metrics_store()
+        return await agent_metrics.get_many(["agt_probed", "agt_failed"]), await store.count_outcomes("agt_probed")
+
+    got, outcomes = asyncio.run(body())
+
+    assert set(got) == {"agt_probed"}
+    assert got["agt_probed"].last_seen_at == NOW
+    assert outcomes == 0
+
+
+def test_note_seen_matches_the_probe_listener_signature() -> None:
+    """S2-10 registers it as a `ProbeListener = Callable[[str, bool, float], None]`."""
+    listener: Callable[[str, bool, float], None] = agent_metrics.note_seen
+
+    assert listener("agt_x", False, NOW) is None
+
+
+def test_note_seen_never_raises_on_a_store_outage(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(agent_metrics.settings, "database_url", "")
+
+    async def down(self: InMemoryMetricsStore, *a: Any, **k: Any) -> None:
+        raise StoreUnavailable(agent_metrics.STORE_NAME, OSError("refused"))
+
+    monkeypatch.setattr(InMemoryMetricsStore, "touch_liveness", down)
+
+    async def body() -> None:
+        for n in range(3):
+            agent_metrics.note_seen(f"agt_{n}", True, NOW)
+        await agent_metrics.drain_liveness()
+
+    with caplog.at_level(logging.WARNING, logger="app.services.agent_metrics"):
+        asyncio.run(body())
+
+    assert len([r for r in caplog.records if "liveness" in r.getMessage()]) == 1
