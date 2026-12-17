@@ -766,6 +766,11 @@ def routable_state(agent_id: str) -> bool:
     return state_of(agent_id) in ROUTABLE_STATES
 
 
+def has_row(agent_id: str) -> bool:
+    """Whether the mirror holds a row for this agent. Memory only; meaningful once `mirror_loaded()`."""
+    return agent_id in _mirror
+
+
 def mirror_loaded() -> bool:
     return _mirror_loaded
 
