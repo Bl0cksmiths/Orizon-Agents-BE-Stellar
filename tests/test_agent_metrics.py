@@ -547,3 +547,32 @@ def test_note_seen_never_raises_on_a_store_outage(
         asyncio.run(body())
 
     assert len([r for r in caplog.records if "liveness" in r.getMessage()]) == 1
+
+
+def test_closing_the_store_stops_its_background_work_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    """At shutdown the last outcome batch has just requested refreshes; one
+    running after the close would open a new pool that nothing closes."""
+    monkeypatch.setattr(agent_metrics.settings, "database_url", "")
+    started: list[str] = []
+
+    async def slow(agent_id: str, **kw: Any) -> AgentMetrics:
+        started.append(agent_id)
+        await asyncio.sleep(10)
+        raise AssertionError("still refreshing after the close")
+
+    monkeypatch.setattr(agent_metrics, "refresh", slow)
+
+    async def body() -> None:
+        agent_metrics.get_metrics_store()
+        agent_metrics.request_refresh(["agt_a", "agt_b"])
+        agent_metrics.note_seen("agt_c", True, NOW)
+        await asyncio.sleep(0.01)
+        await agent_metrics.close_metrics_store()
+        await asyncio.sleep(0.01)
+        assert agent_metrics._store is None  # not reopened by a straggler
+
+    asyncio.run(body())
+
+    assert started == ["agt_a"]
+    assert agent_metrics._refresher is not None and agent_metrics._refresher.done()
+    assert agent_metrics._liveness_writer is not None and agent_metrics._liveness_writer.done()
