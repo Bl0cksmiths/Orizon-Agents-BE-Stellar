@@ -803,7 +803,7 @@ def test_an_agent_not_on_chain_is_refused(gate, monkeypatch):
 def test_an_unbound_agent_is_refused(gate, monkeypatch):
     from app.services.binding_store import get_binding_store
 
-    asyncio.run(get_binding_store().delete(AGENT))
+    asyncio.run(get_binding_store().delete(AGENT, OWNER))
     agent = Probed(monkeypatch)
 
     with pytest.raises(admission.NotBound):
