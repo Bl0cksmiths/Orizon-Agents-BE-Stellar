@@ -776,10 +776,18 @@ def mirror_loaded() -> bool:
 
 
 def counts() -> dict[str, int]:
-    """Agents per state, from memory, for `/readiness`. Only states with a row are listed."""
+    """Agents per state, from memory, for `/readiness`. Only states with a row are listed.
+
+    Never starts a mirror load, unlike `state_of`: `/readiness` is what uptime
+    pingers hit while the API is otherwise idle, and a load from there would
+    wake a suspended Neon compute every few minutes (PR #128).
+    """
+    now = time.time()
     tally: dict[str, int] = {}
-    for agent_id in _mirror:
-        state = state_of(agent_id)
+    for row in list(_mirror.values()):
+        state: AdmissionState = row.state
+        if state == "probing" and now - row.since > STALE_PROBING_SECONDS:
+            state = "bound"
         tally[state] = tally.get(state, 0) + 1
     return tally
 
