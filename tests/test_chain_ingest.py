@@ -28,8 +28,7 @@ from rpc_wire import RpcError, WireServer, wire_event
 from stellar_sdk import StrKey, scval
 
 from app.config import settings
-from app.services import chain_ingest
-from app.services import agent_metrics
+from app.services import agent_metrics, chain_ingest
 from app.services.agent_metrics import InMemoryMetricsStore, PostgresMetricsStore
 from app.services.chain_ingest import ChainIngester
 from app.services.store_errors import StoreUnavailable
