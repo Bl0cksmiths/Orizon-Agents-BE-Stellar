@@ -29,7 +29,7 @@ import json
 import logging
 import time
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -701,7 +701,8 @@ OUTCOME_QUEUE_MAX = 1_000
 OUTCOME_BATCH_MAX = 200
 OUTCOME_WRITER_IDLE_SECONDS = 60.0
 
-RecordedListener = Callable[[list[str]], None]
+# S2-11's hooks: the external agent ids of each stored batch of outcomes.
+RecordedCallback = Callable[[frozenset[str]], Awaitable[None]]
 
 _outcomes: deque[DispatchOutcome] = deque()
 _writer: asyncio.Task[None] | None = None
@@ -709,7 +710,7 @@ _wake: asyncio.Event | None = None
 _writing = False
 _dropped = 0
 _write_failing = False
-_recorded_listeners: list[RecordedListener] = []
+_recorded_callbacks: list[RecordedCallback] = []
 
 
 def record_dispatch(outcome: DispatchOutcome) -> None:
@@ -772,7 +773,7 @@ async def _write_outcomes() -> None:
         finally:
             _writing = False
         if written:
-            _announce(batch)
+            await _announce(batch)
 
 
 async def _write_batch(batch: list[DispatchOutcome]) -> bool:
@@ -796,22 +797,22 @@ async def _write_batch(batch: list[DispatchOutcome]) -> bool:
     return True
 
 
-def _announce(batch: list[DispatchOutcome]) -> None:
-    """Tell the listeners which external agents have new outcomes (S2-11)."""
-    external = list(dict.fromkeys(o.agent_id for o in batch if o.executor == "external"))
+async def _announce(batch: list[DispatchOutcome]) -> None:
+    """Await each callback, in registration order, with the batch's external agent ids (S2-11)."""
+    external = frozenset(o.agent_id for o in batch if o.executor == "external")
     if not external:
         return
-    for listener in list(_recorded_listeners):
+    for callback in list(_recorded_callbacks):
         try:
-            listener(external)
+            await callback(external)
         except Exception:
-            logger.exception("a dispatch outcome listener failed; the others still run")
+            logger.exception("a dispatch outcome callback failed; the writer and the next callback carry on")
 
 
-def on_recorded(listener: RecordedListener) -> None:
-    """Call `listener` with the external agent ids of each stored batch of outcomes."""
-    if listener not in _recorded_listeners:
-        _recorded_listeners.append(listener)
+def on_recorded(callback: RecordedCallback) -> None:
+    """Await `callback` with the external agent ids of each stored batch of outcomes."""
+    if callback not in _recorded_callbacks:
+        _recorded_callbacks.append(callback)
 
 
 def writer_running() -> bool:
@@ -840,5 +841,5 @@ def reset() -> None:
     _writing = False
     _dropped = 0
     _write_failing = False
-    _recorded_listeners.clear()
+    _recorded_callbacks.clear()
     _store = None
