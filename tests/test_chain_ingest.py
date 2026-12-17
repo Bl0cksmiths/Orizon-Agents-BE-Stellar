@@ -434,6 +434,50 @@ def test_stale_cursor_error_is_never_retried_as_is(node: Node, make: Callable[..
     assert stored(store) == LATEST
 
 
+def test_a_cursor_ahead_of_the_node_is_kept_not_reset(node: Node, make: Callable[..., ChainIngester]) -> None:
+    """-32600 is two-sided: a node behind a balancer can report a latest ledger
+    a little short of where we already read. Within AHEAD_TOLERANCE_LEDGERS
+    that is lag, not a reset: the cursor is kept, no gap is recorded, and the
+    contract is simply read again next tick."""
+    store = InMemoryMetricsStore()
+    ahead = LATEST + 100
+    asyncio.run(store.put_cursor(ESCROW, ahead, end_cursor(ahead)))
+    ingester = make(store)
+
+    tick(ingester)
+
+    assert node.event_calls() == []  # nothing to read yet, and nothing sent to be refused
+    status = ingester.status().contracts[0]
+    assert (status.last_ledger, status.gap) == (ahead, None)
+
+    node.advance(120)
+    tick(ingester)
+    (resumed,) = node.event_calls()
+    assert resumed["pagination"]["cursor"] == end_cursor(ahead)
+
+
+def test_a_refusal_for_a_cursor_just_ahead_keeps_it(node: Node, make: Callable[..., ChainIngester]) -> None:
+    """The health read put the cursor in range, the node refused it as ahead
+    of its range, and a fresh health read agrees it is only a little ahead."""
+    store = InMemoryMetricsStore()
+    ahead = LATEST + 100
+    asyncio.run(store.put_cursor(ESCROW, ahead, end_cursor(ahead)))
+    node.health_range = (OLDEST, LATEST + 200)  # one node's view; getEvents lands on a node behind it
+    ingester = make(store)
+
+    def lagging_node_answers(method: str) -> None:
+        if method == "getEvents":
+            node.health_range = None
+
+    node.on_call = lagging_node_answers
+
+    tick(ingester)
+
+    assert len(node.event_calls()) == 1  # refused once, not retried as is, not reset
+    status = ingester.status().contracts[0]
+    assert (status.last_ledger, status.gap) == (ahead, None)
+
+
 def test_ledger_regression_resets_to_oldest(
     node: Node, make: Callable[..., ChainIngester], caplog: pytest.LogCaptureFixture
 ) -> None:
