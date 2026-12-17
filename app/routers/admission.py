@@ -130,10 +130,14 @@ async def _require_owner(agent_id: str) -> str:
     return owner
 
 
+def _too_soon(retry_after: int) -> HTTPException:
+    return HTTPException(429, "probe_cooldown", headers={"Retry-After": str(retry_after)})
+
+
 def _cooldown(agent_id: str) -> None:
     wait = admission.cooldown_remaining(agent_id)
     if wait > 0:
-        raise admission.ProbeCooldown(wait)
+        raise _too_soon(admission.ProbeCooldown(wait).retry_after)
 
 
 @router.post(
@@ -249,7 +253,7 @@ async def admission_probe(
     try:
         record, state = await admission.run_probe(agent_id, trigger=trigger)
     except admission.ProbeCooldown as err:
-        raise HTTPException(429, "probe_cooldown", headers={"Retry-After": str(err.retry_after)}) from None
+        raise _too_soon(err.retry_after) from None
     except admission.NotBound:
         raise HTTPException(409, "not_bound") from None
     except admission.AgentNotRegistered:
