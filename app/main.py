@@ -71,6 +71,7 @@ from .security import (
     strict_cors_origins,
 )
 from .seed import seed_registry
+from .services import admission as admission_svc
 from .services import (
     execution_svc,
     platform_treasury,
@@ -221,6 +222,11 @@ async def _load_bindings() -> None:
     start_refresh_retry()
 
 
+async def _load_admission_mirror() -> None:
+    """The admission mirror's one boot SELECT (S2-10, R-06). A failure is retried lazily, never on a timer."""
+    await admission_svc.load_mirror()
+
+
 async def _warm_reputation() -> None:
     """Wait, bounded, for the registry's first pass, then pre-warm reputation."""
     await registry_sync.wait_first_pass(settings.registry_boot_sync_timeout_seconds)
@@ -308,6 +314,15 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             "agents are unroutable until the load, still running in the background, lands",
             BOOT_BINDING_LOAD_BUDGET_SECONDS,
         )
+    # The admission mirror (S2-10): one SELECT of every admission row, in the
+    # background, and only while ADMISSION_ENABLED is on — off, nothing builds
+    # the store. Boot never waits on it: until it lands, an agent with no row
+    # in memory reads `bound` or `registered` and is never routable, and the
+    # first request after a failed load retries it.
+    if settings.admission_enabled:
+        mirror = asyncio.get_running_loop().create_task(_load_admission_mirror(), name="boot-admission-mirror")
+        _boot_tasks.add(mirror)
+        mirror.add_done_callback(_boot_tasks.discard)
     # The registry sync's first pass and the reputation pre-warm that reads it,
     # in the background. The pre-warm waits, bounded, for the pass — started
     # above — so it reads the on-chain agents too; without that the pre-warm
@@ -367,6 +382,10 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # Release the binding store's connection pool. A no-op for the in-memory
     # store, which is what runs whenever DATABASE_URL is unset.
     await close_binding_store()
+    # Admission: stop the probes still running, then hand back its pool. A
+    # no-op when the flag was off, since nothing built the store.
+    await admission_svc.stop()
+    await admission_svc.close_admission_store()
     # The dispute store's pool, on the same terms: also a no-op in-memory, and
     # also the one place its Postgres connections are handed back — a settlement
     # is written on the execution path, so this store is live on any deployment
