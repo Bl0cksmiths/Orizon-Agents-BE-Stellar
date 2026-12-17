@@ -32,12 +32,16 @@ from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from ..config import settings
-from .chain_ingest import ChainEventRow
 from .pg_schema import create_schema
 from .store_errors import outage_boundary
+
+if TYPE_CHECKING:
+    # Annotations only: the ingester imports this module to store its rows, so
+    # a runtime import back would be a cycle.
+    from .chain_ingest import ChainEventRow
 
 logger = logging.getLogger(__name__)
 
