@@ -13,12 +13,13 @@ agent listing or any agent's record.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import math
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, date, datetime
 from typing import Any, Literal
@@ -27,7 +28,7 @@ from .. import money
 from ..agents.roles import GENERAL_ROLE, ROLES, roles_for
 from ..config import settings
 from ..schemas import Agent
-from . import admission, platform_treasury, reputation_svc
+from . import admission, agent_metrics, platform_treasury, reputation_svc
 from .admission import AdmissionRecord
 from .agent_metrics import AgentMetrics
 
@@ -624,8 +625,10 @@ reputation_svc.on_change(evict_verdict)
 
 
 def reset() -> None:
-    """Drop all of this module's process state (tests): the verdict cache."""
+    """Drop all of this module's process state (tests): the verdict cache and the coverage reading."""
+    global _coverage
     clear_verdicts()
+    _coverage = None
 
 
 def _quality(rep: reputation_svc.RepInfo | None, *, agent_id: str, built_in: bool, now: float) -> _Quality | None:
@@ -836,3 +839,101 @@ def shortlists(
         )
         for role, cands in score_all(agents, reps, inputs, now=at, day=today).items()
     }
+
+
+# ── One decompose's reads and upkeep ────────────────────────────────────────
+
+# The metrics read's bound. A cold serverless Postgres can take longer than
+# this to wake; the plan then scores on the priors rather than wait for it.
+LOAD_TIMEOUT_SECONDS = 2.0
+
+
+async def load_metrics(agent_ids: Sequence[str], *, timeout: float = LOAD_TIMEOUT_SECONDS) -> dict[str, AgentMetrics]:
+    """The stored metrics rows for `agent_ids`, in one read; {} when there is nothing to read.
+
+    Reads only, and never raises: a store that fails or does not answer within
+    `timeout` means this decompose scores on the priors, logged, and the plan
+    goes ahead. Upkeep is `schedule_upkeep`'s, so a read-only caller writes nothing.
+    """
+    ids = sorted(set(agent_ids))
+    if not ids:
+        return {}
+    try:
+        return await asyncio.wait_for(agent_metrics.get_many(ids), timeout)
+    except TimeoutError:
+        logger.warning("selection: the metrics read took over %.1fs — this plan scores on the priors", timeout)
+    except Exception as exc:
+        logger.warning("selection: the metrics read failed (%s) — this plan scores on the priors", type(exc).__name__)
+    return {}
+
+
+def schedule_upkeep(agent_ids: Iterable[str], rows: Mapping[str, AgentMetrics], *, now: float) -> None:
+    """Ask S2-12 to refresh, in the background, every row missing, never derived or a day old. Never raises.
+
+    Called from a decompose only, so rows are written on activity, never on a
+    timer and never from the offline report.
+    """
+    due = sorted(
+        a
+        for a in set(agent_ids)
+        if (row := rows.get(a)) is None
+        or row.updated_at <= 0.0
+        or now - row.updated_at > agent_metrics.STALE_AFTER_SECONDS
+    )
+    if not due:
+        return
+    try:
+        agent_metrics.request_refresh(due)
+    except Exception:
+        logger.exception("selection: could not schedule a metrics refresh")
+
+
+# ── Coverage, for /readiness (memory only) ──────────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class Coverage:
+    """What the last decompose's selection covered (SOW §5.1: every routable agent has metrics and a rank)."""
+
+    computed_at: float
+    routable: int
+    with_metrics: int  # routable agents with a derived metrics row
+    ranked: int  # routable agents with a rank in at least one role
+    roles: int  # roles with at least one shortlisted agent
+    excluded_by_reason: dict[str, int]
+
+
+_coverage: Coverage | None = None
+
+
+def record_coverage(
+    lists: Mapping[str, RoleShortlist],
+    routable_ids: Iterable[str],
+    rows: Mapping[str, AgentMetrics],
+    *,
+    now: float,
+) -> None:
+    """Keep what this decompose's selection covered, for `/readiness`. Memory only."""
+    global _coverage
+    routable = set(routable_ids)
+    ranked: set[str] = set()
+    reasons: dict[str, int] = {}
+    for sl in lists.values():
+        for c in (*sl.shortlisted, *sl.excluded):
+            if c.rank is not None and c.agent_id in routable:
+                ranked.add(c.agent_id)
+            if c.exclusion is not None:
+                reasons[c.exclusion] = reasons.get(c.exclusion, 0) + 1
+    _coverage = Coverage(
+        computed_at=now,
+        routable=len(routable),
+        with_metrics=sum(1 for a in routable if (row := rows.get(a)) is not None and row.updated_at > 0.0),
+        ranked=len(ranked),
+        roles=sum(1 for sl in lists.values() if sl.shortlisted),
+        excluded_by_reason=dict(sorted(reasons.items())),
+    )
+
+
+def coverage() -> Coverage | None:
+    """The last decompose's coverage; None before the first since boot."""
+    return _coverage
