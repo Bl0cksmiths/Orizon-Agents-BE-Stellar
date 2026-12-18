@@ -37,7 +37,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Any, Literal, NamedTuple, Protocol
 
 import httpx
@@ -699,6 +699,36 @@ async def close_admission_store() -> None:
     store, _store = _store, None
     if store is not None:
         await store.close()
+
+
+# ── the canary slot (S2-11) ─────────────────────────────────────
+
+# What taking a slot found: a step granted, the day's cap used, or an agent
+# that is not in `canary` at all (admitted, demoted, or no row).
+CanaryVerdict = Literal["not_canary", "granted", "capped"]
+
+
+def _today() -> date:
+    """The UTC date a canary slot is counted against. The one place the day is read, so tests can pin it."""
+    return datetime.now(UTC).date()
+
+
+async def take_canary_slot(agent_id: str, *, today: date | None = None) -> CanaryVerdict:
+    """Spend one of a canary agent's CANARY_STEPS_PER_DAY steps for today, atomically.
+
+    The slot is spent when the step is cleared to dispatch: a step that then
+    times out has used its exposure, which is the point of a cap. A miss is
+    told apart by one read: still `canary` means the cap is used, anything
+    else means the agent is not in canary. Raises StoreUnavailable.
+    """
+    store = get_admission_store()
+    taken = await store.take_canary_slot(
+        agent_id, today=today or _today(), per_day=settings.canary_steps_per_day, now=time.time()
+    )
+    if taken is not None:
+        return "granted"
+    record = await store.get(agent_id)
+    return "capped" if record is not None and record.state == "canary" else "not_canary"
 
 
 # ── the bind and unbind hooks ───────────────────────────────────
