@@ -63,11 +63,17 @@ Pure: no I/O, no clock, no network.
 
 from __future__ import annotations
 
-from typing import Any
+import json
+import logging
+from typing import Annotated, Any
 from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
 from .code_gen import MAX_ARTIFACT_CHARS, clamp_artifact_content
 from .code_validator import harden_artifact
+
+logger = logging.getLogger(__name__)
 
 # Bounds, mirroring code_gen's scale. A summary is a trace line and a receipt
 # field, not a document; a title is a heading. MAX_ARTIFACT_CHARS is code_gen's
@@ -101,8 +107,20 @@ OUTPUT_RULES: frozenset[str] = frozenset(
         "not_an_object",
         "summary_missing",
         "artifact_not_an_object",
+        # S2-11's checks on the PARSED output (`check_output`, `check_deliverable`).
+        "no_deliverable",
+        "output_oversize",
+        "schema_violation",
     }
 )
+
+# What the parsed output may weigh, as UTF-8 compact JSON (S2-11, S11-A): the
+# worker's 1 MiB body cap (external_http.MAX_RESPONSE_BYTES, not imported: that
+# module imports this one) plus 64 KiB for what parsing adds — the CSP
+# `harden_artifact` injects into each HTML payload and the truncation notes.
+# An honest reply never reaches it; tests/test_external_output_rules.py pins it
+# to the body cap.
+MAX_PARSED_OUTPUT_BYTES = 1_048_576 + 65_536
 
 
 class ExternalOutputError(ValueError):
@@ -417,3 +435,101 @@ def parse_operator_output(raw: object) -> dict[str, Any]:
     # refusal to make, because there is no legitimate reason for an operator to
     # send it and nothing is lost by ignoring it.
     return output
+
+
+# ── the checks on the parsed output (S2-11) ─────────────────────
+#
+# Run by the worker after `parse_operator_output`, inside the same refusal
+# path, so each failure is an `invalid_response` step failure naming its rule
+# as `inner_rule`: skipped, unbilled, unrated, never a run failure.
+
+_Summary = Annotated[StrictStr, Field(min_length=1, max_length=MAX_SUMMARY_CHARS)]
+_Note = Annotated[StrictStr, Field(max_length=MAX_NOTE_CHARS)]
+_Notes = Annotated[list[_Note], Field(max_length=MAX_NOTES)]
+
+
+class _File(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: Annotated[StrictStr, Field(min_length=1, max_length=MAX_PATH_CHARS)]
+    # Unbounded here: the clamp bounds it, and hardening can add a few hundred
+    # characters after the clamp. The size check bounds the whole.
+    content: StrictStr
+
+
+class _Artifact(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    title: Annotated[StrictStr, Field(min_length=1, max_length=MAX_TITLE_CHARS)] | None = None
+    files: Annotated[list[_File], Field(max_length=MAX_FILES)] | None = None
+    preview_html: StrictStr | None = None
+
+
+class _ParsedOutput(BaseModel):
+    """Exactly what `parse_operator_output` builds, with its bounds. Nothing else may pass."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    summary: _Summary
+    artifact: _Artifact | None = None
+    critic_violations: _Notes | None = None
+    critic_notes: _Notes | None = None
+    preview_url: Annotated[StrictStr, Field(min_length=1, max_length=MAX_PREVIEW_URL_CHARS)] | None = None
+
+
+def output_size(output: dict[str, Any]) -> int:
+    """`output`'s weight in bytes, as UTF-8 compact JSON.
+
+    `surrogatepass`, because a reply may carry a lone surrogate (JSON allows
+    `"\\ud800"`) and the measure must not raise where the parse did not.
+    """
+    text = json.dumps(output, ensure_ascii=False, separators=(",", ":"))
+    return len(text.encode("utf-8", "surrogatepass"))
+
+
+def check_output(output: dict[str, Any]) -> None:
+    """Refuse a parsed output over MAX_PARSED_OUTPUT_BYTES, or outside the strict model.
+
+    The schema is an invariant on this module's own parser, so a violation is
+    our bug: logged at ERROR with the field path (never the value), and the
+    reply is refused rather than forwarded on the strength of a broken check.
+    """
+    if output_size(output) > MAX_PARSED_OUTPUT_BYTES:
+        raise ExternalOutputError(
+            "output_oversize", f"operator response weighs more than {MAX_PARSED_OUTPUT_BYTES} bytes once parsed"
+        )
+    try:
+        _ParsedOutput.model_validate(output)
+    except ValidationError as e:
+        first = e.errors()[0]
+        field = ".".join(str(part) for part in first["loc"])
+        logger.error("external output failed the strict schema: field=%s type=%s", field, first["type"])
+        raise ExternalOutputError("schema_violation", f"parsed operator response failed the schema at {field}") from e
+
+
+def delivers_work(output: dict[str, Any]) -> bool:
+    """Whether a parsed output delivers work (S2-11, S11-B): a presence check, nothing more.
+
+    An artifact with at least one file or a `preview_html`, or a
+    `critic_violations` list. A summary alone, a `preview_url` alone, a title
+    alone or an empty artifact is not work. How GOOD the work is stays the
+    rating's question (`reputation_svc`); this only asks whether there is any.
+    """
+    artifact = output.get("artifact")
+    if isinstance(artifact, dict):
+        files = artifact.get("files")
+        if isinstance(files, list) and files:
+            return True
+        if isinstance(artifact.get("preview_html"), str):
+            return True
+    return isinstance(output.get("critic_violations"), list)
+
+
+def check_deliverable(output: dict[str, Any]) -> None:
+    """Refuse a paid step's parsed output that delivers no work (OD-B3): unbilled, unrated, failed."""
+    if not delivers_work(output):
+        raise ExternalOutputError(
+            "no_deliverable",
+            "operator response carries no deliverable: send an artifact with a file or preview_html, "
+            "or a critic_violations list",
+        )
