@@ -1,4 +1,4 @@
-"""Helpers for the tests that run the dispute store against a real Postgres.
+"""Helpers for the tests that run a store against a real Postgres.
 
 The database itself is `pg_dsn` in tests/conftest.py: a DSN whose every
 connection lands in a schema of the test's own. What is here is the plumbing
@@ -8,8 +8,8 @@ around it that more than one test file needs.
 it, and this suite's idiom is `asyncio.run` — one loop per call. A store used
 across two `asyncio.run`s would hand the second loop a pool the first one owns.
 So each run closes the store before its loop ends, and the next call dials a
-fresh pool. Closing is what `PostgresDisputeStore.close` is for, so nothing
-about the store under test is bent to fit.
+fresh pool. Closing is what each store's `close` is for, so nothing about the
+store under test is bent to fit.
 
 The row readers go around the store on purpose. They read the tables directly,
 on a connection of their own, because what they check — how many rows a race
@@ -21,16 +21,20 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Coroutine
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 import asyncpg
-
-from app.services.dispute_store import DisputeStore
 
 T = TypeVar("T")
 
 
-def run(store: DisputeStore, coro: Coroutine[Any, Any, T]) -> T:
+class Closable(Protocol):
+    """Any store with a pool to hand back: the dispute store, the metrics store."""
+
+    async def close(self) -> None: ...
+
+
+def run(store: Closable, coro: Coroutine[Any, Any, T]) -> T:
     """`asyncio.run(coro)`, closing `store` inside the same loop afterwards."""
 
     async def once() -> T:

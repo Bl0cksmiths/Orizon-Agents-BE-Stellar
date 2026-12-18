@@ -15,6 +15,7 @@ from ..agents.model_factory import watch_served_models
 from ..agents.registry import get_worker
 from ..agents.workers.base import ModelWorker, Worker
 from ..agents.workers.context import delivered_roles
+from ..agents.workers.external_http import DISPATCH_DEADLINE_SECONDS
 from ..agents.workers.prompt_safety import fence_untrusted, sanitize_untrusted
 from ..config import settings
 from ..demo_kits import DemoKit, detect_kit
@@ -32,7 +33,7 @@ from ..schemas import (
 from ..security import CodedHTTPException
 from ..state import state
 from ..trace_bus import bus
-from . import failure_tracker, platform_treasury, rating_writer, reputation_svc, task_persistence
+from . import agent_metrics, failure_tracker, platform_treasury, rating_writer, reputation_svc, task_persistence
 from .binding_registry import resolve_worker
 from .dispute_store import OUTPUT_SUMMARY_MAX_CHARS, SettlementRecord, SettlementStep, get_dispute_store
 from .orchestrator_svc import _is_listed
@@ -901,19 +902,64 @@ async def _run_step(
     if upstream_line:
         await _emit(task_id, start, "exec", upstream_line)
 
+    # Every outcome below is one `dispatch_outcomes` row (S2-12): the step was
+    # dispatched, so what became of it is the agent's record. The refused,
+    # unresolved and not-attempted steps above and in `_step_raised` record
+    # nothing, for the reason they are neither rated nor counted (ADR 0005 D5).
+    t0 = time.monotonic()
     try:
         output = await _dispatch_step(task_id, start, plan, step, worker, run.context)
     except asyncio.TimeoutError:
         await _step_timed_out(task_id, start, step, worker)
+        _note_outcome(task_id, plan, step_index, step, worker, STEP_TIMEOUT_FAILURE, t0)
         return
     except Exception as e:
-        await _step_raised(task_id, start, step_index, step, worker, e, run.undispatched)
+        failure = await _step_raised(task_id, start, step_index, step, worker, e, run.undispatched)
+        if failure is not None:
+            _note_outcome(task_id, plan, step_index, step, worker, failure, t0)
         return
 
-    if await _rejected_output(task_id, start, step, worker, output):
+    rejected = await _rejected_output(task_id, start, step, worker, output)
+    if rejected is not None:
+        _note_outcome(task_id, plan, step_index, step, worker, rejected, t0)
         return
 
     await _record_delivery(task_id, start, step_index, step, worker, output, run, onchain=onchain)
+    _note_outcome(task_id, plan, step_index, step, worker, None, t0)
+
+
+def _note_outcome(
+    task_id: str,
+    plan: StoredPlan,
+    step_index: int,
+    step: PlanStep,
+    worker: Worker,
+    failure_class: str | None,
+    t0: float,
+) -> None:
+    """Queue one dispatched step's outcome for selection metrics (S2-12); never raises.
+
+    `failure_class` is None exactly when the step delivered. Latency runs from
+    just before dispatch to here, so it includes the built-in model-name trace
+    line, which is negligible. The deadline is the one the step actually ran
+    under: the external worker's own, or the run loop's for a built-in.
+    """
+    built_in = get_worker(step.agent_id) is worker
+    deadline = STEP_TIMEOUT_SECONDS if built_in else DISPATCH_DEADLINE_SECONDS
+    agent_metrics.record_dispatch(
+        agent_metrics.DispatchOutcome(
+            agent_id=step.agent_id,
+            task_id=task_id,
+            plan_id=plan.id,
+            step_index=step_index,
+            at=time.time(),
+            outcome="delivered" if failure_class is None else "failed",
+            failure_class=failure_class,
+            latency_ms=max(0, round((time.monotonic() - t0) * 1000)),
+            deadline_ms=round(deadline * 1000),
+            executor="built_in" if built_in else "external",
+        )
+    )
 
 
 async def _record_delivery(
@@ -1056,9 +1102,10 @@ async def _step_timed_out(task_id: str, start: float, step: PlanStep, worker: Wo
     await _emit(task_id, start, "error", f"{worker.name} timed out")
 
 
-async def _rejected_output(task_id: str, start: float, step: PlanStep, worker: Worker, output: Any) -> bool:
-    """Whether a step's output is unusable — not a dict, or a field of the
-    wrong shape — and so that STEP's failure: logged, counted and traced here."""
+async def _rejected_output(task_id: str, start: float, step: PlanStep, worker: Worker, output: Any) -> str | None:
+    """The failure class when a step's output is unusable — not a dict, or a
+    field of the wrong shape — and so that STEP's failure: logged, counted and
+    traced here. None when the output is usable."""
     if not isinstance(output, dict):
         # A worker must hand back a dict; anything else is that STEP's
         # failure — swallowed like a raised exception, not billed, and
@@ -1077,11 +1124,11 @@ async def _rejected_output(task_id: str, start: float, step: PlanStep, worker: W
         # of persistent breakage the streak exists to name.
         failure_tracker.record_failure(step.agent_id, NOT_A_DICT_FAILURE)
         await _emit(task_id, start, "error", f"{worker.name} returned an unusable result")
-        return True
+        return NOT_A_DICT_FAILURE
 
     unusable = _unusable_field(output)
     if unusable is None:
-        return False
+        return None
     # Same rule as the non-dict case above, one level in: a field
     # the post-step handling cannot consume is that STEP's failure
     # — unbilled, skipped, the run carries on — rather than an
@@ -1105,7 +1152,7 @@ async def _rejected_output(task_id: str, start: float, step: PlanStep, worker: W
     # a different field each time flip the guard back into a flood.
     failure_tracker.record_failure(step.agent_id, UNUSABLE_OUTPUT_FAILURE)
     await _emit(task_id, start, "error", f"{worker.name} returned an unusable {unusable}")
-    return True
+    return UNUSABLE_OUTPUT_FAILURE
 
 
 async def _step_raised(
@@ -1116,9 +1163,10 @@ async def _step_raised(
     worker: Worker,
     e: Exception,
     undispatched: set[int],
-) -> None:
+) -> str | None:
     """Account for a step whose worker raised: not attempted (added to
-    `undispatched`, neither counted nor rated) or the agent's own failure.
+    `undispatched`, neither counted nor rated; None) or the agent's own
+    failure (its class, as counted).
 
     Called from inside the run loop's handler, so the log's traceback is the
     exception's own.
@@ -1137,7 +1185,7 @@ async def _step_raised(
         undispatched.add(step_index)
         logger.warning("task %s step %d (%s): not run — %s: %s", task_id, step_index, worker.name, not_run, e)
         await _emit(task_id, start, "error", f"{worker.name}: {not_run} — not charged, not rated")
-        return
+        return None
     # With its traceback: a revoked key / exhausted quota surfaces as a
     # provider exception several frames down — the traceback is the
     # only way to tell those apart without a debugger.
@@ -1163,6 +1211,7 @@ async def _step_raised(
     rule = _failure_class(e)
     failure_tracker.record_failure(step.agent_id, rule)
     await _emit(task_id, start, "error", f"{worker.name} failed ({rule})")
+    return rule
 
 
 async def _dispatch_step(

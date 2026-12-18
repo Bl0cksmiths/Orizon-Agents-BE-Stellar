@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 from pydantic import ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from stellar_sdk import Network
+from stellar_sdk import Network, StrKey
 
 from .pdax_environments import BASE_URLS as PDAX_BASE_URLS
 from .pdax_environments import moves_real_value as pdax_moves_real_value
@@ -493,6 +493,46 @@ class Settings(BaseSettings):
     stellar_agent_registry: str = ""
     stellar_reputation_ledger: str = ""
     stellar_payment_escrow: str = ""
+
+    # ── Chain ingest (S2-12) ──────────────────────────────────
+    # The getEvents ingester (services/chain_ingest.py) copies the escrow and
+    # reputation ledger events into Postgres so selection metrics and receipts
+    # outlive the RPC's ~7-day event window. Off by default so the hermetic
+    # suite and local runs stay offline; switched on in the Render dashboard.
+    # It polls the RPC on a timer and writes Postgres only when there is
+    # something new, and while the API is idle it holds new rows in memory for
+    # up to an hour, so it never keeps a serverless Postgres awake.
+    chain_ingest_enabled: bool = False
+    # The v3 contracts, empty until S2-21 (escrow, XLM and USDC) and S2-32
+    # (reputation ledger) deploy them. The ingester watches whichever are set,
+    # each from its own cursor and filed under its own kind.
+    escrow_v3_contract: str = ""
+    escrow_v3_usdc_contract: str = ""
+    reputation_ledger_v3: str = ""
+
+    @model_validator(mode="after")
+    def _v3_contract_ids_are_contract_strkeys(self) -> "Settings":
+        """Refuse a v3 id that is not a contract, or one watched in two slots.
+
+        A G-address, a typo or a truncated paste would leave the ingester
+        polling a contract that does not exist and storing nothing, with no
+        error anywhere. The same id in two slots would file one contract's
+        events under whichever kind was read first. Surrounding whitespace is
+        tolerated, as the ingester strips it. Names variables, never values.
+        """
+        v3 = ("escrow_v3_contract", "escrow_v3_usdc_contract", "reputation_ledger_v3")
+        seen: dict[str, str] = {}
+        for name in ("stellar_payment_escrow", "stellar_reputation_ledger", *v3):
+            value = getattr(self, name).strip()
+            if not value:
+                continue
+            if name in v3 and not StrKey.is_valid_contract(value):
+                raise ValueError(f"{name.upper()} must be a C… contract id (StrKey), or empty")
+            if value in seen and name in v3:
+                raise ValueError(f"{name.upper()} repeats {seen[value].upper()}: each watched contract has one slot")
+            seen[value] = name
+        return self
+
     stellar_attestation_registry: str = ""
     stellar_asset_sac: str = ""
 

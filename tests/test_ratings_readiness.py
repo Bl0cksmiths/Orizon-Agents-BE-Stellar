@@ -131,6 +131,18 @@ def test_a_scorer_deployment_reports_the_full_payload(client, monkeypatch):
         },
         # The admission gate is off in the hermetic suite (S2-10): nothing counted.
         "admission": {"enabled": False, "states": {}, "probes_last_hour": 0},
+        # The chain ingester as it ships (S2-12): off, nothing followed, from memory.
+        "ingest": {
+            "enabled": False,
+            "running": False,
+            "last_tick_at": None,
+            "buffered": 0,
+            "store": "memory",
+            "available": True,
+            "unavailable_since": None,
+            "cause": None,
+            "contracts": [],
+        },
         # No Claude or jev key in the hermetic suite (app/llm/testing.py).
         "orchestrator": offline_readiness(),
     }

@@ -73,6 +73,8 @@ from .security import (
 from .seed import seed_registry
 from .services import admission as admission_svc
 from .services import (
+    agent_metrics,
+    chain_ingest,
     execution_svc,
     platform_treasury,
     rating_writer,
@@ -84,6 +86,8 @@ from .services import (
     task_warmup,
 )
 from .services.activity import ActivityMiddleware
+from .services.agent_metrics import STORE_NAME as METRICS_STORE_NAME
+from .services.agent_metrics import close_metrics_store, drain_outcomes
 from .services.binding_registry import refresh_bound_ids, start_refresh_retry, stop_refresh_retry
 from .services.binding_store import close_binding_store
 from .services.dispute_store import STORE_NAME as DISPUTE_STORE_NAME
@@ -287,6 +291,17 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # DISPUTE_REFUNDS_ENABLED are both on; its chain reads go through the
     # bounded pool bound above, and it signs nothing.
     refund_reconcile.start()
+    # Copy the escrow and reputation ledger events into Postgres (S2-12), so
+    # selection metrics outlive the RPC's seven-day window. Off unless
+    # CHAIN_INGEST_ENABLED and an escrow or ledger id are set, which keeps the
+    # hermetic suite offline. Its timer reads only the RPC, through the bounded
+    # pool above; Postgres is written when there is something new, and while
+    # the API is idle that waits for a request or the hour.
+    chain_ingest.start()
+    # A passing admission probe (S2-10) is when an agent was last seen; its
+    # listener queues that for the selection metrics and ignores failed probes.
+    # Registered here, not at import, and idempotent across restarts.
+    admission_svc.on_probe_done(agent_metrics.note_seen)
     # Seed the planner's routability set from the binding store. Without this a
     # binding made before this process started would stay unroutable until the
     # operator bound it again — which is precisely the restart AC-5 is about.
@@ -367,6 +382,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # Before the drain below: a pass must not start writing dispute records
     # while the store it writes to is about to be closed.
     await refund_reconcile.stop()
+    # Same reason, and its shutdown checkpoint is written here, while the
+    # metrics store it writes to is still open.
+    await chain_ingest.stop()
     # Drain in-flight background executions: a bounded grace window to let
     # them finish, then cancel stragglers and reap the cancellations so the
     # process exits without "task was destroyed but it is pending" noise.
@@ -388,6 +406,13 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # Admission's pool, handed back. A no-op when the flag was off, since
     # nothing built the store.
     await admission_svc.close_admission_store()
+    # The selection metrics store's pool (S2-12): after the drain, so the runs'
+    # last dispatch outcomes and the ingester's shutdown checkpoint are in,
+    # and a no-op in memory like the two around it. The outcome writer is
+    # drained first: the drained runs queued their last outcomes on it. The
+    # admission probes that note liveness stopped at the top of the shutdown.
+    await drain_outcomes()
+    await close_metrics_store()
     # The dispute store's pool, on the same terms: also a no-op in-memory, and
     # also the one place its Postgres connections are handed back — a settlement
     # is written on the execution path, so this store is live on any deployment
@@ -916,6 +941,63 @@ class TreasuryReadiness(BaseModel):
     agents: dict[str, registry_sync.PlatformVerdict]
 
 
+class IngestContractReadiness(BaseModel):
+    contract: str
+    kind: str
+    last_ledger: int | None  # read through, in memory
+    stored_ledger: int | None  # what the database holds
+    lag_ledgers: int | None
+    # {"from": read through, "to": resumed at}: ledgers the RPC no longer had
+    # when the ingester came back for them.
+    gap: dict[str, int] | None
+    last_event_at: float | None
+    buffered: int  # read while idle, not yet stored
+
+
+class IngestReadiness(BaseModel):
+    """The chain ingester (S2-12) and its store, from memory: never a database read."""
+
+    enabled: bool
+    running: bool
+    last_tick_at: float | None
+    buffered: int
+    store: str  # "postgres" | "memory"
+    available: bool | None  # None: the database store has not been used since boot
+    unavailable_since: float | None = None
+    cause: str | None = None
+    contracts: list[IngestContractReadiness]
+
+
+def _ingest_readiness() -> IngestReadiness:
+    status = chain_ingest.status()
+    contracts = [
+        IngestContractReadiness(
+            contract=c.contract,
+            kind=c.kind,
+            last_ledger=c.last_ledger,
+            stored_ledger=c.stored_ledger,
+            lag_ledgers=c.lag_ledgers,
+            gap={"from": c.gap[0], "to": c.gap[1]} if c.gap else None,
+            last_event_at=c.last_event_at,
+            buffered=c.buffered,
+        )
+        for c in status.contracts
+    ]
+    postgres = bool(settings.database_url.strip())
+    health = store_health(METRICS_STORE_NAME) if postgres else None
+    return IngestReadiness(
+        enabled=status.enabled,
+        running=status.running,
+        last_tick_at=status.last_tick_at,
+        buffered=status.buffered,
+        store="postgres" if postgres else "memory",
+        available=health.available if health else True,
+        unavailable_since=health.since if health else None,
+        cause=health.cause if health else None,
+        contracts=contracts,
+    )
+
+
 def _disputes_readiness() -> DisputesReadiness:
     """The dispute store's kind and its last known reachability, from memory."""
     reconcile = RefundReconcileReadiness(**refund_reconcile.status())
@@ -1002,6 +1084,7 @@ class ReadinessResponse(BaseModel):
     origin_lock: OriginLockReadiness  # informational, never gates readiness
     keep_warm: snapshots.KeepWarmReadiness  # informational, never gates readiness
     admission: AdmissionReadiness  # informational, never gates readiness
+    ingest: IngestReadiness  # informational, never gates readiness
     # Informational. Anyone: provider and planning active|paused (+ when a
     # pause lifts). With the operator X-API-Key: keys present, models, and
     # today's spend against the cap — numbers an abuser must not see.
@@ -1089,6 +1172,8 @@ async def readiness(
         keep_warm=snapshots.keep_warm_readiness(),
         # From memory: never builds the admission store or starts a mirror load.
         admission=_admission_readiness(),
+        # From memory: the chain ingester's position per contract (S2-12).
+        ingest=_ingest_readiness(),
         # A wrong or absent key is simply the public view: a probe never 401s.
         orchestrator=llm_provider.readiness(operator=header_secret_matches(x_api_key, settings.api_key)),
     )

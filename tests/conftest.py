@@ -65,6 +65,11 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch):
     # bind and unbind write admission rows and boot loads the mirror, which a
     # .env that happened to set ADMISSION_ENABLED would do inside every test.
     monkeypatch.setattr(settings, "admission_enabled", False)
+    # The chain ingester (S2-12) watches the escrow id, which is NOT blanked
+    # above (the escrow tests read it), so a developer .env with
+    # CHAIN_INGEST_ENABLED=true would start it in every TestClient lifespan and
+    # poll testnet from inside the suite. A test of the ingester turns it on.
+    monkeypatch.setattr(settings, "chain_ingest_enabled", False)
     return settings
 
 
@@ -157,6 +162,35 @@ def isolated_snapshots(monkeypatch):
     yield
     snapshots.reset_all()
     snapshot_store.forget_persisted()
+
+
+@pytest.fixture(autouse=True)
+def fresh_chain_ingest():
+    """Every test starts with no chain ingester and no warnings remembered (S2-12).
+
+    The process's ingester, its cursors and the events it has warned about
+    live for the process, so one test's position would otherwise be the next
+    test's /readiness. Each test that starts the loop gets its own.
+    """
+    from app.services import chain_ingest
+
+    chain_ingest.reset()
+    yield
+    chain_ingest.reset()
+
+
+@pytest.fixture(autouse=True)
+def fresh_agent_metrics():
+    """Every test starts with no queued outcome, no writer, no listener and no store (S2-12).
+
+    The outcome queue and the in-memory store live for the process, so a
+    test's dispatches would otherwise be the next test's metrics.
+    """
+    from app.services import agent_metrics
+
+    agent_metrics.reset()
+    yield
+    agent_metrics.reset()
 
 
 @pytest.fixture(autouse=True)

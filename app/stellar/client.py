@@ -48,6 +48,7 @@ from stellar_sdk.soroban_rpc import (
     EventInfo,
     GetEventsRequest,
     GetEventsResponse,
+    GetHealthResponse,
     GetLedgerEntriesResponse,
     GetTransactionStatus,
     PaginationOptions,
@@ -292,6 +293,18 @@ def get_events_page(
         ),
     )
     return _server()._post(request, _LenientGetEventsResponse)
+
+
+def get_health() -> GetHealthResponse:
+    """The node's `getHealth`: its status and the ledger range it can serve.
+
+    The chain ingester's clamp reads `oldestLedger` and `latestLedger` here
+    rather than from `getLatestLedger`, which on RPC 30 carries the whole
+    ledger header and metadata XDR: about 600 KB per call for one integer,
+    where this answer is about 200 B. Same thread-local read server as every
+    other read (5 s, no retry), so a slow node fails fast.
+    """
+    return _server().get_health()
 
 
 def simulate_read(
