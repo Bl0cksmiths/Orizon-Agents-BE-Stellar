@@ -193,6 +193,7 @@ def _parse_files(value: object) -> list[dict[str, str]] | None:
         return None
 
     files: list[dict[str, str]] = []
+    paths: set[str] = set()
     for entry in value:
         if len(files) >= MAX_FILES:
             break
@@ -202,6 +203,12 @@ def _parse_files(value: object) -> list[dict[str, str]] | None:
         content = _clean_html(entry.get("content"))
         if path is None or content is None:
             continue  # a file is a path AND bytes; half of one is neither
+        if path in paths:
+            # Two files at one path are one file to the buyer's download and
+            # the viewer: the first is kept, as a later write to the same path
+            # could otherwise replace what the trace already showed (S2-11).
+            continue
+        paths.add(path)
         files.append({"path": path, "content": content})
     return files
 
