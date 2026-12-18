@@ -617,6 +617,32 @@ class Settings(BaseSettings):
     # On: externals compete on merit again, under the reputation floor and the
     # reachability check, exactly as before this switch existed.
     planner_route_external: bool = False
+    # Canary exposure and demotion (S2-11, CANON §5, ADR 0018). Inert unless
+    # ADMISSION_ENABLED is on, and then only for external agents. A `canary`
+    # agent takes at most CANARY_STEPS_PER_DAY buyer steps per UTC day,
+    # counted atomically at execute, and at most CANARY_STEPS_PER_PLAN steps
+    # of any one plan. A canary or admitted agent is demoted when more than
+    # DEMOTE_FAIL_RATE of its newest counted dispatches failed (at least 4 of
+    # the newest 10 within 7 days, none older than its last demotion).
+    canary_steps_per_day: int = 3
+    canary_steps_per_plan: int = 1
+    demote_fail_rate: float = 0.5
+
+    @model_validator(mode="after")
+    def _canary_and_demotion_are_sane(self) -> "Settings":
+        """Refuse caps that admit nobody or never bind, and a rate that demotes always or never.
+
+        A NaN rate compares false with every ratio, so it would never demote;
+        the chained comparison below refuses it along with 0, 1 and infinity.
+        Names the variable, never the value, per the boot-failure rule.
+        """
+        if not 1 <= self.canary_steps_per_day <= 50:
+            raise ValueError("CANARY_STEPS_PER_DAY must be between 1 and 50")
+        if not 1 <= self.canary_steps_per_plan <= self.canary_steps_per_day:
+            raise ValueError("CANARY_STEPS_PER_PLAN must be between 1 and CANARY_STEPS_PER_DAY")
+        if not 0.0 < self.demote_fail_rate < 1.0:
+            raise ValueError("DEMOTE_FAIL_RATE must be strictly between 0 and 1")
+        return self
 
     # ── Stored plans ──────────────────────────────────────────
     # How long a built plan stays executable. The card the buyer authorises

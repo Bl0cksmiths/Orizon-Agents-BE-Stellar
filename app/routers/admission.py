@@ -94,10 +94,17 @@ class ProbeView(BaseModel):
 
 
 class CanaryView(BaseModel):
-    """Week 1 ships the counters only; S2-11 adds the per-day and per-plan caps (D-17)."""
+    """The canary counters and the caps they are held to (S2-11, D-17).
+
+    `steps_today` counts the steps taken on `day` (UTC); a step on a later day
+    starts the count again. The caps are this deployment's settings, so the
+    status read proves the configuration the gate enforces.
+    """
 
     steps_today: int
     day: date | None
+    per_day: int
+    per_plan: int
 
 
 class AdmissionView(BaseModel):
@@ -132,6 +139,10 @@ async def _require_owner(agent_id: str) -> str:
 
 def _too_soon(retry_after: int) -> HTTPException:
     return HTTPException(429, "probe_cooldown", headers={"Retry-After": str(retry_after)})
+
+
+def _demoted_recently(retry_after: int) -> HTTPException:
+    return HTTPException(409, "demoted_recently", headers={"Retry-After": str(retry_after)})
 
 
 def _cooldown(agent_id: str) -> None:
@@ -187,7 +198,13 @@ async def admission_challenge(agent_id: str = Path(..., pattern=AGENT_ID_PATTERN
                     "no live challenge signed by the owner."
                 ),
             },
-            409: {"model": ErrorEnvelope, "description": "`not_bound` — the agent has no endpoint to probe."},
+            409: {
+                "model": ErrorEnvelope,
+                "description": (
+                    "`not_bound` — the agent has no endpoint to probe; or `demoted_recently` — demoted less than "
+                    "24 h ago, see Retry-After (the operator key is exempt)."
+                ),
+            },
             422: {"model": ErrorEnvelope, "description": "`signature_malformed`, or invalid input."},
             429: {
                 "model": ErrorEnvelope,
@@ -221,8 +238,9 @@ async def admission_probe(
        the flag is read or the chain touched.
     3. **The flag** — 503 `admission_disabled`, before any chain read.
     4. **Signature shape** — a pure decode.
-    5. **The cooldown** — before the owner's nonce is consumed, so a 429
-       never costs them their challenge.
+    5. **The cooldowns** — the minute between probes, then the 24 h after a
+       demotion (S2-11), both before the owner's nonce is consumed, so a 429
+       or a 409 never costs them their challenge.
     6. **Owner from the chain**, fail closed; then the signature, which
        consumes the nonce on success only.
     7. **The probe** — up to 100 s, inside Vercel's 120 s proxy limit.
@@ -245,6 +263,8 @@ async def admission_probe(
         if len(raw) != _SIGNATURE_BYTES:
             raise HTTPException(422, "signature_malformed")
         _cooldown(agent_id)
+        if (wait := await admission.demoted_recently(agent_id)) > 0:
+            raise _demoted_recently(admission.DemotedRecently(wait).retry_after)
         owner = await _require_owner(agent_id)
         if not external_binding.verify_admission_challenge(agent_id, owner, body.signature):
             logger.warning("admission probe refused: agent_id=%s reason=not_agent_owner", agent_id)
@@ -254,6 +274,8 @@ async def admission_probe(
         record, state = await admission.run_probe(agent_id, trigger=trigger)
     except admission.ProbeCooldown as err:
         raise _too_soon(err.retry_after) from None
+    except admission.DemotedRecently as err:
+        raise _demoted_recently(err.retry_after) from None
     except admission.NotBound:
         raise HTTPException(409, "not_bound") from None
     except admission.AgentNotRegistered:
@@ -291,7 +313,12 @@ async def _read_status(agent_id: str) -> AdmissionView:
         last_probe_ok=row.last_probe_ok,
         reasons=list(row.reasons),
         probes=[ProbeView(id=p.id, at=p.at, ok=p.ok, transport=p.transport, checks=p.checks) for p in probes],
-        canary=CanaryView(steps_today=row.canary_steps_today, day=row.canary_day),
+        canary=CanaryView(
+            steps_today=row.canary_steps_today,
+            day=row.canary_day,
+            per_day=settings.canary_steps_per_day,
+            per_plan=settings.canary_steps_per_plan,
+        ),
     )
 
 

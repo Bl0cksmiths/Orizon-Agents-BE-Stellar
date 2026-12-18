@@ -128,10 +128,17 @@ def test_each_refusal_names_its_rule(raw: Any, rule: str) -> None:
     assert str(exc.value)  # and it still says something
 
 
+# The rules S2-11's checks on the parsed output raise, each exercised in
+# tests/test_external_output_rules.py; the parser raises the rest.
+_CHECK_RULES = frozenset({"no_deliverable", "output_oversize", "schema_violation"})
+
+
 def test_every_rule_is_exercised() -> None:
     # A rule nobody can produce is a dead error code that a caller will
     # nonetheless write a branch for.
-    assert {rule for _, rule in _REFUSALS} == OUTPUT_RULES
+    parser_rules = {rule for _, rule in _REFUSALS}
+    assert not parser_rules & _CHECK_RULES
+    assert parser_rules | _CHECK_RULES == OUTPUT_RULES
 
 
 def test_rule_vocabulary_is_closed() -> None:

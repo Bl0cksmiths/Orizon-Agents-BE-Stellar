@@ -77,7 +77,11 @@ def test_dispatch_carries_the_envelope_and_returns_the_output() -> None:
         seen["idempotency_key"] = req.headers.get("Idempotency-Key")
         seen["content_type"] = req.headers.get("Content-Type")
         return JSONResponse(
-            {"summary": "built the landing page", "artifact": {"title": "x", "files": []}, "source": "external"}
+            {
+                "summary": "built the landing page",
+                "artifact": {"title": "x", "files": [{"path": "index.html", "content": "<html></html>"}]},
+                "source": "external",
+            }
         )
 
     async def go() -> dict[str, Any]:
@@ -126,7 +130,10 @@ def test_orchestrator_accepts_the_external_dispatch_response(monkeypatch: pytest
         return JSONResponse(
             {
                 "summary": f"external agent handled: {body['intent']}",
-                "artifact": {"title": "landing.html", "files": [{"content": "<!doctype html>\n<html></html>\n"}]},
+                "artifact": {
+                    "title": "landing.html",
+                    "files": [{"path": "landing.html", "content": "<!doctype html>\n<html></html>\n"}],
+                },
                 "source": "external",
             }
         )

@@ -688,3 +688,44 @@ def test_nothing_registers_a_listener_at_import():
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True)
 
     assert out.stdout.strip().splitlines()[-1] == "0"
+
+
+# ── S2-11: one decompose's read, and the settled-jobs counter ───
+
+
+def test_get_many_reads_the_rows_that_exist_in_one_call(make_store):
+    async def body(store: AdmissionStore):
+        await store.ensure("agt_many1", "canary", 1.0)
+        await store.ensure("agt_many2", "admitted", 2.0)
+        return (
+            await store.get_many(["agt_many1", "agt_many2", "agt_missing", "agt_many1"]),
+            await store.get_many([]),
+        )
+
+    rows, empty = _run(make_store, body)
+
+    assert sorted(rows) == ["agt_many1", "agt_many2"]
+    assert (rows["agt_many1"].state, rows["agt_many2"].state) == ("canary", "admitted")
+    assert empty == {}
+
+
+def test_settled_jobs_are_written_for_a_canary_row_only_when_they_change(make_store):
+    async def body(store: AdmissionStore):
+        await store.ensure(AGENT, "bound", 1.0)
+        await store.transition(AGENT, "bound", "probing", now=2.0)
+        await store.transition(AGENT, "probing", "canary", now=3.0)
+        await store.ensure("agt_adm_done", "admitted", 1.0)
+        writes = [
+            await store.set_settled_jobs(AGENT, 2, now=4.0),
+            await store.set_settled_jobs(AGENT, 2, now=5.0),
+            await store.set_settled_jobs(AGENT, 3, now=6.0),
+            await store.set_settled_jobs("agt_adm_done", 1, now=7.0),
+            await store.set_settled_jobs("agt_missing", 1, now=8.0),
+        ]
+        return writes, await store.get(AGENT), await store.get("agt_adm_done")
+
+    writes, canary, admitted = _run(make_store, body)
+
+    assert writes == [True, False, True, False, False]
+    assert (canary.settled_jobs, canary.updated_at) == (3, 6.0)
+    assert admitted.settled_jobs == 0

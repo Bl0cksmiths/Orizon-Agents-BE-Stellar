@@ -106,7 +106,7 @@ def _pinned(handler: Callable[[httpx.Request], httpx.Response]) -> httpx.AsyncBa
 
 
 def _ok(_request: httpx.Request) -> httpx.Response:
-    return httpx.Response(200, json={"summary": "built it"})
+    return httpx.Response(200, json={"summary": "built it", "critic_violations": []})
 
 
 async def _failing(worker: eh.ExternalHttpWorker) -> eh.ExternalDispatchError:
@@ -399,7 +399,7 @@ def test_any_content_coding_we_did_not_accept_is_refused(coding: str) -> None:
 
     async def body() -> AsyncIterator[bytes]:
         pulled["n"] += 1
-        yield b'{"summary": "built it"}'
+        yield b'{"summary": "built it", "critic_violations": []}'
 
     handler = _streaming({"Content-Encoding": coding}, body())
 
@@ -421,7 +421,7 @@ def test_an_uncompressed_response_is_not_refused(header: str) -> None:
     resolver = _Resolver(_addrinfo(PUBLIC_V4))
 
     async def body() -> AsyncIterator[bytes]:
-        yield b'{"summary": "built it"}'
+        yield b'{"summary": "built it", "critic_violations": []}'
 
     handler = _streaming({"Content-Encoding": header} if header else {}, body())
 
@@ -534,7 +534,7 @@ def test_paid_envelope_bytes_unchanged_by_the_refactor(hermetic_settings, monkey
 
     def _record(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        return httpx.Response(200, json={"summary": "ok"})
+        return httpx.Response(200, json={"summary": "ok", "critic_violations": []})
 
     worker = eh.ExternalHttpWorker(
         "agt_op1",
