@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from collections.abc import Callable
 
 import pytest
 
@@ -67,3 +68,188 @@ def test_the_bounds_bracket_the_observed_rate_and_stay_in_unit_range() -> None:
             continue
         lo, hi = selection.wilson_interval(s, n)
         assert 0.0 <= lo <= s / n <= hi <= 1.0
+
+
+# ── The composite score ─────────────────────────────────────────────────────
+# Speed shrinks toward 0 and every executor is timed against one 100 s
+# reference (WEEK1 decisions, 18 Dec), so these are the speed-prior-0 rows of
+# `s2_13_speed_prior0.out`. Row 3 has a p90: five deliveries always do.
+
+
+def _rep(lower_bound_bps: int, *, smoothed_bps: int = 7000) -> reputation_svc.RepInfo:
+    return reputation_svc.RepInfo(
+        agent_id="agt_fixture",
+        smoothed_bps=smoothed_bps,
+        lower_bound_bps=lower_bound_bps,
+        avg_bps=smoothed_bps,
+        count=10,
+        weight=10 * reputation_svc.STROOPS_PER_USDC,
+        disputed=0,
+        dispute_rate_bps=0,
+        source="onchain",
+    )
+
+
+def _components(
+    rep: reputation_svc.RepInfo | None = None,
+    *,
+    delivered: int = 0,
+    failed: int = 0,
+    upheld: int = 0,
+    settled: int = 0,
+    p90_ms: int | None = None,
+    value: float = 1.0,
+) -> selection.Components:
+    return selection.Components(
+        quality_lb=selection.quality_lb(rep),
+        reliability_lb=selection.reliability_lb(delivered, failed),
+        dispute_ub=selection.dispute_ub(upheld, settled),
+        speed=selection.speed_term(delivered, p90_ms),
+        value=value,
+    )
+
+
+REFERENCE_ROWS = [
+    pytest.param({}, (0.5677, 0.5000, 0.1683, 0.0000), 5768, id="no_evidence"),
+    pytest.param(
+        {"delivered": 10, "settled": 10, "p90_ms": 20_000},
+        (0.5677, 0.8276, 0.0885, 0.5714),
+        7279,
+        id="10_of_10_p90_20pct_0_of_10_disputed",
+    ),
+    pytest.param(
+        {"delivered": 5, "failed": 5, "p90_ms": 50_000},
+        (0.5677, 0.4388, 0.1683, 0.2778),
+        5893,
+        id="5_of_10_p90_50pct",
+    ),
+    pytest.param(
+        {"rep": 8000, "delivered": 100, "settled": 100, "p90_ms": 10_000},
+        (0.8000, 0.9751, 0.0168, 0.8654),
+        8978,
+        id="100_of_100_q80_p90_10pct",
+    ),
+    pytest.param({"upheld": 1, "settled": 3}, (0.5677, 0.5000, 0.2326, 0.0000), 5672, id="1_upheld_of_3"),
+]
+
+
+@pytest.mark.parametrize(("case", "expected_components", "expected_score"), REFERENCE_ROWS)
+def test_reference_rows_score_exactly(
+    case: dict[str, int], expected_components: tuple[float, float, float, float], expected_score: int
+) -> None:
+    case = dict(case)
+    lower = case.pop("rep", None)
+    c = _components(_rep(lower) if lower is not None else None, **case)
+
+    assert (c.quality_lb, c.reliability_lb, c.dispute_ub, c.speed) == pytest.approx(expected_components, abs=5e-5)
+    assert c.value == 1.0
+    assert selection.score_bps(c) == expected_score
+
+
+def test_the_weights_are_canons_and_sum_to_one() -> None:
+    w = selection.WEIGHTS
+    assert (w.quality, w.reliability, w.dispute, w.speed, w.value) == (0.40, 0.25, 0.15, 0.10, 0.10)
+    assert math.fsum((w.quality, w.reliability, w.dispute, w.speed, w.value)) == pytest.approx(1.0)
+
+
+def test_the_score_is_rounded_once_from_the_unrounded_terms() -> None:
+    """Row 2 sits 0.022 bps above a rounding boundary (7278.522): rounding any
+    term first would move it, so only the total is rounded."""
+    c = _components(delivered=10, settled=10, p90_ms=20_000)
+    raw = (
+        0.40 * c.quality_lb + 0.25 * c.reliability_lb + 0.15 * (1 - c.dispute_ub) + 0.10 * c.speed + 0.10 * c.value
+    ) * 10_000
+    assert raw == pytest.approx(7278.522, abs=1e-3)
+    assert selection.score_bps(c) == round(raw)
+
+
+def test_quality_is_the_floor_statistic() -> None:
+    """OD-B1: the score's quality term is the routing floor's own number."""
+    for lower in (0, 4999, 5500, 5677, 5867, 8000, 10_000):
+        rep = _rep(lower)
+        assert round(selection.quality_lb(rep) * 10_000) == rep.lower_bound_bps
+
+
+def test_cold_start_quality_is_the_cold_start_bound_not_the_prior_counted_twice() -> None:
+    expected = reputation_svc.cold_start_margin().lower_bound_bps
+    doubled = reputation_svc.lower_bound_bps(
+        reputation_svc.settings.reputation_prior_bps, reputation_svc.prior_weight_stroops()
+    )
+
+    assert round(selection.quality_lb(None) * 10_000) == expected == 5677
+    assert doubled == 6065  # what passing the prior weight as evidence would give
+
+
+def test_cold_start_quality_follows_the_live_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reputation_svc.settings, "reputation_prior_bps", 8000)
+
+    assert round(selection.quality_lb(None) * 10_000) == reputation_svc.cold_start_margin().lower_bound_bps != 5677
+
+
+def test_no_evidence_never_outranks_a_proven_agent() -> None:
+    proven = selection.score_bps(_components(delivered=10, settled=10, p90_ms=20_000))
+
+    assert selection.prior_score_bps() == 5768 < proven
+
+
+def test_the_prior_score_is_the_no_evidence_row() -> None:
+    assert selection.prior_components() == _components()
+    assert selection.prior_score_bps() == selection.score_bps(_components())
+
+
+def test_speed_is_timed_against_one_reference_for_every_executor() -> None:
+    assert selection.SPEED_REFERENCE_MS == 100_000
+    assert selection.speed_term(10, 100_000) == 0.0
+    assert selection.speed_term(10, 250_000) == 0.0
+    assert selection.speed_term(10, 0) == pytest.approx(10 / 14)
+
+
+def test_no_delivery_or_no_p90_is_no_speed_evidence() -> None:
+    assert selection.speed_term(0, None) == 0.0
+    assert selection.speed_term(0, 10_000) == 0.0
+    assert selection.speed_term(5, None) == 0.0
+
+
+def test_value_is_one_for_the_cheapest_and_never_above_one() -> None:
+    assert selection.value_term(540_000, 540_000) == 1.0
+    assert selection.value_term(540_000, 10_000) == pytest.approx(110_000 / 640_000)
+    # A role minimum above the agent's own price (the cheaper agent missed the
+    # floor that defines the minimum) is still worth no more than 1.
+    assert selection.value_term(10_000, 540_000) == 1.0
+
+
+def test_the_score_is_an_int_in_0_10000() -> None:
+    worst = selection.Components(quality_lb=0.0, reliability_lb=0.0, dispute_ub=1.0, speed=0.0, value=0.0)
+    best = selection.Components(quality_lb=1.0, reliability_lb=1.0, dispute_ub=0.0, speed=1.0, value=1.0)
+
+    assert selection.score_bps(worst) == 0
+    assert selection.score_bps(best) == 10_000
+    assert isinstance(selection.score_bps(_components()), int)
+
+
+@pytest.mark.parametrize("field", ["quality_lb", "reliability_lb", "dispute_ub", "speed", "value"])
+@pytest.mark.parametrize("bad", [-0.01, 1.01, math.nan, math.inf])
+def test_a_component_outside_the_unit_range_is_refused(field: str, bad: float) -> None:
+    terms = {"quality_lb": 0.5, "reliability_lb": 0.5, "dispute_ub": 0.5, "speed": 0.5, "value": 0.5}
+    terms[field] = bad
+
+    with pytest.raises(ValueError, match=field):
+        selection.Components(**terms)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: selection.reliability_lb(-1, 0),
+        lambda: selection.reliability_lb(0, -1),
+        lambda: selection.dispute_ub(-1, 0),
+        lambda: selection.dispute_ub(0, -1),
+        lambda: selection.speed_term(-1, 1_000),
+        lambda: selection.speed_term(1, -1),
+        lambda: selection.value_term(-1, 0),
+        lambda: selection.value_term(0, -1),
+    ],
+)
+def test_a_negative_count_is_refused(call: Callable[[], object]) -> None:
+    with pytest.raises(ValueError, match="negative"):
+        call()
