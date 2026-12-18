@@ -503,18 +503,21 @@ never refused. In a registry with no evidence every score ties, and the order
 is the old one.
 
 **Upkeep and coverage.** After its read, a decompose asks S2-12 to refresh,
-in the background, any row that is missing, never derived or a day old. It
-then records coverage in memory. `/readiness` reports the coverage under
+in the background, any row that is missing, never derived or a day old. A
+failed read asks for nothing: it says nothing about the rows, and rebuilding
+them would only hammer a store that is down. It then records coverage in
+memory. `/readiness` reports the coverage under
 `selection` from memory, as counts with no agent ids: routable, with
 metrics, ranked, roles shortlisted and exclusions by reason. Nothing runs on
 a timer.
 
 **The report.** `scripts/selection_report.py --api URL` prints every role's
-shortlist for a deployment, under the API's floor. Its metrics come from one
+shortlist for a deployment, under the API's floor, over the listed agents
+that are built-in or bound. Its metrics come from one
 bare SELECT on its own read-only connection. It never builds the app's store,
 so it runs no DDL and writes nothing. A database fault, or no
-`agent_metrics` table, exits 2. Reachability and admission are reported as
-not evaluated offline.
+`agent_metrics` table, exits 2. Reachability, the worker policy and
+admission are reported as not evaluated offline.
 
 **Listing.** Selection never deletes, delists, resets or rewrites a
 registered agent. `tests/test_selection_listing_neutral.py` holds
