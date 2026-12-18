@@ -108,7 +108,12 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from app.agents.workers.external_contract import ExternalOutputError, parse_operator_output
+from app.agents.workers.external_contract import (
+    ExternalOutputError,
+    check_deliverable,
+    check_output,
+    parse_operator_output,
+)
 from app.config import settings
 from app.services.dispatch_signing import sign_dispatch
 from app.services.endpoint_policy import EndpointPolicyError, resolve_checked_addresses
@@ -511,7 +516,19 @@ class ExternalHttpWorker(Worker):
         # gap the OPERATOR is positioned to enforce (they can reject it), not a
         # reason for us to fail a step.
         headers.update(sign_dispatch(self.endpoint_url, body))
-        return await self._dispatch(body, headers, dispatch_id)
+        output = await self._dispatch(body, headers, dispatch_id)
+        # A paid step must deliver work (S2-11, OD-B3): checked here, on the
+        # paid path only, because the admission probe shares `_dispatch` and
+        # buys none. Refused like any invalid reply: failed, unbilled, unrated.
+        try:
+            check_deliverable(output)
+        except ExternalOutputError as e:
+            raise ExternalDispatchError(
+                "invalid_response",
+                f"external dispatch {dispatch_id} to {self.id}: {e} (rule: {e.rule})",
+                inner_rule=e.rule,
+            ) from e
+        return output
 
     async def _dispatch(
         self,
@@ -775,6 +792,9 @@ class ExternalHttpWorker(Worker):
         # operator. See ADR 0004 D1.
         try:
             output = parse_operator_output(data)
+            # S2-11: the parsed output's size and strict shape, before our
+            # provenance stamp below joins it.
+            check_output(output)
         except ExternalOutputError as e:
             raise ExternalDispatchError(
                 "invalid_response",
