@@ -519,7 +519,7 @@ class ExternalHttpWorker(Worker):
         output = await self._dispatch(body, headers, dispatch_id)
         # A paid step must deliver work (S2-11, OD-B3): checked here, on the
         # paid path only, because the admission probe shares `_dispatch` and
-        # buys none. Refused like any invalid reply: failed, unbilled, unrated.
+        # buys none. Refused like any invalid reply: a failed step, unbilled.
         try:
             check_deliverable(output)
         except ExternalOutputError as e:
