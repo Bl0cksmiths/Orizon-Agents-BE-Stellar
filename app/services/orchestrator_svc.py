@@ -1779,11 +1779,12 @@ def _with_canary(shortlist: _Shortlist, rows: dict[str, admission.AdmissionRecor
     return shortlist._replace(canary=canary & shortlist.offered)
 
 
-def _read_metrics(registry: _RegistrySnapshot) -> asyncio.Task[dict[str, AgentMetrics]]:
+def _read_metrics(registry: _RegistrySnapshot) -> asyncio.Task[dict[str, AgentMetrics] | None]:
     """Start the decompose's selection metrics read (S2-13), beside the reputation and admission reads.
 
     One read for every routable agent, bounded, never raising: a store that is
-    down or slow means this plan ranks on the priors (`selection.load_metrics`).
+    down or slow answers None, and this plan ranks on the priors
+    (`selection.load_metrics`).
     """
     return asyncio.create_task(selection.load_metrics([a.id for a in registry.routable]))
 
@@ -1798,7 +1799,7 @@ class _Selection(NamedTuple):
 async def _select(
     registry: _RegistrySnapshot,
     reps: dict[str, reputation_svc.RepInfo],
-    metering: asyncio.Task[dict[str, AgentMetrics]],
+    metering: asyncio.Task[dict[str, AgentMetrics] | None],
     admitting: asyncio.Task[dict[str, admission.AdmissionRecord] | None],
 ) -> _Selection:
     """Score this decompose's routable agents into their roles, once, from its own reads (S2-13).
@@ -1809,9 +1810,12 @@ async def _select(
     The planner's canary cap still waits for the read in full (`_with_canary`).
 
     Also asks S2-12 to refresh, in the background, the rows this decompose
-    found missing or a day old, and records coverage for `/readiness`.
+    found missing or a day old — never after a failed read, which says
+    nothing about the rows and would only hammer a store that is down — and
+    records coverage for `/readiness`.
     """
-    rows = await metering
+    read = await metering
+    rows = read if read is not None else {}
     try:
         admitted = await asyncio.wait_for(asyncio.shield(admitting), selection.LOAD_TIMEOUT_SECONDS)
     except TimeoutError:
@@ -1822,7 +1826,8 @@ async def _select(
     )
     now = time.time()
     lists = selection.shortlists(registry.routable, reps, inputs, now=now)
-    selection.schedule_upkeep(ids, rows, now=now)
+    if read is not None:
+        selection.schedule_upkeep(ids, rows, now=now)
     selection.record_coverage(lists, ids, rows, now=now)
     scores = selection.book({role: (*sl.shortlisted, *sl.excluded) for role, sl in lists.items()})
     return _Selection(MappingProxyType(scores), MappingProxyType(lists))
@@ -1885,7 +1890,7 @@ async def _screen_and_plan(
     registry: _RegistrySnapshot,
     reading: asyncio.Task[dict[str, reputation_svc.RepInfo]],
     admitting: asyncio.Task[dict[str, admission.AdmissionRecord] | None],
-    metering: asyncio.Task[dict[str, AgentMetrics]],
+    metering: asyncio.Task[dict[str, AgentMetrics] | None],
 ) -> DecomposeResponse:
     """The free-form half, inside the planning gate: every call in it is a paid model call."""
     async with _decompose_gate().slot(max(0, settings.decompose_max_queued)):
@@ -1968,7 +1973,7 @@ async def _plan_legacy(
     intent: str,
     registry: _RegistrySnapshot,
     admitting: asyncio.Task[dict[str, admission.AdmissionRecord] | None],
-    metering: asyncio.Task[dict[str, AgentMetrics]],
+    metering: asyncio.Task[dict[str, AgentMetrics] | None],
 ) -> DecomposeResponse:
     """The legacy planner after the snapshot, the admission and metrics reads running beside the reputation read."""
     reps = await reputation_svc.fetch_reps([a.id for a in registry.routable])
