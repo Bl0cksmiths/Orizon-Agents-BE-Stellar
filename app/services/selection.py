@@ -42,7 +42,12 @@ def wilson_interval(successes: float, n: float, z: float = Z) -> tuple[float, fl
     denominator = 1.0 + z2 / n
     centre = (p + z2 / (2.0 * n)) / denominator
     half = z * math.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n)) / denominator
-    return (max(0.0, centre - half), min(1.0, centre + half))
+    # At p = 0 the lower bound is exactly 0, and at p = 1 the upper bound is
+    # exactly 1; computed, either can land one ulp inside, and two equal
+    # records would then rank apart on float noise.
+    lower = 0.0 if s == 0.0 else max(0.0, centre - half)
+    upper = 1.0 if s == n else min(1.0, centre + half)
+    return (lower, upper)
 
 
 def wilson_lower(successes: float, n: float, z: float = Z) -> float:
