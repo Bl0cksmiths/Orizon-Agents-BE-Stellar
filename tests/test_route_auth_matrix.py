@@ -29,12 +29,17 @@ OPERATOR_KEY = "operator key (X-API-Key); open while API_KEY is unset, which con
 WALLET_SIGNATURE = "wallet signature over a single-use server challenge, checked against the on-chain owner/payer"
 PUBLIC_CHALLENGE = "public: mints a single-use challenge from a capped budget; changes nothing by itself"
 PUBLIC_UNSIGNED = "public: returns unsigned XDR; the wallet must sign it and the contract checks require_auth"
+WALLET_SIGNATURE_OR_OPERATOR_KEY = (
+    "the owner's wallet signature over a single-use admission challenge, OR the operator key (fail closed)"
+)
 
 AUTH: dict[tuple[str, str], str] = {
     ("POST", "/api/agents/{agent_id}/bind/challenge"): PUBLIC_CHALLENGE,
     ("POST", "/api/agents/{agent_id}/unbind/challenge"): PUBLIC_CHALLENGE,
     ("POST", "/api/agents/{agent_id}/bind"): WALLET_SIGNATURE,
     ("DELETE", "/api/agents/{agent_id}/bind"): WALLET_SIGNATURE,
+    ("POST", "/api/agents/{agent_id}/admission/challenge"): PUBLIC_CHALLENGE,
+    ("POST", "/api/agents/{agent_id}/admission/probe"): WALLET_SIGNATURE_OR_OPERATOR_KEY,
     ("POST", "/api/orchestrator/decompose"): "public: builds a plan, moves nothing; own LLM budget per client",
     ("POST", "/api/orchestrator/execute"): (
         "paid: the payer's on-chain escrow authorization for this plan (authorization_guard); "
@@ -78,8 +83,12 @@ _KEY_GUARDS: dict[str, Guard] = {
     OPERATOR_KEY_FAIL_CLOSED: "operator_key_fail_closed",
 }
 
+# Writes that take EITHER proof: the key is optional, so neither half of the
+# keyed/unkeyed split describes them. Tested on their own below.
+OPTIONAL_KEY_WRITES = {k for k, v in AUTH.items() if v == WALLET_SIGNATURE_OR_OPERATOR_KEY}
+
 KEYED = [k for k, v in AUTH.items() if v in _KEY_GUARDS]
-UNKEYED = [k for k, v in AUTH.items() if v not in _KEY_GUARDS]
+UNKEYED = [k for k, v in AUTH.items() if v not in _KEY_GUARDS and k not in OPTIONAL_KEY_WRITES]
 
 
 def _undeclared(application: FastAPI) -> list[tuple[str, str]]:
@@ -145,3 +154,18 @@ def test_a_route_not_behind_the_key_is_not_silently_put_behind_it(key: tuple[str
     # Moving a buyer-facing route behind the operator key would lock every
     # buyer out of it; that has to be a decision made in AUTH, not a side effect.
     assert operator_guard(write_operations(app)[key]) is None
+
+
+@pytest.mark.parametrize("key", sorted(OPTIONAL_KEY_WRITES), ids=lambda k: f"{k[0]} {k[1]}")
+def test_a_dual_auth_route_still_carries_the_operator_scheme(key: tuple[str, str]) -> None:
+    assert operator_guard(write_operations(app)[key]) == "operator_key_fail_closed"
+
+
+@pytest.mark.parametrize("key", sorted(OPTIONAL_KEY_WRITES), ids=lambda k: f"{k[0]} {k[1]}")
+def test_a_dual_auth_route_refuses_a_wrong_key_and_a_missing_proof(client, hermetic_settings, key) -> None:
+    hermetic_settings.api_key = "operator-secret-key"
+    method, path = key
+    wrong = client.request(method, concrete(path), json={}, headers={"X-API-Key": "nope"})
+    bare = client.request(method, concrete(path), json={})
+    assert (wrong.status_code, wrong.json()["detail"]) == (401, "invalid_api_key")
+    assert (bare.status_code, bare.json()["detail"]) == (401, "not_agent_owner")

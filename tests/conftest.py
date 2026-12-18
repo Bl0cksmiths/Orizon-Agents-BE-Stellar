@@ -61,6 +61,10 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch):
     # 1.02 registry-sync loop (started by lifespan, which every TestClient
     # runs) fire real testnet RPC from inside the hermetic suite.
     monkeypatch.setattr(settings, "stellar_agent_registry", "")
+    # The admission gate (S2-10) is off unless a test turns it on: with it on,
+    # bind and unbind write admission rows and boot loads the mirror, which a
+    # .env that happened to set ADMISSION_ENABLED would do inside every test.
+    monkeypatch.setattr(settings, "admission_enabled", False)
     return settings
 
 
@@ -153,6 +157,21 @@ def isolated_snapshots(monkeypatch):
     yield
     snapshots.reset_all()
     snapshot_store.forget_persisted()
+
+
+@pytest.fixture(autouse=True)
+def fresh_admission():
+    """Every test starts with no admission store, mirror, listeners or probe state (S2-10).
+
+    All of it is module-global, like the snapshots above, so one test's
+    admission rows, probe cooldowns or registered `on_probe_done` listeners
+    would otherwise reach the next.
+    """
+    from app.services import admission
+
+    admission.reset_all()
+    yield
+    admission.reset_all()
 
 
 @pytest.fixture

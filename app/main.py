@@ -35,6 +35,7 @@ from .origin_lock import readiness as origin_lock_readiness
 from .pdax.client import aclose_pdax_client
 from .rate_limit import RouteRateLimitMiddleware
 from .routers import (
+    admission,
     agents,
     binding,
     disputes,
@@ -70,6 +71,7 @@ from .security import (
     strict_cors_origins,
 )
 from .seed import seed_registry
+from .services import admission as admission_svc
 from .services import (
     execution_svc,
     platform_treasury,
@@ -220,6 +222,11 @@ async def _load_bindings() -> None:
     start_refresh_retry()
 
 
+async def _load_admission_mirror() -> None:
+    """The admission mirror's one boot SELECT (S2-10, R-06). A failure is retried lazily, never on a timer."""
+    await admission_svc.load_mirror()
+
+
 async def _warm_reputation() -> None:
     """Wait, bounded, for the registry's first pass, then pre-warm reputation."""
     await registry_sync.wait_first_pass(settings.registry_boot_sync_timeout_seconds)
@@ -307,6 +314,15 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             "agents are unroutable until the load, still running in the background, lands",
             BOOT_BINDING_LOAD_BUDGET_SECONDS,
         )
+    # The admission mirror (S2-10): one SELECT of every admission row, in the
+    # background, and only while ADMISSION_ENABLED is on — off, nothing builds
+    # the store. Boot never waits on it: until it lands, an agent with no row
+    # in memory reads `bound` or `registered` and is never routable, and the
+    # first request after a failed load retries it.
+    if settings.admission_enabled:
+        mirror = asyncio.get_running_loop().create_task(_load_admission_mirror(), name="boot-admission-mirror")
+        _boot_tasks.add(mirror)
+        mirror.add_done_callback(_boot_tasks.discard)
     # The registry sync's first pass and the reputation pre-warm that reads it,
     # in the background. The pre-warm waits, bounded, for the pass — started
     # above — so it reads the on-chain agents too; without that the pre-warm
@@ -333,6 +349,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # The boot tasks and the snapshot builds first: each may still be reading
     # through the stores and the read pool that the steps below close.
     await _stop_boot_tasks()
+    # The admission probes and lazy mirror loads still running: they read the
+    # binding store, which closes below, and must not rebuild it once it has.
+    await admission_svc.stop()
     await snapshots.stop()
     # Before anything else in the shutdown: a retry sitting in a 120 s sleep
     # would otherwise still be pending when the loop closes.
@@ -366,6 +385,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # Release the binding store's connection pool. A no-op for the in-memory
     # store, which is what runs whenever DATABASE_URL is unset.
     await close_binding_store()
+    # Admission's pool, handed back. A no-op when the flag was off, since
+    # nothing built the store.
+    await admission_svc.close_admission_store()
     # The dispute store's pool, on the same terms: also a no-op in-memory, and
     # also the one place its Postgres connections are handed back — a settlement
     # is written on the execution path, so this store is live on any deployment
@@ -698,6 +720,7 @@ app.include_router(agents.router, prefix="/api", responses=_ERROR_RESPONSES)
 # Before agents.router would also work, but the binding paths are deliberately
 # shaped so they cannot collide with GET /agents/{agent_id} at any position.
 app.include_router(binding.router, prefix="/api", responses=_ERROR_RESPONSES)
+app.include_router(admission.router, prefix="/api", responses=_ERROR_RESPONSES)
 app.include_router(orchestrator.router, prefix="/api", responses=_ERROR_RESPONSES)
 app.include_router(tasks.router, prefix="/api", responses=_ERROR_RESPONSES)
 # After tasks.router, which owns the other `/tasks/{task_id}/...` reads. Order
@@ -937,6 +960,29 @@ def _escrow_readiness() -> EscrowReadiness:
     return EscrowReadiness(contract=escrow, version=version)
 
 
+class AdmissionReadiness(BaseModel):
+    """The admission gate (S2-10), from this process's memory alone.
+
+    `states` counts the agents with an admission row, per state, as the
+    in-process mirror holds them; `probes_last_hour` is the probes this
+    process recorded. Both are empty while the gate is off. Reading them
+    opens no pool and starts no load: `/readiness` is what pingers hit while
+    the API is idle.
+    """
+
+    enabled: bool
+    states: dict[str, int]
+    probes_last_hour: int
+
+
+def _admission_readiness() -> AdmissionReadiness:
+    if not settings.admission_enabled:
+        return AdmissionReadiness(enabled=False, states={}, probes_last_hour=0)
+    return AdmissionReadiness(
+        enabled=True, states=admission_svc.counts(), probes_last_hour=admission_svc.probes_last_hour()
+    )
+
+
 class ReadinessResponse(BaseModel):
     """Per-dependency readiness report. No live network calls, so the probe
     stays cheap and deterministic: everything is config-derived except
@@ -955,6 +1001,7 @@ class ReadinessResponse(BaseModel):
     treasury: TreasuryReadiness  # informational, never gates readiness
     origin_lock: OriginLockReadiness  # informational, never gates readiness
     keep_warm: snapshots.KeepWarmReadiness  # informational, never gates readiness
+    admission: AdmissionReadiness  # informational, never gates readiness
     # Informational. Anyone: provider and planning active|paused (+ when a
     # pause lifts). With the operator X-API-Key: keys present, models, and
     # today's spend against the cap — numbers an abuser must not see.
@@ -1040,6 +1087,8 @@ async def readiness(
         origin_lock=origin_lock_readiness(),
         # From memory: whether the database-reading rebuilds are paused (idle).
         keep_warm=snapshots.keep_warm_readiness(),
+        # From memory: never builds the admission store or starts a mirror load.
+        admission=_admission_readiness(),
         # A wrong or absent key is simply the public view: a probe never 401s.
         orchestrator=llm_provider.readiness(operator=header_secret_matches(x_api_key, settings.api_key)),
     )

@@ -65,6 +65,7 @@ never a 500.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import ssl
 import time
@@ -75,12 +76,13 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from ..agents.workers.external_http import CONNECT_TIMEOUT_SECONDS, _PinnedAddressTransport
+from ..agents.registry import get_worker
+from ..agents.workers.external_http import CONNECT_TIMEOUT_SECONDS, _PinnedAddressTransport, _unacceptable_coding
 from ..config import settings
 from ..state import state
 from ..stellar import cache as rcache
 from ..stellar import client as sc
-from . import external_binding, reachability, registry_sync, reputation_svc, settlement_svc
+from . import admission, external_binding, reachability, registry_sync, reputation_svc, settlement_svc
 from .binding_store import BindingRecord, get_binding_store
 from .endpoint_policy import EndpointPolicyError, validate_endpoint_url
 
@@ -125,9 +127,13 @@ PROBE_CONNECT_TIMEOUT_SECONDS = CONNECT_TIMEOUT_SECONDS
 # (routers/stellar.py), so both routes collapse onto one read; same TTL.
 REGISTRY_READ_TTL_SECONDS = 3.0
 
+# The most of a health answer read. Reference agent v1's is under 200 bytes;
+# anything this large is not a health answer, whatever else it is.
+HEALTH_MAX_BYTES = 16_384
+
 _PROBE_HEADERS = {
     "User-Agent": "orizon-readiness/1",
-    # The body is never read, but nothing is asked to be compressed either.
+    # The health answer is read, capped, as sent: nothing is to be compressed.
     "Accept-Encoding": "identity",
 }
 
@@ -162,6 +168,12 @@ def is_ready(steps: tuple[Step, ...]) -> bool:
 
 ProbeOutcome = Literal[
     "ok",
+    # A 2xx that is not an agent's health answer (`{"ok": true, ...}`): a web
+    # page, a parked domain (F-033), or nothing at all.
+    "not_an_agent",
+    # A health answer naming an `endpoint_url` other than the bound one. Such an
+    # agent rejects every signed dispatch, which covers the URL it believes in.
+    "endpoint_mismatch",
     "http_status",
     "timeout",
     "connection_refused",
@@ -225,20 +237,56 @@ def _caused_by(error: BaseException, kind: type[BaseException]) -> bool:
     return False
 
 
-async def _get_status(transport: httpx.AsyncBaseTransport, endpoint_url: str) -> ProbeResult:
-    # The transport, not an httpx.AsyncClient, and deliberately. The client
-    # logs every request at INFO as "HTTP Request: GET <full URL>", which would
-    # put the bound URL — query-string credentials and all — into our log on
-    # every probe. A bare transport also cannot follow a redirect (a followed
-    # 30x would fetch a URL nobody validated) or pick up an HTTPS_PROXY from
-    # the environment (a proxy would resolve the name past the pin).
+async def _read_at_most(response: httpx.Response, cap: int) -> bytes | None:
+    """The body as sent, or None if it is over `cap` or compressed. Counted as received."""
+    if _unacceptable_coding(response.headers.get("content-encoding", "")):
+        return None
+    body = bytearray()
+    # An in-process response arrives already read; a socket's does not.
+    chunks = response.aiter_bytes() if response.is_stream_consumed else response.aiter_raw()
+    async for chunk in chunks:
+        body += chunk
+        if len(body) > cap:
+            return None
+    return bytes(body)
+
+
+async def _get_health(transport: httpx.AsyncBaseTransport, endpoint_url: str) -> ProbeResult:
+    """One GET, and whether what answered is an agent.
+
+    The transport, not an httpx.AsyncClient, and deliberately. The client logs
+    every request at INFO as "HTTP Request: GET <full URL>", which would put the
+    bound URL — query-string credentials and all — into our log on every
+    probe. A bare transport also cannot follow a redirect (a followed 30x would
+    fetch a URL nobody validated) or pick up an HTTPS_PROXY from the
+    environment (a proxy would resolve the name past the pin).
+
+    A 2xx is `ok` only with an agent's health answer, `{"ok": true, ...}`, at
+    most HEALTH_MAX_BYTES: until S2-10 any 2xx was, so a parked domain's web
+    page read "reachable" (F-033). A non-2xx keeps its own reading, so a
+    POST-only agent's 405 is still up (OD-B11). Nothing read is kept: the
+    result is an outcome and a status code.
+    """
     response = await transport.handle_async_request(_probe_request(endpoint_url))
     try:
-        # The body is never read: the status line is the whole answer.
         code = response.status_code
+        if not 200 <= code < 300:
+            return ProbeResult("http_status", status_code=code)
+        raw = await _read_at_most(response, HEALTH_MAX_BYTES)
     finally:
         await response.aclose()
-    return ProbeResult("ok" if 200 <= code < 300 else "http_status", status_code=code)
+    if raw is None:
+        return ProbeResult("not_an_agent", status_code=code)
+    try:
+        body = json.loads(raw)
+    except (ValueError, RecursionError):
+        return ProbeResult("not_an_agent", status_code=code)
+    if not isinstance(body, dict) or body.get("ok") is not True:
+        return ProbeResult("not_an_agent", status_code=code)
+    declared = body.get("endpoint_url")
+    if isinstance(declared, str) and declared != endpoint_url:
+        return ProbeResult("endpoint_mismatch", status_code=code)
+    return ProbeResult("ok", status_code=code)
 
 
 async def probe_bound_endpoint(endpoint_url: str) -> ProbeResult:
@@ -257,7 +305,7 @@ async def probe_bound_endpoint(endpoint_url: str) -> ProbeResult:
     transport = _probe_transport()
     try:
         try:
-            return await asyncio.wait_for(_get_status(transport, endpoint_url), timeout=PROBE_TIMEOUT_SECONDS)
+            return await asyncio.wait_for(_get_health(transport, endpoint_url), timeout=PROBE_TIMEOUT_SECONDS)
         except EndpointPolicyError as e:
             outcome: ProbeOutcome = "unresolvable" if e.rule == "unresolvable_host" else "endpoint_refused"
             return ProbeResult(outcome, rule=e.rule)
@@ -565,6 +613,23 @@ def reachable_step(endpoint: _Endpoint) -> Step:
         return Step("reachable", "unknown", "The health check did not complete." + warning, _RETRY_ACTION)
     if probe.outcome == "ok":
         return Step("reachable", "done", f"Your endpoint answered {probe.status_code}." + warning)
+    if probe.outcome == "not_an_agent":
+        return Step(
+            "reachable",
+            "failed",
+            f"Your endpoint answered {probe.status_code}, but not with an agent's health answer "
+            '(`{"ok": true, ...}`). A web page or parked domain is not an agent.' + warning,
+            'Make GET answer `{"ok": true}` as JSON when your agent is up (the reference agent does), '
+            "or bind the URL your agent actually serves.",
+        )
+    if probe.outcome == "endpoint_mismatch":
+        return Step(
+            "reachable",
+            "failed",
+            "Your agent says its URL is different from the bound one, so it will reject our signed "
+            "dispatches." + warning,
+            "Set ORIZON_ENDPOINT_URL to the bound URL exactly, restart the agent, and check again.",
+        )
     if probe.outcome == "http_status" and probe.status_code is not None:
         status, detail, action = _status_step(probe.status_code)
         return Step("reachable", status, detail + warning, action)
@@ -605,11 +670,35 @@ def _rep_unreadable(key: StepKey, rep: _Read[reputation_svc.RepInfo]) -> Step | 
     return None
 
 
-def routable_step(owner: _Read[str | None], rep: _Read[reputation_svc.RepInfo] | None) -> Step:
+def _admission_hold(agent_id: str | None) -> Step | None:
+    """`todo` for an external agent the admission gate has not passed, while the gate is on (S2-10).
+
+    From the in-process mirror, so no database is read. Built-in agents are
+    never held: the gate is for operator-hosted endpoints.
+    """
+    if agent_id is None or not settings.admission_enabled or get_worker(agent_id) is not None:
+        return None
+    if admission.routable_state(agent_id):
+        return None
+    return Step(
+        "routable",
+        "todo",
+        f"Not admitted yet: the agent is {admission.state_of(agent_id)}, and only an agent that passed the "
+        "admission probe is routed.",
+        f"Pass the admission gate: POST /api/agents/{agent_id}/admission/probe.",
+    )
+
+
+def routable_step(
+    owner: _Read[str | None], rep: _Read[reputation_svc.RepInfo] | None, *, agent_id: str | None = None
+) -> Step:
     if not owner.ok:
         return Step("routable", "unknown", _UNREADABLE, _RETRY_ACTION)
     if owner.value is None or rep is None:
         return Step("routable", "todo", _NOT_REGISTERED, _REGISTER_FIRST)
+    held = _admission_hold(agent_id)
+    if held is not None:
+        return held
     unreadable = _rep_unreadable("routable", rep)
     if unreadable is not None:
         return unreadable
@@ -754,7 +843,7 @@ async def _compute(agent_id: str) -> Readiness:
         active_step(agent_id, owner, record),
         bound_step(endpoint),
         reachable_step(endpoint),
-        routable_step(owner, rep),
+        routable_step(owner, rep, agent_id=agent_id),
         first_run_step(owner, rep),
         first_settlement_step(owner, settlement),
     )

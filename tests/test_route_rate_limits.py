@@ -179,6 +179,22 @@ def test_every_unguarded_state_changing_route_has_a_budget() -> None:
     assert _unbudgeted(app) == []
 
 
+@pytest.mark.parametrize("action", ["probe", "challenge"])
+def test_the_admission_writes_have_their_own_budget(action: str) -> None:
+    # E4: the probe carries the operator scheme, so the unbudgeted sweep above
+    # skips it; but an owner-signed caller reaches it with no key at all, and
+    # each probe is two outbound POSTs, a GET and a toml fetch.
+    policy = rate_limit.policy_for("POST", concrete(f"/api/agents/{{agent_id}}/admission/{action}"))
+    assert policy is not None
+    assert (policy.name, policy.per_client, policy.ceiling) == ("admission", 6, 60)
+
+
+def test_the_admission_status_read_has_its_own_budget() -> None:
+    policy = rate_limit.policy_for("GET", concrete("/api/agents/{agent_id}/admission"))
+    assert policy is not None
+    assert (policy.name, policy.per_client, policy.ceiling) == ("admission_read", 30, 600)
+
+
 def test_a_new_unbudgeted_route_is_caught() -> None:
     from fastapi import APIRouter, FastAPI
 
