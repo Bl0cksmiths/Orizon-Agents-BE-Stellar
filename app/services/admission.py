@@ -251,6 +251,15 @@ UPDATE agent_admission
 RETURNING canary_steps_today
 """
 
+# The settled-jobs counter a canary agent's status shows (S2-11). Written only
+# when the count moved and only while the row is still `canary`, so a metrics
+# refresh of an unchanged agent writes nothing.
+_SET_SETTLED_SQL = """
+UPDATE agent_admission SET settled_jobs = $2, updated_at = $3
+ WHERE agent_id = $1 AND state = 'canary' AND settled_jobs <> $2
+RETURNING agent_id
+"""
+
 # Everything past the newest PROBES_KEPT_PER_AGENT for one agent. The
 # (agent_id, id DESC) index serves both halves.
 _PRUNE_SQL = """
@@ -361,6 +370,10 @@ class AdmissionStore(Protocol):
 
     async def recent_probes(self, agent_id: str, limit: int = 5) -> list[ProbeRecord]:
         """The newest `limit` probes for `agent_id`, newest first."""
+        ...
+
+    async def set_settled_jobs(self, agent_id: str, jobs: int, *, now: float) -> bool:
+        """Record a canary agent's settled-job count; True only when a `canary` row's count changed."""
         ...
 
     async def take_canary_slot(self, agent_id: str, *, today: date, per_day: int, now: float) -> int | None:
@@ -487,6 +500,13 @@ class InMemoryAdmissionStore:
 
     async def recent_probes(self, agent_id: str, limit: int = 5) -> list[ProbeRecord]:
         return list(self._probes.get(agent_id, ()))[:limit]
+
+    async def set_settled_jobs(self, agent_id: str, jobs: int, *, now: float) -> bool:
+        current = self._rows.get(agent_id)
+        if current is None or current.state != "canary" or current.settled_jobs == jobs:
+            return False
+        self._store(replace(current, settled_jobs=jobs, updated_at=now))
+        return True
 
     async def take_canary_slot(self, agent_id: str, *, today: date, per_day: int, now: float) -> int | None:
         """The Postgres statement's rule, atomic because nothing in it awaits.
@@ -655,6 +675,11 @@ class PostgresAdmissionStore:
             )
             for row in rows
         ]
+
+    @outage_boundary(STORE_NAME)
+    async def set_settled_jobs(self, agent_id: str, jobs: int, *, now: float) -> bool:
+        pool = await self._ready_pool()
+        return await pool.fetchrow(_SET_SETTLED_SQL, agent_id, jobs, now) is not None
 
     @outage_boundary(STORE_NAME)
     async def take_canary_slot(self, agent_id: str, *, today: date, per_day: int, now: float) -> int | None:
