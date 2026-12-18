@@ -33,7 +33,15 @@ from ..schemas import (
 from ..security import CodedHTTPException
 from ..state import state
 from ..trace_bus import bus
-from . import agent_metrics, failure_tracker, platform_treasury, rating_writer, reputation_svc, task_persistence
+from . import (
+    admission,
+    agent_metrics,
+    failure_tracker,
+    platform_treasury,
+    rating_writer,
+    reputation_svc,
+    task_persistence,
+)
 from .binding_registry import resolve_worker
 from .dispute_store import OUTPUT_SUMMARY_MAX_CHARS, SettlementRecord, SettlementStep, get_dispute_store
 from .orchestrator_svc import _is_listed
@@ -890,6 +898,20 @@ async def _run_step(
         run.undispatched.add(step_index)
         logger.error("task %s step %s: unknown agent — step skipped", task_id, step.agent_id)
         await _emit(task_id, start, "error", f"unknown agent: {step.agent_id}")
+        return
+
+    # The admission gate (S2-11, ADR 0018): an external agent's step runs only
+    # if the agent is admitted, or in canary with a step left today. After the
+    # `worker is None` branch, so our own binding-store outage — which lands
+    # there — never spends a canary slot. Refused like `_execute_refusal`
+    # above: never asked, so not billed, not rated, not counted as a failure
+    # and no dispatch_outcomes row. The gate never raises; an admission
+    # outage refuses this step only.
+    gate = await admission.execute_gate(step.agent_id, built_in=get_worker(step.agent_id) is worker)
+    if gate is not None:
+        run.undispatched.add(step_index)
+        logger.warning("task %s step %d: refused by the admission gate — %s", task_id, step_index, gate)
+        await _emit(task_id, start, "error", f"step refused: {gate} — not dispatched, not charged")
         return
 
     await _emit(

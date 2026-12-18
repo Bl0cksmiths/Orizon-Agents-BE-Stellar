@@ -143,7 +143,10 @@ def test_bound_external_agent_is_dispatched_to_its_endpoint(monkeypatch):
             200,
             json={
                 "summary": "external agent built the page",
-                "artifact": {"title": "landing.html", "files": [{"content": "<!doctype html>\n"}]},
+                "artifact": {
+                    "title": "landing.html",
+                    "files": [{"path": "landing.html", "content": "<!doctype html>\n"}],
+                },
             },
         )
 

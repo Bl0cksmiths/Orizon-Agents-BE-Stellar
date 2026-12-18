@@ -126,6 +126,18 @@ class StoredCursor:
     updated_at: float
 
 
+@dataclass(frozen=True)
+class SettledSince:
+    """A canary agent's paid jobs toward promotion (S2-11), and its last upheld dispute.
+
+    `jobs` counts only jobs after `last_upheld_at` (when there is one), so a
+    dispute upheld during canary needs three clean jobs after it.
+    """
+
+    jobs: int
+    last_upheld_at: float | None
+
+
 class MetricsStore(Protocol):
     """The four tables, in Postgres or in memory."""
 
@@ -153,6 +165,18 @@ class MetricsStore(Protocol):
         ...
 
     async def count_outcomes(self, agent_id: str) -> int: ...
+
+    async def recent_counted(
+        self, agent_id: str, *, since: float, classes: Iterable[str], limit: int
+    ) -> list[tuple[str, str | None]]:
+        """An external agent's newest `limit` counted outcomes from `since`, newest first (S2-11).
+
+        Counted means delivered, or failed with a class in `classes`; anything
+        else (`unclassified`) is filtered out BEFORE the limit, so the limit
+        is of counted outcomes. Built-in rows are never returned. Each item is
+        (outcome, failure_class).
+        """
+        ...
 
     async def upsert_metrics(self, metrics: AgentMetrics) -> AgentMetrics:
         """Write one derived row and return it as stored.
@@ -187,6 +211,14 @@ class MetricsStore(Protocol):
 
         Settled work counts only charges whose `authd` names a payer other than
         `owner`; with no `owner`, none (self-pay cannot be ruled out).
+        """
+        ...
+
+    async def settled_since(self, agent_id: str, *, since: float, excluded_payers: frozenset[str]) -> SettledSince:
+        """An agent's distinct v2 jobs charged from `since` and after its last upheld dispute (S2-11).
+
+        A job counts only when its `authd` was read and names a payer outside
+        `excluded_payers`; an unread payer is not counted (fail closed).
         """
         ...
 
@@ -270,6 +302,21 @@ class InMemoryMetricsStore:
     async def count_outcomes(self, agent_id: str) -> int:
         return sum(1 for o in self.outcomes if o.agent_id == agent_id)
 
+    async def recent_counted(
+        self, agent_id: str, *, since: float, classes: Iterable[str], limit: int
+    ) -> list[tuple[str, str | None]]:
+        counted = frozenset(classes)
+        mine = [
+            o
+            for o in self.outcomes
+            if o.agent_id == agent_id
+            and o.executor == "external"
+            and o.at >= since
+            and (o.outcome == "delivered" or o.failure_class in counted)
+        ]
+        mine.sort(key=lambda o: o.at, reverse=True)
+        return [(o.outcome, o.failure_class) for o in mine[:limit]]
+
     async def upsert_metrics(self, metrics: AgentMetrics) -> AgentMetrics:
         current = self.metrics.get(metrics.agent_id)
         stored = replace(
@@ -327,6 +374,23 @@ class InMemoryMetricsStore:
             updated_at=now,
         )
 
+    async def settled_since(self, agent_id: str, *, since: float, excluded_payers: frozenset[str]) -> SettledSince:
+        mine = [e for e in self.events.values() if e.agent_id == agent_id]
+        upheld = [
+            e.at for e in mine if e.kind == "ledger_v2" and e.topic[0] == "rated" and _text(e.data[3]) == "dispute"
+        ]
+        last_upheld = max(upheld) if upheld else None
+        jobs = {
+            _text(c.data[3])
+            for c in mine
+            if c.kind == "escrow_v2"
+            and c.topic[0] == "charged"
+            and c.at >= since
+            and (last_upheld is None or c.at > last_upheld)
+            and self._paid_by_none_of(c, excluded_payers)
+        }
+        return SettledSince(jobs=len(jobs), last_upheld_at=last_upheld)
+
     async def touch_liveness(
         self, agent_id: str, *, last_claim_at: float | None = None, last_seen_at: float | None = None
     ) -> None:
@@ -347,6 +411,15 @@ class InMemoryMetricsStore:
             if a.contract == charge.contract and a.topic[0] == "authd" and _text(a.data[0]) == _text(charge.data[1])
         }
         return bool(payers) and owner not in payers
+
+    def _paid_by_none_of(self, charge: ChainEventRow, excluded: frozenset[str]) -> bool:
+        """Whether `charge`'s authorization was read and names a payer outside `excluded`."""
+        payers = {
+            _text(a.data[1])
+            for a in self.events.values()
+            if a.contract == charge.contract and a.topic[0] == "authd" and _text(a.data[0]) == _text(charge.data[1])
+        }
+        return bool(payers) and not payers & excluded
 
     def _put_row(self, row: AgentMetrics) -> None:
         self.metrics[row.agent_id] = row
@@ -594,9 +667,40 @@ _DERIVE_DISPUTES_SQL = """
 SELECT count(*) FROM chain_events
  WHERE kind = 'ledger_v2' AND agent_id = $1 AND topic[1] = 'rated' AND data->>3 = 'dispute' AND at >= $2
 """
+# Promotion (S2-11): distinct v2 jobs charged to the agent from $2 and after
+# its last upheld dispute, each authorized (authd read) by a payer outside $3
+# — the owner and the team register. Same fail-closed authd rule as
+# _DERIVE_SETTLED_SQL, with a set of excluded payers rather than one and no
+# 30-day window: promotion counts from entering canary.
+_SETTLED_SINCE_SQL = """
+WITH upheld AS (
+    SELECT max(at) AS at FROM chain_events
+     WHERE kind = 'ledger_v2' AND agent_id = $1 AND topic[1] = 'rated' AND data->>3 = 'dispute'
+)
+SELECT (SELECT at FROM upheld) AS last_upheld_at,
+       (SELECT count(DISTINCT c.data->>3) FROM chain_events c
+         WHERE c.kind = 'escrow_v2' AND c.agent_id = $1 AND c.topic[1] = 'charged' AND c.at >= $2
+           AND c.at > COALESCE((SELECT at FROM upheld), '-Infinity'::double precision)
+           AND EXISTS (SELECT 1 FROM chain_events a
+                        WHERE a.contract = c.contract AND a.topic[1] = 'authd' AND a.data->>0 = c.data->>1)
+           AND NOT EXISTS (SELECT 1 FROM chain_events a
+                            WHERE a.contract = c.contract AND a.topic[1] = 'authd' AND a.data->>0 = c.data->>1
+                              AND a.data->>1 = ANY($3::text[]))) AS jobs
+"""
 _SELECT_CURSORS_SQL = "SELECT contract, last_ledger, paging_token, updated_at FROM chain_cursor"
 _COUNT_EVENTS_SQL = "SELECT count(*) FROM chain_events WHERE contract = $1"
 _COUNT_OUTCOMES_SQL = "SELECT count(*) FROM dispatch_outcomes WHERE agent_id = $1"
+# S2-11's demotion read: the class filter sits in the WHERE, before the
+# LIMIT, so "the newest 10" are the newest 10 COUNTED. Served by
+# dispatch_outcomes_agent_at_idx (agent_id, at DESC); `id` breaks ties in
+# insertion order.
+_RECENT_COUNTED_SQL = """
+SELECT outcome, failure_class FROM dispatch_outcomes
+ WHERE agent_id = $1 AND executor = 'external' AND at >= $2
+   AND (outcome = 'delivered' OR failure_class = ANY($3::text[]))
+ ORDER BY at DESC, id DESC
+ LIMIT $4
+"""
 
 
 def _import_asyncpg() -> Any:
@@ -709,6 +813,14 @@ class PostgresMetricsStore:
             return int(await conn.fetchval(_COUNT_OUTCOMES_SQL, agent_id))
 
     @outage_boundary(STORE_NAME)
+    async def recent_counted(
+        self, agent_id: str, *, since: float, classes: Iterable[str], limit: int
+    ) -> list[tuple[str, str | None]]:
+        async with self._connection() as conn:
+            rows = await conn.fetch(_RECENT_COUNTED_SQL, agent_id, since, sorted(classes), limit)
+        return [(r["outcome"], r["failure_class"]) for r in rows]
+
+    @outage_boundary(STORE_NAME)
     async def upsert_metrics(self, metrics: AgentMetrics) -> AgentMetrics:
         async with self._connection() as conn:
             row = await conn.fetchrow(
@@ -772,6 +884,13 @@ class PostgresMetricsStore:
             last_claim_at=None,
             updated_at=now,
         )
+
+    @outage_boundary(STORE_NAME)
+    async def settled_since(self, agent_id: str, *, since: float, excluded_payers: frozenset[str]) -> SettledSince:
+        async with self._connection() as conn:
+            row = await conn.fetchrow(_SETTLED_SINCE_SQL, agent_id, since, sorted(excluded_payers))
+        last = row["last_upheld_at"]
+        return SettledSince(jobs=int(row["jobs"]), last_upheld_at=None if last is None else float(last))
 
     async def close(self) -> None:
         # Cleared before the await, so a close racing a call cannot hand out
@@ -1089,6 +1208,25 @@ async def get_many(agent_ids: Sequence[str]) -> dict[str, AgentMetrics]:
 async def ensure_rows(agent_ids: Sequence[str]) -> int:
     """A never-computed row for each agent without one; never overwrites or deletes."""
     return await get_metrics_store().ensure_rows(agent_ids)
+
+
+async def promotion_jobs(agent_id: str, *, since: float) -> SettledSince | None:
+    """A canary agent's jobs toward promotion since `since` (S2-11); None when its owner is unknown.
+
+    Excludes its owner's payments (OD-B6) and every wallet on the team
+    register (S11-F): the team's own buyers count in the metrics, never toward
+    an outside agent's graduation. The owner comes from the registry mirror,
+    as the metrics' does, never from an RPC read; with none, self-pay cannot
+    be ruled out and nothing is counted. The register is imported lazily, as
+    platform_treasury does: the adoption service imports the registry mirror.
+    """
+    owner = _owner_of(agent_id)
+    if owner is None:
+        return None
+    from . import adoption_svc
+
+    excluded = frozenset({owner, *(w.address for w in adoption_svc.TEAM_REGISTER)})
+    return await get_metrics_store().settled_since(agent_id, since=since, excluded_payers=excluded)
 
 
 def on_refreshed(callback: RefreshedCallback) -> None:

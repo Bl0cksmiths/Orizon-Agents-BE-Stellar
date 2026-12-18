@@ -560,6 +560,8 @@ def test_lost_toml_demotes_an_admitted_agent_at_once(gate, monkeypatch):
 
 
 def test_a_failed_reprobe_of_a_demoted_agent_stays_demoted(gate, monkeypatch):
+    # The 24 h wait before a re-probe is tests/test_reprobe.py's subject; here it is waived.
+    monkeypatch.setattr(admission, "DEMOTION_COOLDOWN_SECONDS", 0.0)
     agent = Probed(monkeypatch)
     asyncio.run(agent.probe())
     agent.toml = {"ok": False, "rule": "toml_not_found"}
@@ -571,6 +573,8 @@ def test_a_failed_reprobe_of_a_demoted_agent_stays_demoted(gate, monkeypatch):
 
 
 def test_a_passing_reprobe_of_a_demoted_agent_returns_to_canary(gate, monkeypatch):
+    # The 24 h wait before a re-probe is tests/test_reprobe.py's subject; here it is waived.
+    monkeypatch.setattr(admission, "DEMOTION_COOLDOWN_SECONDS", 0.0)
     agent = Probed(monkeypatch)
     asyncio.run(agent.probe())
     agent.toml = {"ok": False, "rule": "toml_not_found"}

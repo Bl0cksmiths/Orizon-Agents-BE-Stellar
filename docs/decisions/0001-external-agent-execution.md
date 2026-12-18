@@ -98,6 +98,13 @@ User-Agent: orizon-orchestrator/1
   the workflow degrades rather than crashing. Operators *should* return non-2xx with
   `{"error": {"code", "message"}}` for useful diagnostics, but the orchestrator does not require that
   shape — non-2xx alone fails the step.
+- **Deliverable (S2-11, ADR 0018):** a paid step's reply must also carry work: an `artifact` with
+  at least one file (`path` and `content`) or a `preview_html`, or a `critic_violations` list. A
+  `summary` alone, a `preview_url` alone, a title-only or an empty artifact fails the step as
+  `invalid_response` (inner rule `no_deliverable`), unbilled. Until this rule, such a reply was
+  accepted and billed and only the rating (20/100) caught it. The parsed output is also held to
+  1 MiB + 64 KiB (`output_oversize`) and to the strict shape the contract builds
+  (`schema_violation`). The admission probe asks for a `summary` only.
 
 ## Ownership proof (no account — AC4)
 

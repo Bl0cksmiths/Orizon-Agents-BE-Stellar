@@ -35,15 +35,16 @@ import math
 import secrets
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Any, Literal, NamedTuple, Protocol
 
 import httpx
 from stellar_sdk import Keypair
 
 from ..agents.workers.external_http import (
+    DISPATCH_RULES,
     MAX_RESPONSE_BYTES,
     ExternalDispatchError,
     ExternalHttpWorker,
@@ -51,7 +52,7 @@ from ..agents.workers.external_http import (
     _PinnedAddressTransport,
 )
 from ..config import settings
-from . import binding_registry, external_binding, stellar_toml
+from . import agent_metrics, binding_registry, external_binding, stellar_toml
 from .binding_store import get_binding_store
 from .dispatch_signing import (
     DISPATCH_SIG_VERSION,
@@ -63,7 +64,7 @@ from .dispatch_signing import (
     sign_dispatch,
 )
 from .pg_schema import create_schema
-from .store_errors import outage_boundary
+from .store_errors import StoreUnavailable, outage_boundary
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,8 @@ _ROW_COLUMNS = (
 )
 
 _SELECT_ROW_SQL = f"SELECT {_ROW_COLUMNS} FROM agent_admission WHERE agent_id = $1"
+# One decompose's read (S2-11): every row it needs in one round trip.
+_SELECT_ROWS_SQL = f"SELECT {_ROW_COLUMNS} FROM agent_admission WHERE agent_id = ANY($1::text[])"
 
 # Insert-if-absent, then read whatever is there: one round trip, and a second
 # `ensure` racing the first finds the row and writes nothing.
@@ -196,7 +199,10 @@ SELECT {_ROW_COLUMNS} FROM agent_admission WHERE agent_id = $1 AND NOT EXISTS (S
 # The compare-and-set: ONE statement, so two probes — the old and the new
 # instance during a deploy overlap — cannot both win. `last_demoted_at` is
 # stamped by every move into `demoted` and by nothing else, so unbinding and
-# rebinding cannot clear it.
+# rebinding cannot clear it. Every move INTO `canary` starts the canary
+# counters again (S2-11): an agent re-admitted after a demotion begins with a
+# fresh daily allowance and no settled jobs carried from before. Both entry
+# paths — `transition` and the probe's in-transaction move — run this.
 _CAS_SQL = """
 UPDATE agent_admission
    SET state = $3,
@@ -204,6 +210,9 @@ UPDATE agent_admission
        reasons = $5::jsonb,
        endpoint_sha256 = COALESCE($6, endpoint_sha256),
        last_demoted_at = CASE WHEN $3 = 'demoted' THEN $4 ELSE last_demoted_at END,
+       canary_steps_today = CASE WHEN $3 = 'canary' THEN 0 ELSE canary_steps_today END,
+       canary_day = CASE WHEN $3 = 'canary' THEN NULL ELSE canary_day END,
+       settled_jobs = CASE WHEN $3 = 'canary' THEN 0 ELSE settled_jobs END,
        updated_at = $4
  WHERE agent_id = $1 AND state = $2
 RETURNING agent_id
@@ -217,6 +226,40 @@ RETURNING id
 
 _NOTE_PROBE_SQL = """
 UPDATE agent_admission SET last_probe_at = $2, last_probe_ok = $3, updated_at = $2 WHERE agent_id = $1
+"""
+
+# One canary slot (S2-11): ONE conditional UPDATE, so under Read Committed a
+# second taker blocked on the row lock re-evaluates the WHERE against the
+# committed count and cannot take a slot the first one just used — across
+# concurrent runs and across the deploy overlap's two instances alike. Never
+# run it inside a REPEATABLE READ or SERIALIZABLE transaction: there the
+# blocked taker raises a serialization failure instead.
+#
+# The day is MONOTONE ($2 is the caller's UTC date). A row whose day is
+# behind the caller's starts a new count at 1; a caller whose day is behind
+# the row's (the other instance, around UTC midnight) is held to the row's
+# newer count and never moves the day back — the conservative reading. The
+# naive `canary_day IS DISTINCT FROM $2` would let the two instances reset
+# each other and hand out extra slots.
+_TAKE_SLOT_SQL = """
+UPDATE agent_admission
+   SET canary_steps_today = CASE WHEN canary_day IS NULL OR canary_day < $2 THEN 1
+                                 ELSE canary_steps_today + 1 END,
+       canary_day = GREATEST(COALESCE(canary_day, $2), $2),
+       updated_at = $4
+ WHERE agent_id = $1
+   AND state = 'canary'
+   AND (canary_day IS NULL OR canary_day < $2 OR canary_steps_today < $3)
+RETURNING canary_steps_today
+"""
+
+# The settled-jobs counter a canary agent's status shows (S2-11). Written only
+# when the count moved and only while the row is still `canary`, so a metrics
+# refresh of an unchanged agent writes nothing.
+_SET_SETTLED_SQL = """
+UPDATE agent_admission SET settled_jobs = $2, updated_at = $3
+ WHERE agent_id = $1 AND state = 'canary' AND settled_jobs <> $2
+RETURNING agent_id
 """
 
 # Everything past the newest PROBES_KEPT_PER_AGENT for one agent. The
@@ -292,6 +335,10 @@ class AdmissionStore(Protocol):
         """The row for `agent_id`, or None if nothing has ever bound or probed it."""
         ...
 
+    async def get_many(self, agent_ids: Sequence[str]) -> dict[str, AdmissionRecord]:
+        """The rows that exist for `agent_ids`, in one read; an agent with no row is absent."""
+        ...
+
     async def ensure(self, agent_id: str, state: AdmissionState, now: float) -> AdmissionRecord:
         """The row, created in `state` at `now` if there is none. Never changes an existing row."""
         ...
@@ -331,6 +378,18 @@ class AdmissionStore(Protocol):
         """The newest `limit` probes for `agent_id`, newest first."""
         ...
 
+    async def set_settled_jobs(self, agent_id: str, jobs: int, *, now: float) -> bool:
+        """Record a canary agent's settled-job count; True only when a `canary` row's count changed."""
+        ...
+
+    async def take_canary_slot(self, agent_id: str, *, today: date, per_day: int, now: float) -> int | None:
+        """Take one of a `canary` agent's `per_day` steps for the UTC day `today`, atomically.
+
+        Returns the day's count including this step, or None when there is no
+        slot: the row is not `canary` (or absent), or the day's cap is used.
+        """
+        ...
+
     async def mirror_rows(self) -> list[MirrorRow]:
         """Every row's mirror fields: the boot read behind `state_of`."""
         ...
@@ -356,6 +415,9 @@ class InMemoryAdmissionStore:
 
     async def get(self, agent_id: str) -> AdmissionRecord | None:
         return self._rows.get(agent_id)
+
+    async def get_many(self, agent_ids: Sequence[str]) -> dict[str, AdmissionRecord]:
+        return {a: self._rows[a] for a in agent_ids if a in self._rows}
 
     async def ensure(self, agent_id: str, state: AdmissionState, now: float) -> AdmissionRecord:
         existing = self._rows.get(agent_id)
@@ -394,17 +456,18 @@ class InMemoryAdmissionStore:
         current = self._rows.get(agent_id)
         if current is None or current.state != expected:
             return False
-        self._store(
-            replace(
-                current,
-                state=new,
-                since=now,
-                reasons=tuple(dict(r) for r in reasons),
-                endpoint_sha256=endpoint_sha256 if endpoint_sha256 is not None else current.endpoint_sha256,
-                last_demoted_at=now if new == "demoted" else current.last_demoted_at,
-                updated_at=now,
-            )
+        moved = replace(
+            current,
+            state=new,
+            since=now,
+            reasons=tuple(dict(r) for r in reasons),
+            endpoint_sha256=endpoint_sha256 if endpoint_sha256 is not None else current.endpoint_sha256,
+            last_demoted_at=now if new == "demoted" else current.last_demoted_at,
+            updated_at=now,
         )
+        if new == "canary":
+            moved = replace(moved, canary_steps_today=0, canary_day=None, settled_jobs=0)
+        self._store(moved)
         return True
 
     async def transition(
@@ -446,6 +509,31 @@ class InMemoryAdmissionStore:
 
     async def recent_probes(self, agent_id: str, limit: int = 5) -> list[ProbeRecord]:
         return list(self._probes.get(agent_id, ()))[:limit]
+
+    async def set_settled_jobs(self, agent_id: str, jobs: int, *, now: float) -> bool:
+        current = self._rows.get(agent_id)
+        if current is None or current.state != "canary" or current.settled_jobs == jobs:
+            return False
+        self._store(replace(current, settled_jobs=jobs, updated_at=now))
+        return True
+
+    async def take_canary_slot(self, agent_id: str, *, today: date, per_day: int, now: float) -> int | None:
+        """The Postgres statement's rule, atomic because nothing in it awaits.
+
+        asyncio runs one coroutine at a time, so a read and a write with no
+        `await` between them cannot interleave with another taker's
+        (tests/test_canary_slot.py pins that this body never awaits).
+        """
+        current = self._rows.get(agent_id)
+        if current is None or current.state != "canary":
+            return None
+        fresh = current.canary_day is None or current.canary_day < today
+        if not fresh and current.canary_steps_today >= per_day:
+            return None
+        taken = 1 if fresh else current.canary_steps_today + 1
+        day = today if current.canary_day is None else max(current.canary_day, today)
+        self._store(replace(current, canary_steps_today=taken, canary_day=day, updated_at=now))
+        return taken
 
     async def mirror_rows(self) -> list[MirrorRow]:
         return [MirrorRow(r.agent_id, r.state, r.since, r.endpoint_sha256) for r in self._rows.values()]
@@ -531,6 +619,14 @@ class PostgresAdmissionStore:
         return None if row is None else self._to_record(row)
 
     @outage_boundary(STORE_NAME)
+    async def get_many(self, agent_ids: Sequence[str]) -> dict[str, AdmissionRecord]:
+        if not agent_ids:
+            return {}
+        pool = await self._ready_pool()
+        rows = await pool.fetch(_SELECT_ROWS_SQL, list(dict.fromkeys(agent_ids)))
+        return {row["agent_id"]: self._to_record(row) for row in rows}
+
+    @outage_boundary(STORE_NAME)
     async def ensure(self, agent_id: str, state: AdmissionState, now: float) -> AdmissionRecord:
         pool = await self._ready_pool()
         row = await pool.fetchrow(_ENSURE_SQL, agent_id, state, now)
@@ -598,6 +694,17 @@ class PostgresAdmissionStore:
         ]
 
     @outage_boundary(STORE_NAME)
+    async def set_settled_jobs(self, agent_id: str, jobs: int, *, now: float) -> bool:
+        pool = await self._ready_pool()
+        return await pool.fetchrow(_SET_SETTLED_SQL, agent_id, jobs, now) is not None
+
+    @outage_boundary(STORE_NAME)
+    async def take_canary_slot(self, agent_id: str, *, today: date, per_day: int, now: float) -> int | None:
+        pool = await self._ready_pool()
+        taken = await pool.fetchval(_TAKE_SLOT_SQL, agent_id, today, per_day, now)
+        return None if taken is None else int(taken)
+
+    @outage_boundary(STORE_NAME)
     async def mirror_rows(self) -> list[MirrorRow]:
         pool = await self._ready_pool()
         rows = await pool.fetch(_MIRROR_ROWS_SQL)
@@ -635,6 +742,292 @@ async def close_admission_store() -> None:
     store, _store = _store, None
     if store is not None:
         await store.close()
+
+
+# ── the canary slot (S2-11) ─────────────────────────────────────
+
+# What taking a slot found: a step granted, the day's cap used, or an agent
+# that is not in `canary` at all (admitted, demoted, or no row).
+CanaryVerdict = Literal["not_canary", "granted", "capped"]
+
+
+def _today() -> date:
+    """The UTC date a canary slot is counted against. The one place the day is read, so tests can pin it."""
+    return datetime.now(UTC).date()
+
+
+async def take_canary_slot(agent_id: str, *, today: date | None = None) -> CanaryVerdict:
+    """Spend one of a canary agent's CANARY_STEPS_PER_DAY steps for today, atomically.
+
+    The slot is spent when the step is cleared to dispatch: a step that then
+    times out has used its exposure, which is the point of a cap. A miss is
+    told apart by one read: still `canary` means the cap is used, anything
+    else means the agent is not in canary. Raises StoreUnavailable.
+    """
+    store = get_admission_store()
+    taken = await store.take_canary_slot(
+        agent_id, today=today or _today(), per_day=settings.canary_steps_per_day, now=time.time()
+    )
+    if taken is not None:
+        return "granted"
+    record = await store.get(agent_id)
+    return "capped" if record is not None and record.state == "canary" else "not_canary"
+
+
+# ── one decompose's admission read (S2-11) ──────────────────────
+#
+# The planner reads the rows of the external agents a plan may use, and of
+# every bound external the mirror shows in canary, admitted or demoted (so the
+# lazy re-probe reaches demoted agents no plan routes to, D8). One SELECT,
+# started beside the reputation read so it adds no latency, and skipped
+# outright when the set is empty — which is every decompose while external
+# routing is off and nobody is admitted. S2-13 reads the same rows (canary
+# capacity, `last_demoted_at`) through `states_for`.
+
+# The mirror states whose agents a decompose reads even when no plan offers them.
+WATCHED_STATES: frozenset[AdmissionState] = frozenset({"canary", "admitted", "demoted"})
+
+
+def watched_ids() -> list[str]:
+    """The bound agents the mirror shows in canary, admitted or demoted, sorted. Memory only."""
+    return sorted(
+        agent_id
+        for agent_id, row in _mirror.items()
+        if row.state in WATCHED_STATES and binding_registry.is_bound(agent_id) is True
+    )
+
+
+async def states_for(agent_ids: Sequence[str]) -> dict[str, AdmissionRecord]:
+    """The admission rows of `agent_ids`, in one read. Raises StoreUnavailable."""
+    if not agent_ids:
+        return {}
+    return await get_admission_store().get_many(agent_ids)
+
+
+async def plan_states(agent_ids: Sequence[str]) -> dict[str, AdmissionRecord] | None:
+    """`states_for` for a decompose: never raises, and no I/O at all when there is nothing to read.
+
+    {} while ADMISSION_ENABLED is off or `agent_ids` is empty. None when the
+    read failed, so the caller can fail closed rather than read "no rows" as
+    "no canary agents".
+    """
+    if not settings.admission_enabled or not agent_ids:
+        return {}
+    try:
+        rows = await states_for(agent_ids)
+    except Exception as exc:
+        logger.warning("admission: decompose read failed (%s) — canary caps applied fail-closed", type(exc).__name__)
+        return None
+    refresh_due(rows)
+    return rows
+
+
+# ── the execute gate (S2-11) ────────────────────────────────────
+
+
+async def execute_gate(agent_id: str, *, built_in: bool) -> str | None:
+    """Why this step must not be dispatched on admission grounds, or None to dispatch it.
+
+    None, with no I/O at all, for a built-in step and while ADMISSION_ENABLED
+    is off. For an external agent: `admitted` passes; `canary` passes when it
+    takes one of today's slots; every other state is refused. The sentence is
+    the buyer's trace line — it names the rule and the agent id, never
+    operator data — and the caller appends "not dispatched, not charged".
+
+    NEVER raises. The gate runs outside the run loop's per-step try, so an
+    exception here would fail the whole workflow and release the buyer's
+    authorization. Any failure refuses THIS step, fail closed: an agent whose
+    admission cannot be read is not one to send a buyer's step to.
+    """
+    if built_in or not settings.admission_enabled:
+        return None
+    try:
+        return await _gate(agent_id)
+    except StoreUnavailable:
+        logger.warning("admission gate: agent_id=%s store_unavailable — step refused", agent_id)
+        return f"{agent_id}'s admission record could not be read"
+    except Exception:
+        logger.exception("admission gate: agent_id=%s could not be checked — step refused", agent_id)
+        return f"{agent_id}'s admission could not be checked"
+
+
+async def _gate(agent_id: str) -> str | None:
+    """The gate's rule. Two passes at most: a `canary` row whose slot says "not canary" moved
+    in between (promoted, demoted, unbound) and is read once more; it is never a loop."""
+    store = get_admission_store()
+    for _ in range(2):
+        record = await store.get(agent_id)
+        # No row: bound (the step resolved to a worker) but never admitted.
+        state: AdmissionState = record.state if record is not None else "bound"
+        if state not in ROUTABLE_STATES:
+            return f"{agent_id} is not admitted ({state})"
+        if state == "admitted":
+            return None
+        verdict = await take_canary_slot(agent_id)
+        if verdict == "granted":
+            return None
+        if verdict == "capped":
+            return f"{agent_id} reached its canary limit of {settings.canary_steps_per_day} steps today"
+    logger.warning("admission gate: agent_id=%s state changed during the check twice — step refused", agent_id)
+    return f"{agent_id}'s admission changed while its step was checked"
+
+
+# ── demotion on the measured fail rate (S2-11) ──────────────────
+#
+# CANON §5 gives "DEMOTE_FAIL_RATE over ≥4 dispatches" with no window. Fixed
+# here, and recorded in ADR 0018: the newest DEMOTE_WINDOW counted dispatches,
+# none older than DEMOTE_LOOKBACK_SECONDS and none from before the agent's last
+# demotion — so an agent re-admitted after a demotion is judged on what it
+# did since, not demoted again on its first new outcome by the old failures.
+# Not bounded by `since`, which restarts on canary → admitted: an agent failing
+# half its steps must not get a clean slate the moment its cap lifts.
+#
+# S2-13 reads DEMOTE_MIN_DISPATCHES and COUNTED_FAILURES for its exploration
+# rule; they are this module's to change.
+DEMOTE_WINDOW = 10
+DEMOTE_MIN_DISPATCHES = 4
+DEMOTE_LOOKBACK_SECONDS = 7 * 86_400.0
+
+# The failures that are the agent's own: the dispatch vocabulary, and the run
+# loop's three classes for a step that raised nothing (execution_svc's
+# STEP_TIMEOUT_FAILURE, NOT_A_DICT_FAILURE, UNUSABLE_OUTPUT_FAILURE). Spelled
+# here, not imported, because execution_svc imports this module for the
+# execute gate; tests/test_demotion.py pins the two in step. `unclassified`
+# is left out of both sides of the ratio: it may be our own bug.
+COUNTED_FAILURES: frozenset[str] = DISPATCH_RULES | frozenset({"step_timeout", "not_a_dict", "unusable_output"})
+
+
+@dataclass(frozen=True)
+class DemotionVerdict:
+    """What the newest counted dispatches say: how many counted, how many failed, and the call."""
+
+    counted: int
+    failed: int
+    demote: bool
+
+
+def judge(outcomes: Sequence[tuple[str, str | None]], *, rate: float) -> DemotionVerdict:
+    """Demote when at least DEMOTE_MIN_DISPATCHES counted and more than `rate` of them failed. Pure.
+
+    `outcomes` are (outcome, failure_class), newest first. Only the newest
+    DEMOTE_WINDOW COUNTED ones are read: an uncounted class is skipped, and
+    does not use up the window. Exactly `rate` stays (2 of 4 at 0.5).
+    """
+    counted = failed = 0
+    for outcome, failure_class in outcomes:
+        if counted >= DEMOTE_WINDOW:
+            break
+        if outcome == "delivered":
+            counted += 1
+        elif failure_class in COUNTED_FAILURES:
+            counted += 1
+            failed += 1
+    return DemotionVerdict(counted, failed, counted >= DEMOTE_MIN_DISPATCHES and failed > rate * counted)
+
+
+async def evaluate_demotion(agent_id: str, *, now: float | None = None) -> bool:
+    """Demote a canary or admitted external agent whose newest counted dispatches fail too often.
+
+    True when this call demoted it. Free for an agent the loaded mirror
+    already shows outside canary/admitted, and a no-op while ADMISSION_ENABLED
+    is off. Raises what the stores raise; the writer's callback catches it.
+    """
+    if not settings.admission_enabled:
+        return False
+    if mirror_loaded() and state_of(agent_id) not in ROUTABLE_STATES:
+        return False
+    at = time.time() if now is None else now
+    record = await get_admission_store().get(agent_id)
+    if record is None or record.state not in ROUTABLE_STATES:
+        return False
+    since = max(at - DEMOTE_LOOKBACK_SECONDS, record.last_demoted_at or 0.0)
+    outcomes = await agent_metrics.get_metrics_store().recent_counted(
+        agent_id, since=since, classes=COUNTED_FAILURES, limit=DEMOTE_WINDOW
+    )
+    verdict = judge(outcomes, rate=settings.demote_fail_rate)
+    if not verdict.demote:
+        return False
+    detail = f"{verdict.failed} of {verdict.counted} recent dispatches failed."
+    return await _move(record, "demoted", _reason("fail_rate", detail, at), at)
+
+
+# ── promotion after settled jobs (S2-11) ────────────────────────
+#
+# CANON §7: canary → admitted after 3 settled jobs and no upheld dispute.
+# Applied (S11-C, S11-F, R-11; ADR 0018): escrow v2 jobs count at `charged`,
+# with no hold for the 24 h dispute window, so the Week 2 merit run can happen
+# on v2; a dispute upheld after a promotion does not undo it (the fail-rate
+# rule and S2-13's dispute bound still act). Jobs count from the later of
+# entering canary and the last upheld dispute, paid by anyone but the owner and
+# the team register. v3 jobs join when S2-30/S2-33 add their settled read.
+PROMOTE_AFTER_SETTLED_JOBS = 3
+
+
+async def evaluate_promotion(agent_id: str, *, now: float | None = None) -> bool:
+    """Promote a canary agent with PROMOTE_AFTER_SETTLED_JOBS clean paid jobs to `admitted`.
+
+    True when this call promoted it. Free for an agent the loaded mirror
+    already shows outside canary (every built-in, every refresh of an agent
+    nobody admitted), and a no-op while ADMISSION_ENABLED is off. Records the
+    count on the row only when it moved. Raises what the stores raise; the
+    refresh callback catches it.
+    """
+    if not settings.admission_enabled:
+        return False
+    if mirror_loaded() and state_of(agent_id) != "canary":
+        return False
+    record = await get_admission_store().get(agent_id)
+    if record is None or record.state != "canary":
+        return False
+    settled = await agent_metrics.promotion_jobs(agent_id, since=record.since)
+    if settled is None:
+        logger.info("admission: agent_id=%s not promoted — no registry owner to rule out self-pay", agent_id)
+        return False
+    at = time.time() if now is None else now
+    if settled.jobs != record.settled_jobs:
+        await get_admission_store().set_settled_jobs(agent_id, settled.jobs, now=at)
+    if settled.jobs < PROMOTE_AFTER_SETTLED_JOBS:
+        return False
+    detail = f"Settled {settled.jobs} paid jobs with no upheld dispute since."
+    return await _move(record, "admitted", _reason("settled_3", detail, at), at)
+
+
+async def _on_refreshed(metrics: agent_metrics.AgentMetrics) -> None:
+    """S2-12's refresh callback: a refreshed canary agent may have earned its promotion. Never raises."""
+    if not _callbacks_open:
+        return
+    try:
+        await evaluate_promotion(metrics.agent_id)
+    except Exception as exc:
+        logger.warning("admission: promotion check failed agent_id=%s error=%s", metrics.agent_id, type(exc).__name__)
+
+
+# Whether the metrics callbacks may act. Opened by `register_callbacks` from
+# the lifespan, closed by `stop()` at the top of the shutdown: the admission
+# store is closed BEFORE the outcome writer's last drain, so a batch landing
+# then must not build a new store (and a pool nobody closes). Such a batch is
+# judged with the next one, in the next process.
+_callbacks_open = False
+
+
+async def _on_recorded(agent_ids: frozenset[str]) -> None:
+    """S2-12's writer callback: judge each external agent of a stored batch. Never raises."""
+    if not _callbacks_open:
+        return
+    for agent_id in sorted(agent_ids):
+        try:
+            await evaluate_demotion(agent_id)
+        except Exception as exc:
+            logger.warning("admission: demotion check failed agent_id=%s error=%s", agent_id, type(exc).__name__)
+
+
+def register_callbacks() -> None:
+    """Hook demotion and promotion onto S2-12's metrics. From the lifespan (and tests), never at import; idempotent."""
+    global _callbacks_open, _closing
+    _callbacks_open = True
+    _closing = False
+    agent_metrics.on_recorded(_on_recorded)
+    agent_metrics.on_refreshed(_on_refreshed)
 
 
 # ── the bind and unbind hooks ───────────────────────────────────
@@ -743,6 +1136,30 @@ async def _mirror_from_store(agent_id: str) -> None:
         _mirror.pop(agent_id, None)
     else:
         _set_mirror(agent_id, record.state, record.since, record.endpoint_sha256)
+
+
+async def _move(record: AdmissionRecord, new: AdmissionState, reason: dict[str, Any], now: float) -> bool:
+    """CAS `record`'s state to `new` and, when it lands, the mirror with it (S2-11, D9).
+
+    For the moves this process decides on its own — demotion and promotion —
+    which no probe or hook follows with a mirror refresh. Without this the
+    planner (S2-23/S2-24) would keep routing an agent the database has just
+    demoted. A lost CAS (another instance moved the row first) leaves the
+    mirror alone: the winner's process holds the truth, and this one re-reads
+    at its next boot. Raises what the store raises.
+    """
+    moved = await get_admission_store().transition(record.agent_id, record.state, new, reasons=(reason,), now=now)
+    if moved:
+        _set_mirror(record.agent_id, new, now, record.endpoint_sha256)
+        logger.info(
+            "admission: agent_id=%s %s -> %s (%s: %s)",
+            record.agent_id,
+            record.state,
+            new,
+            reason["code"],
+            reason["detail"],
+        )
+    return moved
 
 
 def state_of(agent_id: str) -> AdmissionState:
@@ -906,8 +1323,9 @@ def _notify_probe_done(agent_id: str, ok: bool, at: float) -> None:
 
 def reset_all() -> None:
     """Forget every piece of this module's process state. Tests only (conftest `fresh_admission`)."""
-    global _store, _mirror_loaded, _mirror_last_attempt
+    global _store, _mirror_loaded, _mirror_last_attempt, _callbacks_open
     _store = None
+    _callbacks_open = False
     _mirror.clear()
     _mirror_loaded = False
     _mirror_last_attempt = -math.inf
@@ -1213,6 +1631,38 @@ class ProbeCooldown(Exception):
         self.retry_after = max(1, math.ceil(retry_after))
 
 
+class DemotedRecently(Exception):
+    """An agent probed sooner than DEMOTION_COOLDOWN_SECONDS after its last demotion (S2-11)."""
+
+    def __init__(self, retry_after: float) -> None:
+        super().__init__("demoted_recently")
+        self.retry_after = max(1, math.ceil(retry_after))
+
+
+# A demoted agent's wait before any probe but the operator's (CANON §7),
+# rebound or not. A failed re-probe moves probing -> demoted, which re-stamps
+# last_demoted_at (the CAS), so the wait restarts (owner ruling).
+DEMOTION_COOLDOWN_SECONDS = 86_400.0
+
+
+def demotion_wait(record: AdmissionRecord | None, now: float) -> float:
+    """Seconds until an agent demoted under 24 h ago may be probed again; 0 when it may now. Pure.
+
+    Keyed on `last_demoted_at`, not on the state: an unbind and a rebind take
+    a demoted row to `registered` and then `bound` but keep the stamp, and
+    must not skip the wait. A `canary` or `admitted` row is exempt: it has
+    already been re-admitted, and its daily re-probe must run.
+    """
+    if record is None or record.state in ROUTABLE_STATES or record.last_demoted_at is None:
+        return 0.0
+    return max(0.0, DEMOTION_COOLDOWN_SECONDS - (now - record.last_demoted_at))
+
+
+async def demoted_recently(agent_id: str) -> float:
+    """`demotion_wait` for the agent's stored row. The probe route's pre-check, so a 409 spends no nonce."""
+    return demotion_wait(await get_admission_store().get(agent_id), time.time())
+
+
 _in_flight: dict[str, asyncio.Task[tuple[ProbeRecord, AdmissionState]]] = {}
 _last_started: dict[str, float] = {}
 _probe_times: deque[float] = deque()
@@ -1308,6 +1758,13 @@ async def _probe(
         store = get_admission_store()
         now = time.time()
         record = await store.get(agent_id) or await store.ensure(agent_id, "bound", now)
+        override = False
+        if (wait := demotion_wait(record, now)) > 0:
+            if trigger != "operator":
+                raise DemotedRecently(wait)
+            # S11-G: the platform's own key may re-admit at once — say so.
+            override = True
+            logger.warning("admission: probe agent_id=%s operator_override of the demotion wait", agent_id)
         before: AdmissionState = record.state
         if before == "registered":
             # The binding store says bound; a bind hook that failed left this row behind.
@@ -1330,6 +1787,8 @@ async def _probe(
 
         started = time.monotonic()
         checks: dict[str, Any] = {"meta": {"trigger": trigger, "warmup_status": None, "rule": None}}
+        if override:
+            checks["meta"]["override"] = "operator_override"
         if binding_owner != owner:
             checks.update(_owner_changed_checks())
         else:
@@ -1382,7 +1841,8 @@ async def run_probe(
     """Probe one bound agent, record the probe, and move its state on the verdict.
 
     Raises AdmissionDisabled (flag off), ProbeCooldown (too soon, or being
-    probed elsewhere), AgentNotRegistered, NotBound, OwnerLookupError (chain
+    probed elsewhere), DemotedRecently (demoted under 24 h ago; never for the
+    operator trigger), AgentNotRegistered, NotBound, OwnerLookupError (chain
     unreadable) and StoreUnavailable. An agent's own failure never raises: it
     is a recorded probe with `ok` false. One probe per agent at a time: a
     second caller while one runs gets the same result.
@@ -1412,7 +1872,12 @@ async def run_probe(
     _in_flight[agent_id] = task
     task.add_done_callback(lambda _t: _in_flight.pop(agent_id, None))
     # Shielded: a caller that hangs up does not cancel a probe half-recorded.
-    return await asyncio.shield(task)
+    try:
+        return await asyncio.shield(task)
+    except DemotedRecently:
+        # No probe ran, so none starts the owner's minute.
+        _last_started.pop(agent_id, None)
+        raise
 
 
 # The bind auto-probes still running, held so they are not collected mid-run
@@ -1448,12 +1913,84 @@ def auto_probe(agent_id: str) -> None:
     task.add_done_callback(_auto_tasks.discard)
 
 
+# ── the lazy re-probe (S2-11, D8) ───────────────────────────────
+#
+# After each decompose's admission read, never on a timer: a timer would wake
+# a suspended Neon compute while the API is idle (PR #128). A demoted agent is
+# re-probed once its 24 h are up, and a canary or admitted one once its last
+# probe is 24 h old, so an endpoint that went bad between plans is caught
+# without a buyer's step. Each agent at most once per REPROBE_SPACING_SECONDS
+# by this process, so a busy planner does not probe one agent per request
+# while its probe is failing to land.
+REPROBE_AFTER_SECONDS = 86_400.0
+REPROBE_SPACING_SECONDS = 3_600.0
+# The attempt record is bounded: past this many agents, the oldest attempts
+# are forgotten (they are at worst retried an hour early).
+MAX_REPROBE_ATTEMPTS = 4_096
+
+_reprobe_attempts: dict[str, float] = {}
+# Set by `stop()`, so a decompose finishing during shutdown starts no probe
+# the shutdown would not cancel; cleared by the next start.
+_closing = False
+
+
+def _reprobe_is_due(record: AdmissionRecord, now: float) -> bool:
+    if record.state == "demoted":
+        return record.last_demoted_at is not None and demotion_wait(record, now) == 0.0
+    if record.state in ROUTABLE_STATES:
+        return record.last_probe_at is None or now - record.last_probe_at >= REPROBE_AFTER_SECONDS
+    return False
+
+
+async def _reprobe(agent_id: str) -> None:
+    try:
+        await run_probe(agent_id, trigger="reprobe")
+    except Exception as exc:
+        # The class only: nothing about the endpoint reaches the log.
+        logger.info("admission: re-probe skipped agent_id=%s reason=%s", agent_id, type(exc).__name__)
+
+
+def refresh_due(rows: Mapping[str, AdmissionRecord], now: float | None = None) -> list[str]:
+    """Start a background re-probe of every agent in `rows` that is due one; the ids started, sorted.
+
+    Never raises, never waits, and starts nothing while the flag is off,
+    after shutdown, or outside a running loop. The probes are held in
+    `_auto_tasks`, so `stop()` cancels them.
+    """
+    if not settings.admission_enabled or _closing:
+        return []
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return []
+    at = time.time() if now is None else now
+    started: list[str] = []
+    for agent_id in sorted(rows):
+        if not _reprobe_is_due(rows[agent_id], at) or agent_id in _in_flight:
+            continue
+        last = _reprobe_attempts.get(agent_id)
+        if last is not None and at - last < REPROBE_SPACING_SECONDS:
+            continue
+        _reprobe_attempts.pop(agent_id, None)
+        _reprobe_attempts[agent_id] = at
+        while len(_reprobe_attempts) > MAX_REPROBE_ATTEMPTS:
+            del _reprobe_attempts[next(iter(_reprobe_attempts))]
+        task = loop.create_task(_reprobe(agent_id), name="admission-reprobe")
+        _auto_tasks.add(task)
+        task.add_done_callback(_auto_tasks.discard)
+        started.append(agent_id)
+    return started
+
+
 async def stop() -> None:
     """Cancel every probe and lazy mirror load still running. Lifespan shutdown, before the store closes.
 
     A probe cut off here leaves its row in `probing`, which reads as `bound`
     once STALE_PROBING_SECONDS pass: the next process can probe it again.
     """
+    global _callbacks_open, _closing
+    _callbacks_open = False
+    _closing = True
     tasks: list[asyncio.Task[Any]] = [t for t in (*_auto_tasks, *_in_flight.values(), *_mirror_tasks) if not t.done()]
     for task in tasks:
         task.cancel()
@@ -1462,8 +1999,10 @@ async def stop() -> None:
 
 
 def _reset_probe_state() -> None:
-    global _semaphore
+    global _semaphore, _closing
     _auto_tasks.clear()
+    _reprobe_attempts.clear()
+    _closing = False
     _in_flight.clear()
     _last_started.clear()
     _probe_times.clear()

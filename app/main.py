@@ -302,6 +302,11 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # listener queues that for the selection metrics and ignores failed probes.
     # Registered here, not at import, and idempotent across restarts.
     admission_svc.on_probe_done(agent_metrics.note_seen)
+    # Demotion and promotion (S2-11) ride on the selection metrics: the
+    # outcome writer's stored batches and the per-agent refreshes. Registered
+    # here, not at import (no admission ↔ agent_metrics import cycle), and
+    # idempotent; inert while ADMISSION_ENABLED is off.
+    admission_svc.register_callbacks()
     # Seed the planner's routability set from the binding store. Without this a
     # binding made before this process started would stay unroutable until the
     # operator bound it again — which is precisely the restart AC-5 is about.

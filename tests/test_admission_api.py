@@ -358,7 +358,8 @@ def test_the_status_shows_the_row_its_recent_probes_and_the_canary_block(client,
     assert (body["state"], body["routable"], body["last_probe_ok"]) == ("canary", True, True)
     assert [p["ok"] for p in body["probes"]] == [True]
     assert body["probes"][0]["checks"] == {"signed_probe": {"ok": True}}
-    assert body["canary"] == {"steps_today": 0, "day": None}
+    # The caps are the deployment's settings (S2-11), so the read proves them.
+    assert body["canary"] == {"steps_today": 0, "day": None, "per_day": 3, "per_plan": 1}
     assert "endpoint_sha256" not in body
 
 
@@ -640,3 +641,14 @@ def test_routes_are_in_openapi_with_error_envelopes(client):
     assert "503" in status
     for code in ("401", "409", "429"):
         assert probe["responses"][code]["content"]["application/json"]["schema"]["$ref"].endswith("ErrorEnvelope")
+
+
+def test_the_canary_block_shows_the_configured_caps(client, admission_on, agent_id, monkeypatch):
+    monkeypatch.setattr(admission_on, "canary_steps_per_day", 5)
+    monkeypatch.setattr(admission_on, "canary_steps_per_plan", 2)
+    asyncio.run(admission.get_admission_store().ensure(agent_id, "canary", 1.0))
+    admission._set_mirror(agent_id, "canary", 1.0, None)
+
+    body = client.get(f"/api/agents/{agent_id}/admission").json()
+
+    assert (body["canary"]["per_day"], body["canary"]["per_plan"]) == (5, 2)

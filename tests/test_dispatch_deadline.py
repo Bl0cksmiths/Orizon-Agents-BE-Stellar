@@ -84,7 +84,7 @@ def test_a_slow_operator_is_not_retried(short_deadline: float) -> None:
 
 def test_a_prompt_operator_is_unaffected(short_deadline: float) -> None:
     async def prompt(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"summary": "done"})
+        return httpx.Response(200, json={"summary": "done", "critic_violations": []})
 
     async def go() -> dict:
         return await _worker(prompt).run("x", "y")

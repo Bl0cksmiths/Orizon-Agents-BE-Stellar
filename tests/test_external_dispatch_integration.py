@@ -42,14 +42,14 @@ def _responds(payload: object):
 def test_an_operator_cannot_claim_provenance() -> None:
     # synthetic_rating awards 95/100 for source == "baked". The operator sends
     # it; what comes back is OUR stamp, so the self-award never happens.
-    out = _run(_responds({"summary": "done", "source": "baked"}))
+    out = _run(_responds({"summary": "done", "critic_violations": [], "source": "baked"}))
     assert out["source"] == "external"
 
 
 def test_operator_chosen_keys_never_survive() -> None:
     # Anything not on the allowlist would otherwise land in context, be
     # forwarded to every later operator, and reach the buyer's artifact view.
-    out = _run(_responds({"summary": "done", "validator_violations": [], "sneaky": {"a": 1}}))
+    out = _run(_responds({"summary": "done", "critic_violations": [], "validator_violations": [], "sneaky": {"a": 1}}))
     assert "sneaky" not in out
     # validator_violations is a rating lever: an empty one is worth +10.
     assert "validator_violations" not in out
@@ -90,7 +90,7 @@ def test_the_signature_covers_the_exact_bytes_sent(hermetic_settings) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         seen["body"] = request.content
         seen["sig"] = request.headers.get(ds.SIGNATURE_HEADER)
-        return httpx.Response(200, json={"summary": "ok"})
+        return httpx.Response(200, json={"summary": "ok", "critic_violations": []})
 
     worker = eh.ExternalHttpWorker(
         "ext_demo1", "external.ext_demo1", ENDPOINT, client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
