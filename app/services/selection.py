@@ -604,8 +604,13 @@ def cached_verdict(agent_id: str, *, now: float) -> CachedVerdict | None:
 
 
 def clear_verdicts() -> None:
-    """Forget every cached verdict (tests, and nothing else)."""
+    """Forget every cached verdict."""
     _last_verdicts.clear()
+
+
+def reset() -> None:
+    """Drop all of this module's process state (tests): the verdict cache."""
+    clear_verdicts()
 
 
 def _quality(rep: reputation_svc.RepInfo | None, *, agent_id: str, built_in: bool, now: float) -> _Quality | None:
