@@ -44,6 +44,7 @@ import httpx
 from stellar_sdk import Keypair
 
 from ..agents.workers.external_http import (
+    DISPATCH_RULES,
     MAX_RESPONSE_BYTES,
     ExternalDispatchError,
     ExternalHttpWorker,
@@ -51,7 +52,7 @@ from ..agents.workers.external_http import (
     _PinnedAddressTransport,
 )
 from ..config import settings
-from . import binding_registry, external_binding, stellar_toml
+from . import agent_metrics, binding_registry, external_binding, stellar_toml
 from .binding_store import get_binding_store
 from .dispatch_signing import (
     DISPATCH_SIG_VERSION,
@@ -781,6 +782,111 @@ async def _gate(agent_id: str) -> str | None:
     return f"{agent_id}'s admission changed while its step was checked"
 
 
+# ── demotion on the measured fail rate (S2-11) ──────────────────
+#
+# CANON §5 gives "DEMOTE_FAIL_RATE over ≥4 dispatches" with no window. Fixed
+# here, and recorded in ADR 0018: the newest DEMOTE_WINDOW counted dispatches,
+# none older than DEMOTE_LOOKBACK_SECONDS and none from before the agent's last
+# demotion — so an agent re-admitted after a demotion is judged on what it
+# did since, not demoted again on its first new outcome by the old failures.
+# Not bounded by `since`, which restarts on canary → admitted: an agent failing
+# half its steps must not get a clean slate the moment its cap lifts.
+#
+# S2-13 reads DEMOTE_MIN_DISPATCHES and COUNTED_FAILURES for its exploration
+# rule; they are this module's to change.
+DEMOTE_WINDOW = 10
+DEMOTE_MIN_DISPATCHES = 4
+DEMOTE_LOOKBACK_SECONDS = 7 * 86_400.0
+
+# The failures that are the agent's own: the dispatch vocabulary, and the run
+# loop's three classes for a step that raised nothing (execution_svc's
+# STEP_TIMEOUT_FAILURE, NOT_A_DICT_FAILURE, UNUSABLE_OUTPUT_FAILURE). Spelled
+# here, not imported, because execution_svc imports this module for the
+# execute gate; tests/test_demotion.py pins the two in step. `unclassified`
+# is left out of both sides of the ratio: it may be our own bug.
+COUNTED_FAILURES: frozenset[str] = DISPATCH_RULES | frozenset({"step_timeout", "not_a_dict", "unusable_output"})
+
+
+@dataclass(frozen=True)
+class DemotionVerdict:
+    """What the newest counted dispatches say: how many counted, how many failed, and the call."""
+
+    counted: int
+    failed: int
+    demote: bool
+
+
+def judge(outcomes: Sequence[tuple[str, str | None]], *, rate: float) -> DemotionVerdict:
+    """Demote when at least DEMOTE_MIN_DISPATCHES counted and more than `rate` of them failed. Pure.
+
+    `outcomes` are (outcome, failure_class), newest first. Only the newest
+    DEMOTE_WINDOW COUNTED ones are read: an uncounted class is skipped, and
+    does not use up the window. Exactly `rate` stays (2 of 4 at 0.5).
+    """
+    counted = failed = 0
+    for outcome, failure_class in outcomes:
+        if counted >= DEMOTE_WINDOW:
+            break
+        if outcome == "delivered":
+            counted += 1
+        elif failure_class in COUNTED_FAILURES:
+            counted += 1
+            failed += 1
+    return DemotionVerdict(counted, failed, counted >= DEMOTE_MIN_DISPATCHES and failed > rate * counted)
+
+
+async def evaluate_demotion(agent_id: str, *, now: float | None = None) -> bool:
+    """Demote a canary or admitted external agent whose newest counted dispatches fail too often.
+
+    True when this call demoted it. Free for an agent the loaded mirror
+    already shows outside canary/admitted, and a no-op while ADMISSION_ENABLED
+    is off. Raises what the stores raise; the writer's callback catches it.
+    """
+    if not settings.admission_enabled:
+        return False
+    if mirror_loaded() and state_of(agent_id) not in ROUTABLE_STATES:
+        return False
+    at = time.time() if now is None else now
+    record = await get_admission_store().get(agent_id)
+    if record is None or record.state not in ROUTABLE_STATES:
+        return False
+    since = max(at - DEMOTE_LOOKBACK_SECONDS, record.last_demoted_at or 0.0)
+    outcomes = await agent_metrics.get_metrics_store().recent_counted(
+        agent_id, since=since, classes=COUNTED_FAILURES, limit=DEMOTE_WINDOW
+    )
+    verdict = judge(outcomes, rate=settings.demote_fail_rate)
+    if not verdict.demote:
+        return False
+    detail = f"{verdict.failed} of {verdict.counted} recent dispatches failed."
+    return await _move(record, "demoted", _reason("fail_rate", detail, at), at)
+
+
+# Whether the metrics callbacks may act. Opened by `register_callbacks` from
+# the lifespan, closed by `stop()` at the top of the shutdown: the admission
+# store is closed BEFORE the outcome writer's last drain, so a batch landing
+# then must not build a new store (and a pool nobody closes). Such a batch is
+# judged with the next one, in the next process.
+_callbacks_open = False
+
+
+async def _on_recorded(agent_ids: frozenset[str]) -> None:
+    """S2-12's writer callback: judge each external agent of a stored batch. Never raises."""
+    if not _callbacks_open:
+        return
+    for agent_id in sorted(agent_ids):
+        try:
+            await evaluate_demotion(agent_id)
+        except Exception as exc:
+            logger.warning("admission: demotion check failed agent_id=%s error=%s", agent_id, type(exc).__name__)
+
+
+def register_callbacks() -> None:
+    """Hook demotion onto S2-12's metrics writer. From the lifespan (and tests), never at import; idempotent."""
+    global _callbacks_open
+    _callbacks_open = True
+    agent_metrics.on_recorded(_on_recorded)
+
+
 # ── the bind and unbind hooks ───────────────────────────────────
 
 
@@ -1074,8 +1180,9 @@ def _notify_probe_done(agent_id: str, ok: bool, at: float) -> None:
 
 def reset_all() -> None:
     """Forget every piece of this module's process state. Tests only (conftest `fresh_admission`)."""
-    global _store, _mirror_loaded, _mirror_last_attempt
+    global _store, _mirror_loaded, _mirror_last_attempt, _callbacks_open
     _store = None
+    _callbacks_open = False
     _mirror.clear()
     _mirror_loaded = False
     _mirror_last_attempt = -math.inf
@@ -1622,6 +1729,8 @@ async def stop() -> None:
     A probe cut off here leaves its row in `probing`, which reads as `bound`
     once STALE_PROBING_SECONDS pass: the next process can probe it again.
     """
+    global _callbacks_open
+    _callbacks_open = False
     tasks: list[asyncio.Task[Any]] = [t for t in (*_auto_tasks, *_in_flight.values(), *_mirror_tasks) if not t.done()]
     for task in tasks:
         task.cancel()
