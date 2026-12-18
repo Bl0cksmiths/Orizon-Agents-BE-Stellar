@@ -14,7 +14,8 @@ agent listing or any agent's record.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
+from typing import Any, Literal
 
 from . import reputation_svc
 
@@ -209,3 +210,138 @@ def prior_components() -> Components:
 def prior_score_bps() -> int:
     """What an agent with no evidence scores (5768 at the shipped settings)."""
     return score_bps(prior_components())
+
+
+# ── The candidate record (CANON §4 `selection_records.candidates`) ──────────
+
+# Why a candidate is not on its role's shortlist. Gates first, in the order
+# they are applied (the first that holds is the reason), then the two the
+# shortlist itself decides. `routing_off` comes before every other gate: in
+# Week 1 an external agent is scored for the report only (S2-24 swaps it for
+# ROUTING_MODE). Named apart from `schemas.ExclusionReason`, the plan card's
+# floor vocabulary, which spells its codes differently.
+SelectionExclusion = Literal[
+    "routing_off",
+    "unpriced",
+    "not_admitted",
+    "demoted",
+    "canary_cap",
+    "unreachable",
+    "evidence_unavailable",
+    "below_floor",
+    "owner_cap",
+    "not_shortlisted",
+]
+EXCLUSIONS: tuple[SelectionExclusion, ...] = (
+    "routing_off",
+    "unpriced",
+    "not_admitted",
+    "demoted",
+    "canary_cap",
+    "unreachable",
+    "evidence_unavailable",
+    "below_floor",
+    "owner_cap",
+    "not_shortlisted",
+)
+
+# Where the quality term came from: a fresh read; reputation_svc's own
+# last-known read (`stale`, real evidence, scored as fresh); this module's
+# last quality verdict for a degraded read (`cached`); the cold-start prior
+# for a built-in nobody could read (`prior`); a read a landed rating has made
+# obsolete (`superseded`); or nothing usable at all (`unavailable`).
+Verdict = Literal["fresh", "stale", "cached", "prior", "superseded", "unavailable"]
+
+
+@dataclass(frozen=True, slots=True)
+class Metrics:
+    """The measured record behind one candidate's score, JSON-safe integers.
+
+    The raw counts first (S2-12's `agent_metrics` over its 30-day window),
+    then each score term in bps. `delivered_bps` is over counted dispatches,
+    the reliability bound's own denominator; None with none. The bps terms
+    are display copies, rounded after the score was taken from the unrounded
+    rates. `quality_lb_bps` is None when no quality verdict was usable.
+    """
+
+    dispatches: int
+    delivered: int
+    counted_failures: int
+    delivered_bps: int | None
+    p90_ms: int | None
+    upheld_disputes: int
+    settled_jobs: int
+    settled_stroops: int
+    dispute_ub_bps: int
+    quality_lb_bps: int | None
+    reliability_lb_bps: int
+    speed_bps: int
+    value_bps: int
+    verdict: Verdict
+
+
+@dataclass(frozen=True, slots=True)
+class Candidate:
+    """One agent in one role, scored and judged (CANON §4, plus `role`, `owner`, `admission`, `rank`).
+
+    `eligible` means the agent passed every gate and the owner cap, so it could
+    be routed to if its role's list had room; `exclusion` says why it is not
+    on the list (`not_shortlisted` for an eligible one past the cut). `rank` is
+    its place among the role's gate-passing candidates, 1-based, whether
+    shortlisted or not; None for one a gate stopped. `score_bps` and
+    `lower_bound_bps` are None only when no quality verdict was usable.
+    """
+
+    agent_id: str
+    role: str
+    owner: str
+    admission: str  # "built_in", an admission state, "off" or "unknown"
+    score_bps: int | None
+    lower_bound_bps: int | None
+    smoothed_bps: int | None
+    metrics: Metrics
+    eligible: bool
+    exclusion: SelectionExclusion | None = None
+    exploration: bool = False
+    rank: int | None = None
+
+    def __post_init__(self) -> None:
+        if not self.eligible and self.exclusion in (None, "not_shortlisted"):
+            raise ValueError(f"{self.agent_id}: an ineligible candidate needs a gate exclusion")
+        if self.eligible and self.exclusion not in (None, "not_shortlisted"):
+            raise ValueError(f"{self.agent_id}: an eligible candidate cannot carry exclusion {self.exclusion!r}")
+        if self.exploration and not self.eligible:
+            raise ValueError(f"{self.agent_id}: only an eligible candidate can fill the exploration slot")
+
+    @property
+    def counted_dispatches(self) -> int:
+        """Dispatches that count toward its record: delivered plus the failures it owns."""
+        return self.metrics.delivered + self.metrics.counted_failures
+
+    def rank_key(self) -> tuple[int, int, str]:
+        """(-score, -smoothed, id): the one ranking rule, here and at every orchestrator site.
+
+        The smoothed mean breaks score ties, so with no metrics yet the order
+        is the one the planner always used; the id makes it total.
+        """
+        score = -1 if self.score_bps is None else self.score_bps
+        smoothed = -1 if self.smoothed_bps is None else self.smoothed_bps
+        return (-score, -smoothed, self.agent_id)
+
+    def to_record(self) -> dict[str, Any]:
+        """The CANON `candidates` element: `score` and `lower_bound`, money as a decimal string."""
+        metrics = asdict(self.metrics)
+        metrics["settled_stroops"] = str(self.metrics.settled_stroops)
+        return {
+            "agent_id": self.agent_id,
+            "role": self.role,
+            "owner": self.owner,
+            "admission": self.admission,
+            "score": self.score_bps,
+            "lower_bound": self.lower_bound_bps,
+            "metrics": metrics,
+            "eligible": self.eligible,
+            "exclusion": self.exclusion,
+            "exploration": self.exploration,
+            "rank": self.rank,
+        }
