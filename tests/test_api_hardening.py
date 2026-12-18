@@ -12,7 +12,7 @@ from starlette.routing import Route
 from app.config import settings
 from app.llm.testing import offline_readiness
 from app.security import RateLimitMiddleware
-from app.services import platform_treasury, registry_sync
+from app.services import platform_treasury, registry_sync, selection
 
 VALID_G = "G" + "A" * 55
 CHARGE_BODY = {
@@ -78,6 +78,16 @@ _INGEST_OFF = {
 }
 
 _REGISTRY_SYNCED = {"synced": True, "syncing": False, "agents": 12, "last_full_sync_at": 1_790_000_000.0}
+
+# Selection's coverage (S2-13), from memory: nothing until a decompose scores.
+_SELECTION_UNSCORED = {
+    "computed_at": None,
+    "routable": 0,
+    "with_metrics": 0,
+    "ranked": 0,
+    "roles": 0,
+    "excluded_by_reason": {},
+}
 
 
 # No registry pass has checked a built-in agent in the hermetic suite (ADR 0016).
@@ -152,6 +162,8 @@ def test_readiness_ready_without_signing_key(client, monkeypatch):
         "admission": {"enabled": False, "states": {}, "probes_last_hour": 0},
         # From memory, never a database read: off as it ships.
         "ingest": _INGEST_OFF,
+        # From memory, never a database read: no decompose has scored yet.
+        "selection": _SELECTION_UNSCORED,
         # No Claude or jev key in the hermetic suite (app/llm/testing.py).
         "orchestrator": offline_readiness(),
     }
@@ -201,8 +213,28 @@ def test_readiness_reports_a_floor_that_locks_newcomers_out_and_stays_ready(clie
         "admission": {"enabled": False, "states": {}, "probes_last_hour": 0},
         # From memory, never a database read: off as it ships.
         "ingest": _INGEST_OFF,
+        # From memory, never a database read: no decompose has scored yet.
+        "selection": _SELECTION_UNSCORED,
         # No Claude or jev key in the hermetic suite (app/llm/testing.py).
         "orchestrator": offline_readiness(),
+    }
+
+
+def test_readiness_reports_the_last_decompose_s_selection_coverage(client):
+    """Counts only — no agent id reaches this unauthenticated route — and read
+    from memory, so the probe opens no pool."""
+    lists = {
+        "copy": selection.RoleShortlist("copy", (), ()),
+    }
+    selection.record_coverage(lists, ["agt_01h8", "agt_02k2"], {}, now=1_790_000_000.0)
+
+    assert client.get("/readiness").json()["selection"] == {
+        "computed_at": 1_790_000_000.0,
+        "routable": 2,
+        "with_metrics": 0,
+        "ranked": 0,
+        "roles": 0,
+        "excluded_by_reason": {},
     }
 
 
