@@ -76,7 +76,7 @@ def _raising(exc: type[Exception], *args: object) -> Handler:
 
 
 def _ok(_request: httpx.Request) -> httpx.Response:
-    return httpx.Response(200, json={"summary": "done"})
+    return httpx.Response(200, json={"summary": "done", "critic_violations": []})
 
 
 def _never_answers(_request: httpx.Request) -> httpx.Response:
