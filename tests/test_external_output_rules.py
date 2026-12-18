@@ -227,10 +227,11 @@ def test_repeated_paths_keep_the_first_file():
         }
     )
 
-    assert [(f["path"], f["content"]) for f in output["artifact"]["files"]] == [
-        ("index.html", "first"),
-        ("app.js", "js"),
-    ]
+    # The HTML file carries the injected CSP before its own bytes.
+    files = output["artifact"]["files"]
+    assert [f["path"] for f in files] == ["index.html", "app.js"]
+    assert files[0]["content"].endswith("first")
+    assert files[1]["content"] == "js"
 
 
 # ── through the worker ──────────────────────────────────────────
