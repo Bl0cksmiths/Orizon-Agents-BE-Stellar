@@ -73,6 +73,7 @@ from .security import (
 from .seed import seed_registry
 from .services import admission as admission_svc
 from .services import (
+    agent_metrics,
     chain_ingest,
     execution_svc,
     platform_treasury,
@@ -297,6 +298,10 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # pool above; Postgres is written when there is something new, and while
     # the API is idle that waits for a request or the hour.
     chain_ingest.start()
+    # A passing admission probe (S2-10) is when an agent was last seen; its
+    # listener queues that for the selection metrics and ignores failed probes.
+    # Registered here, not at import, and idempotent across restarts.
+    admission_svc.on_probe_done(agent_metrics.note_seen)
     # Seed the planner's routability set from the binding store. Without this a
     # binding made before this process started would stay unroutable until the
     # operator bound it again — which is precisely the restart AC-5 is about.
