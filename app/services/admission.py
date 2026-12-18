@@ -788,6 +788,15 @@ async def take_canary_slot(agent_id: str, *, today: date | None = None) -> Canar
 WATCHED_STATES: frozenset[AdmissionState] = frozenset({"canary", "admitted", "demoted"})
 
 
+def watched_ids() -> list[str]:
+    """The bound agents the mirror shows in canary, admitted or demoted, sorted. Memory only."""
+    return sorted(
+        agent_id
+        for agent_id, row in _mirror.items()
+        if row.state in WATCHED_STATES and binding_registry.is_bound(agent_id) is True
+    )
+
+
 async def states_for(agent_ids: Sequence[str]) -> dict[str, AdmissionRecord]:
     """The admission rows of `agent_ids`, in one read. Raises StoreUnavailable."""
     if not agent_ids:
