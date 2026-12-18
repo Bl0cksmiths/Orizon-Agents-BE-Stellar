@@ -608,6 +608,21 @@ def clear_verdicts() -> None:
     _last_verdicts.clear()
 
 
+def evict_verdict(agent_id: str) -> None:
+    """Forget one agent's cached verdict: a rating has landed, so it describes an agent the ledger has moved.
+
+    Without this, a rating followed by an RPC outage would judge the agent on
+    its pre-rating bound for up to a day. Cheap and non-blocking, as
+    `reputation_svc.on_change` requires of a listener.
+    """
+    _last_verdicts.pop(agent_id, None)
+
+
+# Registered once, here: `on_change` neither deduplicates nor unsubscribes,
+# so a call anywhere else would stack a listener per call.
+reputation_svc.on_change(evict_verdict)
+
+
 def reset() -> None:
     """Drop all of this module's process state (tests): the verdict cache."""
     clear_verdicts()
