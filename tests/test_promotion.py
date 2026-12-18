@@ -19,6 +19,7 @@ an RPC read.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -353,3 +354,32 @@ def test_a_metrics_refresh_promotes_through_the_callback():
     row = asyncio.run(body())
 
     assert row.state == "admitted"
+
+
+def test_a_failed_promotion_check_is_logged_and_swallowed(monkeypatch, caplog):
+    async def boom(agent_id: str, *, now: float | None = None) -> bool:
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(admission, "evaluate_promotion", boom)
+    admission.register_callbacks()
+
+    with caplog.at_level(logging.WARNING, logger="app.services.admission"):
+        asyncio.run(admission._on_refreshed(agent_metrics._never_computed(AGENT)))
+
+    assert f"promotion check failed agent_id={AGENT} error=RuntimeError" in caplog.text
+
+
+def test_the_refresh_callback_is_quiet_after_shutdown(monkeypatch):
+    seen: list[str] = []
+
+    async def spy(agent_id: str, *, now: float | None = None) -> bool:
+        seen.append(agent_id)
+        return False
+
+    monkeypatch.setattr(admission, "evaluate_promotion", spy)
+    admission.register_callbacks()
+    asyncio.run(admission.stop())
+
+    asyncio.run(admission._on_refreshed(agent_metrics._never_computed(AGENT)))
+
+    assert seen == []
