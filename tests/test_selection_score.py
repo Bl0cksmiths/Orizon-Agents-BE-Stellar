@@ -253,3 +253,61 @@ def test_a_component_outside_the_unit_range_is_refused(field: str, bad: float) -
 def test_a_negative_count_is_refused(call: Callable[[], object]) -> None:
     with pytest.raises(ValueError, match="negative"):
         call()
+
+
+# ── Evidence never moves the score the wrong way ────────────────────────────
+# With speed shrunk toward 0.5 instead of 0, one more slow delivery lowered the
+# score in 69 cases (Week 1 review §2.5). These sweeps pin that it never does.
+
+_SPEEDS = (None, 0, 10_000, 50_000, 60_000, 90_000, 100_000, 150_000)
+
+
+def test_one_more_delivery_never_lowers_the_score() -> None:
+    for delivered, failed, p90 in itertools.product(range(60), range(20), _SPEEDS):
+        before = selection.score_bps(_components(delivered=delivered, failed=failed, p90_ms=p90))
+        after = selection.score_bps(_components(delivered=delivered + 1, failed=failed, p90_ms=p90))
+        assert after >= before, (delivered, failed, p90)
+
+
+def test_one_more_counted_failure_never_raises_the_score() -> None:
+    for delivered, failed, p90 in itertools.product(range(60), range(20), _SPEEDS):
+        before = selection.score_bps(_components(delivered=delivered, failed=failed, p90_ms=p90))
+        after = selection.score_bps(_components(delivered=delivered, failed=failed + 1, p90_ms=p90))
+        assert after <= before, (delivered, failed, p90)
+
+
+def test_one_more_upheld_dispute_never_raises_the_score() -> None:
+    for upheld, settled in itertools.product(range(15), range(60)):
+        before = selection.score_bps(_components(upheld=upheld, settled=settled))
+        after = selection.score_bps(_components(upheld=upheld + 1, settled=settled))
+        assert after <= before, (upheld, settled)
+
+
+def test_one_more_clean_settle_never_raises_the_dispute_bound() -> None:
+    for upheld, settled in itertools.product(range(15), range(60)):
+        assert selection.dispute_ub(upheld, settled + 1) <= selection.dispute_ub(upheld, settled), (upheld, settled)
+
+
+def test_a_slower_p90_never_raises_the_score() -> None:
+    for delivered in range(1, 60):
+        scores = [selection.score_bps(_components(delivered=delivered, p90_ms=p90)) for p90 in range(0, 120_001, 5_000)]
+        assert scores == sorted(scores, reverse=True), delivered
+
+
+def test_upheld_beyond_settled_counts_in_full_and_is_clamped_only_past_the_trials() -> None:
+    """The clamp is inside the bound (s <= n over the pseudo-counts, WEEK1
+    decisions). An upheld count that outlived its settles in the window is
+    counted in full, never first cut down to the settled count (which would
+    give 0.346 here instead of 0.600), and is clamped only once it exceeds the
+    trials, instead of failing with a math domain error."""
+    assert selection.dispute_ub(5, 2) == selection.wilson_upper(5.5, 12) > selection.wilson_upper(2.5, 12)
+    assert selection.dispute_ub(12, 2) == 1.0
+
+
+def test_the_bounds_are_exact_at_the_edges() -> None:
+    """All successes has an upper bound of exactly 1 and none a lower bound of
+    exactly 0, so float noise cannot rank two such records differently."""
+    for n in range(1, 200):
+        assert selection.wilson_upper(n, n) == 1.0
+        assert selection.wilson_lower(0, n) == 0.0
+        assert selection.wilson_upper(n + 0.5, n) == 1.0
