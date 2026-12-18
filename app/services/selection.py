@@ -853,12 +853,16 @@ def shortlists(
 LOAD_TIMEOUT_SECONDS = 2.0
 
 
-async def load_metrics(agent_ids: Sequence[str], *, timeout: float = LOAD_TIMEOUT_SECONDS) -> dict[str, AgentMetrics]:
+async def load_metrics(
+    agent_ids: Sequence[str], *, timeout: float = LOAD_TIMEOUT_SECONDS
+) -> dict[str, AgentMetrics] | None:
     """The stored metrics rows for `agent_ids`, in one read; {} when there is nothing to read.
 
     Reads only, and never raises: a store that fails or does not answer within
-    `timeout` means this decompose scores on the priors, logged, and the plan
-    goes ahead. Upkeep is `schedule_upkeep`'s, so a read-only caller writes nothing.
+    `timeout` gives None, so this decompose scores on the priors, logged, and
+    the plan goes ahead. None and not {}: a failed read is not "no rows", and
+    must not send every agent to `schedule_upkeep` while the store is down.
+    Upkeep is `schedule_upkeep`'s, so a read-only caller writes nothing.
     """
     ids = sorted(set(agent_ids))
     if not ids:
@@ -869,7 +873,7 @@ async def load_metrics(agent_ids: Sequence[str], *, timeout: float = LOAD_TIMEOU
         logger.warning("selection: the metrics read took over %.1fs — this plan scores on the priors", timeout)
     except Exception as exc:
         logger.warning("selection: the metrics read failed (%s) — this plan scores on the priors", type(exc).__name__)
-    return {}
+    return None
 
 
 def schedule_upkeep(agent_ids: Iterable[str], rows: Mapping[str, AgentMetrics], *, now: float) -> None:
