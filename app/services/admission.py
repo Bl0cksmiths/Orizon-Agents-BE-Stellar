@@ -225,6 +225,31 @@ _NOTE_PROBE_SQL = """
 UPDATE agent_admission SET last_probe_at = $2, last_probe_ok = $3, updated_at = $2 WHERE agent_id = $1
 """
 
+# One canary slot (S2-11): ONE conditional UPDATE, so under Read Committed a
+# second taker blocked on the row lock re-evaluates the WHERE against the
+# committed count and cannot take a slot the first one just used — across
+# concurrent runs and across the deploy overlap's two instances alike. Never
+# run it inside a REPEATABLE READ or SERIALIZABLE transaction: there the
+# blocked taker raises a serialization failure instead.
+#
+# The day is MONOTONE ($2 is the caller's UTC date). A row whose day is
+# behind the caller's starts a new count at 1; a caller whose day is behind
+# the row's (the other instance, around UTC midnight) is held to the row's
+# newer count and never moves the day back — the conservative reading. The
+# naive `canary_day IS DISTINCT FROM $2` would let the two instances reset
+# each other and hand out extra slots.
+_TAKE_SLOT_SQL = """
+UPDATE agent_admission
+   SET canary_steps_today = CASE WHEN canary_day IS NULL OR canary_day < $2 THEN 1
+                                 ELSE canary_steps_today + 1 END,
+       canary_day = GREATEST(COALESCE(canary_day, $2), $2),
+       updated_at = $4
+ WHERE agent_id = $1
+   AND state = 'canary'
+   AND (canary_day IS NULL OR canary_day < $2 OR canary_steps_today < $3)
+RETURNING canary_steps_today
+"""
+
 # Everything past the newest PROBES_KEPT_PER_AGENT for one agent. The
 # (agent_id, id DESC) index serves both halves.
 _PRUNE_SQL = """
@@ -335,6 +360,14 @@ class AdmissionStore(Protocol):
 
     async def recent_probes(self, agent_id: str, limit: int = 5) -> list[ProbeRecord]:
         """The newest `limit` probes for `agent_id`, newest first."""
+        ...
+
+    async def take_canary_slot(self, agent_id: str, *, today: date, per_day: int, now: float) -> int | None:
+        """Take one of a `canary` agent's `per_day` steps for the UTC day `today`, atomically.
+
+        Returns the day's count including this step, or None when there is no
+        slot: the row is not `canary` (or absent), or the day's cap is used.
+        """
         ...
 
     async def mirror_rows(self) -> list[MirrorRow]:
@@ -453,6 +486,24 @@ class InMemoryAdmissionStore:
 
     async def recent_probes(self, agent_id: str, limit: int = 5) -> list[ProbeRecord]:
         return list(self._probes.get(agent_id, ()))[:limit]
+
+    async def take_canary_slot(self, agent_id: str, *, today: date, per_day: int, now: float) -> int | None:
+        """The Postgres statement's rule, atomic because nothing in it awaits.
+
+        asyncio runs one coroutine at a time, so a read and a write with no
+        `await` between them cannot interleave with another taker's
+        (tests/test_canary_slot.py pins that this body never awaits).
+        """
+        current = self._rows.get(agent_id)
+        if current is None or current.state != "canary":
+            return None
+        fresh = current.canary_day is None or current.canary_day < today
+        if not fresh and current.canary_steps_today >= per_day:
+            return None
+        taken = 1 if fresh else current.canary_steps_today + 1
+        day = today if current.canary_day is None else max(current.canary_day, today)
+        self._store(replace(current, canary_steps_today=taken, canary_day=day, updated_at=now))
+        return taken
 
     async def mirror_rows(self) -> list[MirrorRow]:
         return [MirrorRow(r.agent_id, r.state, r.since, r.endpoint_sha256) for r in self._rows.values()]
@@ -603,6 +654,12 @@ class PostgresAdmissionStore:
             )
             for row in rows
         ]
+
+    @outage_boundary(STORE_NAME)
+    async def take_canary_slot(self, agent_id: str, *, today: date, per_day: int, now: float) -> int | None:
+        pool = await self._ready_pool()
+        taken = await pool.fetchval(_TAKE_SLOT_SQL, agent_id, today, per_day, now)
+        return None if taken is None else int(taken)
 
     @outage_boundary(STORE_NAME)
     async def mirror_rows(self) -> list[MirrorRow]:
