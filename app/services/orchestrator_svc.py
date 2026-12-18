@@ -677,6 +677,10 @@ class _Shortlist(NamedTuple):
     block: str
     notices: list[PlanFloorNotice]
     offered: frozenset[str]
+    # The offered agents in admission `canary` (S2-11), each held to
+    # CANARY_STEPS_PER_PLAN steps by the clamp. Set by the decompose from its
+    # admission read; empty while admission is off.
+    canary: frozenset[str] = frozenset()
 
 
 def _registry_notices(registry: _RegistrySnapshot) -> list[PlanFloorNotice]:
@@ -1321,6 +1325,22 @@ def _capped_tier(step_tier: Tier | None, plan_tier: Tier | None) -> Tier | None:
     return min(step_tier, plan_tier, key=TIERS.index)
 
 
+def _canary_room(agent_id: str, canary_used: dict[str, int], shortlist: _Shortlist) -> bool:
+    """Whether the plan has room for one more step by `agent_id`; takes it when so (S2-11, S11-D).
+
+    Only a canary agent is counted: it may hold CANARY_STEPS_PER_PLAN steps of
+    one plan, so a new operator's first paid work is spread across plans and
+    buyers rather than staked on one. The per-day cap is the execute gate's.
+    """
+    if agent_id not in shortlist.canary:
+        return True
+    used = canary_used.get(agent_id, 0)
+    if used >= settings.canary_steps_per_plan:
+        return False
+    canary_used[agent_id] = used + 1
+    return True
+
+
 class _Clamped(NamedTuple):
     steps: list[PlanStep]
     # Offered agents whose endpoint was found dead WHILE the planner ran.
@@ -1350,6 +1370,7 @@ def _clamp(
     # steps are dropped like any other no-longer-routable pick, and the buyer
     # is told, so the card accounts for every agent it lost (D-084).
     went_unreachable: dict[str, Agent] = {}
+    canary_used: dict[str, int] = {}
     for step in proposed:
         if len(cleaned) >= _MAX_PLAN_STEPS:
             # Capped on the steps KEPT, so an invented id the clamp drops
@@ -1385,6 +1406,16 @@ def _clamp(
             continue
         rationale = step.rationale.strip()
         if (agent.id, rationale.casefold()) in seen:
+            continue
+        if not _canary_room(agent.id, canary_used, shortlist):
+            # After the dedupe, so a repeated pair never uses the room. The
+            # step is dropped like any other the clamp will not keep; a plan
+            # left empty takes the fallback.
+            logger.info(
+                "plan held a canary step: agent_id=%s already has %d step(s) in this plan",
+                agent.id,
+                canary_used[agent.id],
+            )
             continue
         seen.add((agent.id, rationale.casefold()))
         info = reps.get(agent.id)
