@@ -84,21 +84,23 @@ def test_a_failing_store_scores_on_the_priors(
     monkeypatch.setattr(agent_metrics, "get_metrics_store", lambda: _Store(fail=error))
 
     with caplog.at_level(logging.WARNING, logger="app.services.selection"):
-        assert asyncio.run(selection.load_metrics(["agt_01h8"])) == {}
+        # None, not {}: "the read failed" must not read as "no rows", or the
+        # decompose would ask for every agent's row to be rebuilt mid-outage.
+        assert asyncio.run(selection.load_metrics(["agt_01h8"])) is None
     assert "priors" in caplog.text
 
 
 def test_a_slow_store_is_abandoned_at_the_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(agent_metrics, "get_metrics_store", lambda: _Store(hang=True))
 
-    async def timed() -> tuple[dict[str, AgentMetrics], float]:
+    async def timed() -> tuple[dict[str, AgentMetrics] | None, float]:
         loop = asyncio.get_running_loop()
         start = loop.time()
         rows = await selection.load_metrics(["agt_01h8"], timeout=0.05)
         return rows, loop.time() - start
 
     rows, took = asyncio.run(timed())
-    assert rows == {} and took < 1.0
+    assert rows is None and took < 1.0
 
 
 def test_the_read_is_bounded_at_two_seconds_by_default() -> None:
