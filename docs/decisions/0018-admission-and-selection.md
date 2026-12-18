@@ -281,7 +281,8 @@ days.**
 
 - **Probe:** `note_seen(agent_id, ok, at)` matches S2-10's
   `ProbeListener`. A passing probe moves `last_seen_at` forward and writes no
-  outcome. Registering it through `on_probe_done` follows S2-10's merge.
+  outcome. The lifespan registers it
+  through `admission.on_probe_done`.
 - **Pull lane:** `touch_liveness(agent_id, last_claim_at, last_seen_at)` is
   S2-40's write-behind upsert.
 
