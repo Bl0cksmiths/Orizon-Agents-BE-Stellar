@@ -420,3 +420,20 @@ def test_one_agents_failure_to_evaluate_does_not_stop_the_others(monkeypatch, ca
 
     assert sorted(judged) == ["agt_a", "agt_b"]
     assert "RuntimeError" in caplog.text
+
+
+def test_the_lifespan_registers_the_admission_callbacks():
+    # Registered by the lifespan, never at import (no admission ↔ metrics
+    # import cycle), once however many times the app starts.
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    assert admission._on_recorded not in agent_metrics._recorded_callbacks
+
+    with TestClient(app):
+        pass
+    with TestClient(app):
+        assert agent_metrics._recorded_callbacks.count(admission._on_recorded) == 1
+        assert admission._callbacks_open is True
+    assert admission._callbacks_open is False  # the shutdown closed them
