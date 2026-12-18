@@ -1,8 +1,8 @@
 # ADR 0018 — Admission, canary, metrics and selection
 
-- **Status:** Accepted, 2026-12-19. This record grew over Sprint 2 Week 1:
-  S2-10 wrote "Admission gate", and S2-12, S2-11 and S2-13 each filled their
-  own section in their own PR.
+- **Status:** Accepted in part, 2026-12-18. This record grows over Sprint 2
+  Week 1: S2-10 writes "Admission gate", and S2-12, S2-11 and S2-13 each fill
+  their own section in their own PR.
 - **Deciders:** Danielle (lead). Owner decisions of 18 Dec 2026: OD-B1, OD-B2,
   OD-B8, OD-B9, OD-B10, OD-B11, OD-B12, OD-B13 and the S2-10 hardening row.
 - **Builds on** ADR 0003 (endpoint binding and its SSRF policy), ADR 0004
