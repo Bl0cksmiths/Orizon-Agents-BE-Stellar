@@ -196,7 +196,10 @@ SELECT {_ROW_COLUMNS} FROM agent_admission WHERE agent_id = $1 AND NOT EXISTS (S
 # The compare-and-set: ONE statement, so two probes — the old and the new
 # instance during a deploy overlap — cannot both win. `last_demoted_at` is
 # stamped by every move into `demoted` and by nothing else, so unbinding and
-# rebinding cannot clear it.
+# rebinding cannot clear it. Every move INTO `canary` starts the canary
+# counters again (S2-11): an agent re-admitted after a demotion begins with a
+# fresh daily allowance and no settled jobs carried from before. Both entry
+# paths — `transition` and the probe's in-transaction move — run this.
 _CAS_SQL = """
 UPDATE agent_admission
    SET state = $3,
@@ -204,6 +207,9 @@ UPDATE agent_admission
        reasons = $5::jsonb,
        endpoint_sha256 = COALESCE($6, endpoint_sha256),
        last_demoted_at = CASE WHEN $3 = 'demoted' THEN $4 ELSE last_demoted_at END,
+       canary_steps_today = CASE WHEN $3 = 'canary' THEN 0 ELSE canary_steps_today END,
+       canary_day = CASE WHEN $3 = 'canary' THEN NULL ELSE canary_day END,
+       settled_jobs = CASE WHEN $3 = 'canary' THEN 0 ELSE settled_jobs END,
        updated_at = $4
  WHERE agent_id = $1 AND state = $2
 RETURNING agent_id
@@ -394,17 +400,18 @@ class InMemoryAdmissionStore:
         current = self._rows.get(agent_id)
         if current is None or current.state != expected:
             return False
-        self._store(
-            replace(
-                current,
-                state=new,
-                since=now,
-                reasons=tuple(dict(r) for r in reasons),
-                endpoint_sha256=endpoint_sha256 if endpoint_sha256 is not None else current.endpoint_sha256,
-                last_demoted_at=now if new == "demoted" else current.last_demoted_at,
-                updated_at=now,
-            )
+        moved = replace(
+            current,
+            state=new,
+            since=now,
+            reasons=tuple(dict(r) for r in reasons),
+            endpoint_sha256=endpoint_sha256 if endpoint_sha256 is not None else current.endpoint_sha256,
+            last_demoted_at=now if new == "demoted" else current.last_demoted_at,
+            updated_at=now,
         )
+        if new == "canary":
+            moved = replace(moved, canary_steps_today=0, canary_day=None, settled_jobs=0)
+        self._store(moved)
         return True
 
     async def transition(
