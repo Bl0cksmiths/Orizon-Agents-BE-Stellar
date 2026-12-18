@@ -194,10 +194,12 @@ def test_the_wait_helper(gate):
     demoted = AdmissionRecord(agent_id=AGENT, state="demoted", since=now - 3600, last_demoted_at=now - 3600)
     old = AdmissionRecord(agent_id=AGENT, state="demoted", since=now - DAY, last_demoted_at=now - DAY - 1)
     canary = AdmissionRecord(agent_id=AGENT, state="canary", since=now, last_demoted_at=now - 3600)
+    rebound = AdmissionRecord(agent_id=AGENT, state="bound", since=now, last_demoted_at=now - 3600)
 
     assert admission.demotion_wait(demoted, now) == DAY - 3600
     assert admission.demotion_wait(old, now) == 0.0
     assert admission.demotion_wait(canary, now) == 0.0
+    assert admission.demotion_wait(rebound, now) == DAY - 3600
     assert admission.demotion_wait(None, now) == 0.0
 
 
