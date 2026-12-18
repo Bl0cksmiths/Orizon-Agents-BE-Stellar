@@ -20,7 +20,10 @@ from dataclasses import asdict, dataclass, fields, replace
 from datetime import date
 from typing import Any, Literal
 
+from .. import money
+from ..schemas import Agent
 from . import admission, reputation_svc
+from .agent_metrics import AgentMetrics
 
 # The routing floor's z (≈84 % one-sided), so every bound in the score is
 # taken at one confidence level.
@@ -213,6 +216,70 @@ def prior_components() -> Components:
 def prior_score_bps() -> int:
     """What an agent with no evidence scores (5768 at the shipped settings)."""
     return score_bps(prior_components())
+
+
+# ── Signals from stored metrics (S2-12) ─────────────────────────────────────
+
+
+def counted_failures(m: AgentMetrics) -> int:
+    """The failures that are the agent's own: S2-11's `COUNTED_FAILURES`, the same set demotion judges.
+
+    `unclassified` (possibly our own bug) and any class S2-11 does not know
+    are left out of both sides of the reliability ratio.
+    """
+    return sum(n for cls, n in m.fail_by_class.items() if cls in admission.COUNTED_FAILURES)
+
+
+def components(quality: float, m: AgentMetrics | None, *, value: float) -> Components:
+    """The five terms for one agent, from its quality rate, its metrics row and its value term.
+
+    No row, or a row never derived (`updated_at == 0`, all zeros), is no
+    evidence: the reliability, dispute and speed priors.
+    """
+    if m is None:
+        return Components(quality, reliability_lb(0, 0), dispute_ub(0, 0), speed_term(0, None), value)
+    return Components(
+        quality_lb=quality,
+        reliability_lb=reliability_lb(m.delivered, counted_failures(m)),
+        dispute_ub=dispute_ub(m.upheld_disputes, m.settled_jobs),
+        speed=speed_term(m.delivered, m.p90_ms),
+        value=value,
+    )
+
+
+def price_stroops(agent: Agent) -> int | None:
+    """The agent's price as integer stroops; None when the ledger could not hold it (never coerced)."""
+    try:
+        return money.to_stroops(agent.price)
+    except money.MoneyError:
+        return None
+
+
+def _bps(rate: float) -> int:
+    return round(rate * 10_000)
+
+
+def metrics_record(m: AgentMetrics | None, c: Components, *, verdict: Verdict, quality_known: bool = True) -> Metrics:
+    """The candidate's measured record: the raw counts, then each term in bps (display copies)."""
+    delivered = m.delivered if m is not None else 0
+    failed = counted_failures(m) if m is not None else 0
+    counted = delivered + failed
+    return Metrics(
+        dispatches=m.dispatches if m is not None else 0,
+        delivered=delivered,
+        counted_failures=failed,
+        delivered_bps=delivered * 10_000 // counted if counted else None,
+        p90_ms=m.p90_ms if m is not None else None,
+        upheld_disputes=m.upheld_disputes if m is not None else 0,
+        settled_jobs=m.settled_jobs if m is not None else 0,
+        settled_stroops=m.settled_stroops if m is not None else 0,
+        dispute_ub_bps=_bps(c.dispute_ub),
+        quality_lb_bps=_bps(c.quality_lb) if quality_known else None,
+        reliability_lb_bps=_bps(c.reliability_lb),
+        speed_bps=_bps(c.speed),
+        value_bps=_bps(c.value),
+        verdict=verdict,
+    )
 
 
 # ── The candidate record (CANON §4 `selection_records.candidates`) ──────────
