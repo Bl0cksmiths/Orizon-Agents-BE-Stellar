@@ -208,6 +208,20 @@ def fresh_admission():
     admission.reset_all()
 
 
+@pytest.fixture(autouse=True)
+def fresh_selection():
+    """Every test starts with no cached quality verdict and no coverage reading (S2-13).
+
+    Both are module-global, so a verdict one test's read cached would otherwise
+    stand in for the next test's degraded read.
+    """
+    from app.services import selection
+
+    selection.reset()
+    yield
+    selection.reset()
+
+
 @pytest.fixture
 def pre_pipeline_routing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Routing policy as it stood before the agent-pipelines work.
