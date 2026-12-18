@@ -94,10 +94,17 @@ class ProbeView(BaseModel):
 
 
 class CanaryView(BaseModel):
-    """Week 1 ships the counters only; S2-11 adds the per-day and per-plan caps (D-17)."""
+    """The canary counters and the caps they are held to (S2-11, D-17).
+
+    `steps_today` counts the steps taken on `day` (UTC); a step on a later day
+    starts the count again. The caps are this deployment's settings, so the
+    status read proves the configuration the gate enforces.
+    """
 
     steps_today: int
     day: date | None
+    per_day: int
+    per_plan: int
 
 
 class AdmissionView(BaseModel):
@@ -291,7 +298,12 @@ async def _read_status(agent_id: str) -> AdmissionView:
         last_probe_ok=row.last_probe_ok,
         reasons=list(row.reasons),
         probes=[ProbeView(id=p.id, at=p.at, ok=p.ok, transport=p.transport, checks=p.checks) for p in probes],
-        canary=CanaryView(steps_today=row.canary_steps_today, day=row.canary_day),
+        canary=CanaryView(
+            steps_today=row.canary_steps_today,
+            day=row.canary_day,
+            per_day=settings.canary_steps_per_day,
+            per_plan=settings.canary_steps_per_plan,
+        ),
     )
 
 
