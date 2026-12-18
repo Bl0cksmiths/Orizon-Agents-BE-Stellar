@@ -420,8 +420,9 @@ across a demotion.
   an operator-key re-probe (S11-G) or turning the flag off.
 - **The deliverable gap.** The output rule's `delivers_work` and
   `reputation_svc._carries_checkable_work` are two predicates and may drift.
-  They are not merged here. A reply the rule refuses is never rated, so the gap
-  has no billing effect today.
+  They are not merged here. A refused reply is a failed step, rated 20 before
+  the predicate is read, and every reply the rule passes also passes
+  `_carries_checkable_work`, so the gap changes no rating today.
 
 ## Selection
 
