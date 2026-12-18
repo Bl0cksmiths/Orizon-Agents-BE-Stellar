@@ -62,6 +62,9 @@ def externals(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Two bound external agents, one in canary and one admitted, with admission on."""
     monkeypatch.setattr(settings, "admission_enabled", True)
     monkeypatch.setattr(settings, "database_url", "")
+    # The read's lazy re-probe is tests/test_reprobe.py's subject; here it
+    # would start probes of the seeded rows, which never had one.
+    monkeypatch.setattr(admission, "refresh_due", lambda rows, now=None: [])
     saved = dict(state.agents)
     state.agents.clear()
     seed_registry()
