@@ -168,6 +168,27 @@ def test_a_bind_of_a_recently_demoted_agent_swallows_the_refusal(gate, monkeypat
     assert _row().state == "demoted"
 
 
+@pytest.mark.parametrize("trigger", ["owner", "bind"])
+def test_unbind_and_rebind_do_not_skip_the_wait(gate, monkeypatch, trigger):
+    # The hooks keep last_demoted_at (ADR 0018, S2-10): a demoted owner who
+    # unbinds and rebinds is `bound` again, and still waits out the 24 h.
+    script = Script(monkeypatch, ok=True)
+    _demoted(time.time() - 3600)
+
+    async def rebind() -> None:
+        await admission.on_unbound(AGENT)
+        await admission.on_bound(AGENT, URL)
+
+    asyncio.run(rebind())
+    assert _row().state == "bound"
+
+    with pytest.raises(DemotedRecently):
+        _probe(trigger)
+
+    assert script.calls == 0
+    assert _row().state == "bound"
+
+
 def test_the_wait_helper(gate):
     now = 1_800_000_000.0
     demoted = AdmissionRecord(agent_id=AGENT, state="demoted", since=now - 3600, last_demoted_at=now - 3600)
