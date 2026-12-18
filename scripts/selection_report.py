@@ -5,7 +5,7 @@
 
 Reads the registry the API lists (`/api/agents`) and the reputation batch it
 serves (`/api/stellar/reputation`), reads the agents' `agent_metrics` rows,
-and scores them into each role's shortlist exactly as a decompose would:
+and scores them into each role's shortlist with the decompose's own code:
 rank, score, lower bound, every signal, and why each excluded agent is out.
 
 Read-only by construction. The metrics are one bare SELECT on a connection of
@@ -17,9 +17,12 @@ Loud, never empty: a database that cannot be reached, or one with no
 `agent_metrics` table, exits 2 — a shortlist scored on no metrics would read as
 real evidence. `--no-metrics` scores on the priors, and says so.
 
-What it cannot see offline, it says it did not evaluate: endpoint
-reachability, and admission rows (an external is `routing_off` while this
-machine's PLANNER_ROUTE_EXTERNAL is off, as it ships). The floor is the API's.
+A decompose scores `registry.routable`. Offline, the report can apply two of
+its filters, listed (not delisted) and bound (or built-in), and it prints the
+rest as not evaluated: endpoint reachability, the worker policy (simulated or
+Claude-only built-ins) and admission rows. An external is `routing_off` while
+this machine's PLANNER_ROUTE_EXTERNAL is off, as it ships. The floor is the
+API's. A superseded read does not cross the API, so it scores as stale here.
 
 The DSN defaults to DATABASE_URL.
 """
@@ -43,7 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.config import settings  # noqa: E402  (after the sys.path bootstrap above)
 from app.schemas import Agent  # noqa: E402
-from app.services import reputation_svc, selection  # noqa: E402
+from app.services import platform_treasury, reputation_svc, selection  # noqa: E402
 from app.services.agent_metrics import AgentMetrics, _metrics_from  # noqa: E402
 
 USER_AGENT = "orizon-selection-report/1.0"
@@ -86,6 +89,7 @@ class Built:
     lists: dict[str, selection.RoleShortlist]
     floor_bps: int
     agents: int
+    candidates: int
     metrics_rows: int | None  # None: not read
     computed_at: float
 
@@ -99,6 +103,9 @@ def build(
 ) -> Built:
     """Score the listed agents into every role's shortlist, under the API's floor."""
     agents = [Agent.model_validate(a) for a in agents_json]
+    # The halves of `registry.routable` that can be read off the listing: not
+    # delisted (`status` offline is `set_active(false)`), and built-in or bound.
+    candidates = [a for a in agents if a.status != "offline" and (platform_treasury.is_built_in(a.id) or a.bound)]
     reps = {agent_id: reputation_svc.RepInfo.model_validate(info) for agent_id, info in batch["reputations"].items()}
     floor = int(batch["floor_bps"])
     # The deployment's floor, not this machine's: the shortlist is the API's.
@@ -106,21 +113,22 @@ def build(
     settings.reputation_floor_bps = floor
     try:
         inputs = selection.SelectionInputs(metrics=dict(rows or {}), admission=None)
-        lists = selection.shortlists(agents, reps, inputs, now=now)
+        lists = selection.shortlists(candidates, reps, inputs, now=now)
     finally:
         settings.reputation_floor_bps = saved
-    return Built(lists, floor, len(agents), None if rows is None else len(rows), now)
+    return Built(lists, floor, len(agents), len(candidates), None if rows is None else len(rows), now)
 
 
 def render(built: Built) -> str:
     lines = [
-        f"selection report: {built.agents} listed agents, floor_bps={built.floor_bps}",
+        f"selection report: {built.agents} listed agents, {built.candidates} listed and bound, "
+        f"floor_bps={built.floor_bps}",
         f"settings: planner_route_external={settings.planner_route_external} "
         f"admission_enabled={settings.admission_enabled} exploration_slots={settings.exploration_slots} "
         f"owner_share_cap={settings.owner_share_cap}",
         "metrics: " + (NO_METRICS if built.metrics_rows is None else f"{built.metrics_rows} rows"),
         "reachability: not evaluated offline",
-        "admission: not read offline" if settings.admission_enabled else "admission: off",
+        "not evaluated offline: reachability, worker policy, admission",
     ]
     for role, sl in built.lists.items():
         lines.append(f"{role}: {len(sl.shortlisted)} shortlisted, {len(sl.excluded)} excluded")
@@ -143,6 +151,7 @@ def records(built: Built) -> dict[str, Any]:
         "computed_at": built.computed_at,
         "floor_bps": built.floor_bps,
         "agents": built.agents,
+        "candidates": built.candidates,
         "metrics": NO_METRICS if built.metrics_rows is None else built.metrics_rows,
         "reachability": "not evaluated offline",
         "roles": {
