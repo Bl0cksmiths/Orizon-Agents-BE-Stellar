@@ -1,8 +1,8 @@
 # ADR 0018 — Admission, canary, metrics and selection
 
-- **Status:** Accepted in part, 2026-12-18. This record grows over Sprint 2
-  Week 1: S2-10 writes "Admission gate", and S2-12, S2-11 and S2-13 each fill
-  their own section in their own PR.
+- **Status:** Accepted, 2026-12-19. This record grew over Sprint 2 Week 1:
+  S2-10 wrote "Admission gate", and S2-12, S2-11 and S2-13 each filled their
+  own section in their own PR.
 - **Deciders:** Danielle (lead). Owner decisions of 18 Dec 2026: OD-B1, OD-B2,
   OD-B8, OD-B9, OD-B10, OD-B11, OD-B12, OD-B13 and the S2-10 hardening row.
 - **Builds on** ADR 0003 (endpoint binding and its SSRF policy), ADR 0004
@@ -428,4 +428,111 @@ across a demotion.
 
 ## Selection
 
-(filled by S2-13)
+### Context
+
+The floor says whether an agent may be routed to. It says nothing about which
+of the agents that clear it to prefer. Every ranking site ranked by smoothed
+reputation alone, so an agent's delivery record, its disputes, its speed and
+its price never counted. S2-12 now stores per-agent metrics. S2-23's planner
+and S2-24's router need one score and one shortlist per role to choose from.
+Week 1 builds both and changes the ranking only: which agents a plan may use
+is unchanged.
+
+### Decision
+
+**The score** (`app/services/selection.py`), in bps, over five terms:
+
+| term | weight | source |
+|---|---|---|
+| quality | 0.40 | the reputation lower bound (`lower_bound_bps`) |
+| reliability | 0.25 | Wilson lower bound of delivered over counted dispatches, prior (3, 1) |
+| disputes | 0.15 | 1 − Wilson upper bound of upheld disputes over settled jobs, prior (0.5, 9.5) |
+| speed | 0.10 | p90 against a 100 s reference, shrunk to 0 by `delivered/(delivered+4)` |
+| value | 0.10 | `min(1, (role_min + 100k) / (price + 100k))`, stroops |
+
+The Wilson bounds use `reputation_svc.WILSON_Z` (1.0), so both bounds in the
+score are equally conservative. Counted dispatches use S2-11's
+`COUNTED_FAILURES`, so demotion and selection count the same failures. An
+agent with no metrics row scores on the priors (5,768 bps for a cold start).
+The value term's `role_min` is the cheapest price among the role's candidates
+that pass every gate, the floor included. A cheap agent below the floor, or
+one the decompose never sees, cannot lower anyone else's value. Value is
+capped at 1, so being cheaper than the cheapest earns nothing more.
+
+**Roles.** The 12 roles of S2-23 (`app/agents/roles.py`), plus `general` for
+an agent whose skills match none. A built-in agent has exactly one role. An
+external agent takes every role its declared skills match. A skill
+longer than 32 characters (never a registry Symbol) is ignored.
+
+**Gates**, in order; the first that holds is the candidate's exclusion:
+`routing_off` (external while `PLANNER_ROUTE_EXTERNAL` is off), `unpriced`,
+`not_admitted`, `demoted`, `canary_cap` (no canary slot left today, UTC, from
+the decompose's admission read), `unreachable`, `evidence_unavailable`,
+`below_floor`. An excluded candidate is still scored, so the report can show
+what it would have scored.
+
+**The shortlist**, per role: the eligible candidates ranked by
+`(-score, -smoothed, id)`, at most `SHORTLIST_N` (6). No owner holds more than
+`OWNER_SHARE_CAP` (0.34) of the places, rounded down and at least one; the
+built-ins share the treasury as owner. `EXPLORATION_SLOTS` (1) further places
+go to canary agents with fewer than `DEMOTE_MIN_DISPATCHES` counted
+dispatches, chosen by a hash of role, agent and UTC day, so they rotate daily
+and never depend on registry order. The rest are `owner_cap` or
+`not_shortlisted`. The same inputs on the same day give the same lists.
+
+**Evidence when the reputation read fails (OD-B5, amended).** Only the last
+quality verdict is cached: the lower bound and the smoothed score, for 24 h,
+at most 2,048 agents, filled in id order. A candidate is never cached, so
+admission and eligibility are judged again every time. The cache is written
+from fresh or stale reads only, and used only for a degraded read. A
+superseded read is neither scored nor cached, and is checked before the
+stale flag (it is always stale). A landed rating evicts the agent's verdict
+(`reputation_svc.on_change`, registered once at import). With no cached
+verdict, an external fails closed (`evidence_unavailable`) and a built-in
+takes the prior, so an RPC blip does not empty every plan.
+
+**Ranking.** All five orchestrator sites rank by `_backstop_rank`, now
+`(-score, -smoothed, id)`: the prompt cap, both starvation backstops, the kit
+floor substitute and the fallback agent. Each decompose computes one score
+book (`_select`) and passes it to every site. The book comes from one bounded
+metrics read (2 s) started beside the reputation and admission reads. The
+admission rows are waited on for no longer than that; a later answer counts
+as a failed read for selection, while the canary cap still waits for it in
+full. A store that fails or is slow means the plan ranks on the priors. It is
+never refused. In a registry with no evidence every score ties, and the order
+is the old one.
+
+**Upkeep and coverage.** After its read, a decompose asks S2-12 to refresh,
+in the background, any row that is missing, never derived or a day old. It
+then records coverage in memory. `/readiness` reports the coverage under
+`selection` from memory, as counts with no agent ids: routable, with
+metrics, ranked, roles shortlisted and exclusions by reason. Nothing runs on
+a timer.
+
+**The report.** `scripts/selection_report.py --api URL` prints every role's
+shortlist for a deployment, under the API's floor. Its metrics come from one
+bare SELECT on its own read-only connection. It never builds the app's store,
+so it runs no DDL and writes nothing. A database fault, or no
+`agent_metrics` table, exits 2. Reachability and admission are reported as
+not evaluated offline.
+
+**Listing.** Selection never deletes, delists, resets or rewrites a
+registered agent. `tests/test_selection_listing_neutral.py` holds
+`GET /api/agents` unchanged across scoring, shortlisting and a decompose.
+
+### Consequences
+
+- **Ranking only, this week.** The shortlists are computed and reported but
+  not yet routed on. The offered set is still the floor's. S2-23 and S2-24
+  consume `shortlists(registry.routable, reps)`.
+- **The floor and the score can disagree on a degraded read.** The floor
+  still judges a degraded read on the prior, while the score uses the cached
+  verdict. A degraded external with no cached verdict has no score and ranks
+  as 0. Ties fall to the degraded smoothed value. This needs the owner's
+  review before S2-24 routes on shortlists.
+- **Speed is one reference for every role.** A slow role, such as a build,
+  is held to the same 100 s as a fast one. The term is 0.10 of the score and
+  shrinks to 0 without evidence.
+- **Value across roles.** An external agent in several roles gets its best
+  score across them in the book (`book`). A cheap agent can therefore rank
+  well at a site that does not care which role it fills.
