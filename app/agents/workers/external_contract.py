@@ -441,7 +441,8 @@ def parse_operator_output(raw: object) -> dict[str, Any]:
 #
 # Run by the worker after `parse_operator_output`, inside the same refusal
 # path, so each failure is an `invalid_response` step failure naming its rule
-# as `inner_rule`: skipped, unbilled, unrated, never a run failure.
+# as `inner_rule`: skipped and unbilled like any failed step, never a run
+# failure.
 
 _Summary = Annotated[StrictStr, Field(min_length=1, max_length=MAX_SUMMARY_CHARS)]
 _Note = Annotated[StrictStr, Field(max_length=MAX_NOTE_CHARS)]
@@ -526,7 +527,7 @@ def delivers_work(output: dict[str, Any]) -> bool:
 
 
 def check_deliverable(output: dict[str, Any]) -> None:
-    """Refuse a paid step's parsed output that delivers no work (OD-B3): unbilled, unrated, failed."""
+    """Refuse a paid step's parsed output that delivers no work (OD-B3): a failed step, unbilled."""
     if not delivers_work(output):
         raise ExternalOutputError(
             "no_deliverable",
