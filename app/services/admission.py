@@ -1632,22 +1632,28 @@ class ProbeCooldown(Exception):
 
 
 class DemotedRecently(Exception):
-    """A demoted agent probed sooner than DEMOTION_COOLDOWN_SECONDS after its demotion (S2-11)."""
+    """An agent probed sooner than DEMOTION_COOLDOWN_SECONDS after its last demotion (S2-11)."""
 
     def __init__(self, retry_after: float) -> None:
         super().__init__("demoted_recently")
         self.retry_after = max(1, math.ceil(retry_after))
 
 
-# A demoted agent's wait before any probe but the operator's (CANON §7). A
-# failed re-probe moves probing -> demoted, which re-stamps last_demoted_at
-# (the CAS), so the wait restarts (owner ruling).
+# A demoted agent's wait before any probe but the operator's (CANON §7),
+# rebound or not. A failed re-probe moves probing -> demoted, which re-stamps
+# last_demoted_at (the CAS), so the wait restarts (owner ruling).
 DEMOTION_COOLDOWN_SECONDS = 86_400.0
 
 
 def demotion_wait(record: AdmissionRecord | None, now: float) -> float:
-    """Seconds until a demoted agent may be probed again; 0 for any other row, or none. Pure."""
-    if record is None or record.state != "demoted" or record.last_demoted_at is None:
+    """Seconds until an agent demoted under 24 h ago may be probed again; 0 when it may now. Pure.
+
+    Keyed on `last_demoted_at`, not on the state: an unbind and a rebind take
+    a demoted row to `registered` and then `bound` but keep the stamp, and
+    must not skip the wait. A `canary` or `admitted` row is exempt: it has
+    already been re-admitted, and its daily re-probe must run.
+    """
+    if record is None or record.state in ROUTABLE_STATES or record.last_demoted_at is None:
         return 0.0
     return max(0.0, DEMOTION_COOLDOWN_SECONDS - (now - record.last_demoted_at))
 
