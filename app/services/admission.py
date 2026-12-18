@@ -886,6 +886,57 @@ async def evaluate_demotion(agent_id: str, *, now: float | None = None) -> bool:
     return await _move(record, "demoted", _reason("fail_rate", detail, at), at)
 
 
+# ── promotion after settled jobs (S2-11) ────────────────────────
+#
+# CANON §7: canary → admitted after 3 settled jobs and no upheld dispute.
+# Applied (S11-C, S11-F, R-11; ADR 0018): escrow v2 jobs count at `charged`,
+# with no hold for the 24 h dispute window, so the Week 2 merit run can happen
+# on v2; a dispute upheld after a promotion does not undo it (the fail-rate
+# rule and S2-13's dispute bound still act). Jobs count from the later of
+# entering canary and the last upheld dispute, paid by anyone but the owner and
+# the team register. v3 jobs join when S2-30/S2-33 add their settled read.
+PROMOTE_AFTER_SETTLED_JOBS = 3
+
+
+async def evaluate_promotion(agent_id: str, *, now: float | None = None) -> bool:
+    """Promote a canary agent with PROMOTE_AFTER_SETTLED_JOBS clean paid jobs to `admitted`.
+
+    True when this call promoted it. Free for an agent the loaded mirror
+    already shows outside canary (every built-in, every refresh of an agent
+    nobody admitted), and a no-op while ADMISSION_ENABLED is off. Records the
+    count on the row only when it moved. Raises what the stores raise; the
+    refresh callback catches it.
+    """
+    if not settings.admission_enabled:
+        return False
+    if mirror_loaded() and state_of(agent_id) != "canary":
+        return False
+    record = await get_admission_store().get(agent_id)
+    if record is None or record.state != "canary":
+        return False
+    settled = await agent_metrics.promotion_jobs(agent_id, since=record.since)
+    if settled is None:
+        logger.info("admission: agent_id=%s not promoted — no registry owner to rule out self-pay", agent_id)
+        return False
+    at = time.time() if now is None else now
+    if settled.jobs != record.settled_jobs:
+        await get_admission_store().set_settled_jobs(agent_id, settled.jobs, now=at)
+    if settled.jobs < PROMOTE_AFTER_SETTLED_JOBS:
+        return False
+    detail = f"Settled {settled.jobs} paid jobs with no upheld dispute since."
+    return await _move(record, "admitted", _reason("settled_3", detail, at), at)
+
+
+async def _on_refreshed(metrics: agent_metrics.AgentMetrics) -> None:
+    """S2-12's refresh callback: a refreshed canary agent may have earned its promotion. Never raises."""
+    if not _callbacks_open:
+        return
+    try:
+        await evaluate_promotion(metrics.agent_id)
+    except Exception as exc:
+        logger.warning("admission: promotion check failed agent_id=%s error=%s", metrics.agent_id, type(exc).__name__)
+
+
 # Whether the metrics callbacks may act. Opened by `register_callbacks` from
 # the lifespan, closed by `stop()` at the top of the shutdown: the admission
 # store is closed BEFORE the outcome writer's last drain, so a batch landing
@@ -906,10 +957,11 @@ async def _on_recorded(agent_ids: frozenset[str]) -> None:
 
 
 def register_callbacks() -> None:
-    """Hook demotion onto S2-12's metrics writer. From the lifespan (and tests), never at import; idempotent."""
+    """Hook demotion and promotion onto S2-12's metrics. From the lifespan (and tests), never at import; idempotent."""
     global _callbacks_open
     _callbacks_open = True
     agent_metrics.on_recorded(_on_recorded)
+    agent_metrics.on_refreshed(_on_refreshed)
 
 
 # ── the bind and unbind hooks ───────────────────────────────────
