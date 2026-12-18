@@ -84,3 +84,17 @@ def test_shutdown_releases_the_metrics_store(node: QuietNode, monkeypatch: pytes
         store = agent_metrics.get_metrics_store()
 
     assert agent_metrics.get_metrics_store() is not store  # closed and forgotten: the next use re-reads the setting
+
+
+def test_the_lifespan_registers_probe_results_with_the_selection_metrics(node: QuietNode) -> None:
+    """S2-10's probe calls its listeners with (agent_id, ok, at); a passing probe
+    is how an admitted agent is first seen. Registered by the lifespan, not at
+    import, and once however many times the app starts."""
+    from app.services import admission
+
+    assert agent_metrics.note_seen not in admission._listeners  # importing the app registers nothing
+
+    with TestClient(app):
+        pass
+    with TestClient(app):
+        assert admission._listeners.count(agent_metrics.note_seen) == 1
