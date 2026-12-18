@@ -418,3 +418,24 @@ def test_a_late_admission_read_scores_fail_closed_and_still_reaches_the_canary_c
 
     assert [i.admission for i in seen] == [None]
     assert (cancelled, rows) == (False, {})
+
+
+def test_a_failed_metrics_read_asks_for_no_upkeep(seeded: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A store that is down is not a store with no rows: rebuilding every routable
+    agent's row against it would only hammer it, and wake it, for nothing."""
+
+    def down() -> Any:
+        raise RuntimeError("the metrics store is down")
+
+    asked: list[list[str]] = []
+    monkeypatch.setattr(agent_metrics, "get_metrics_store", down)
+    monkeypatch.setattr(agent_metrics, "request_refresh", lambda ids: asked.append(list(ids)))
+    _fake_reps(monkeypatch, _clearing())
+    monkeypatch.setattr(orchestrator_svc.orchestrator_agent, "arun", _plan_naming("agt_11c0"))
+
+    resp = asyncio.run(orchestrator_svc.decompose(FREE_FORM_INTENT))
+
+    assert [s.agent_id for s in resp.steps] == ["agt_11c0"]
+    assert asked == []
+    got = selection.coverage()
+    assert got is not None and got.with_metrics == 0
