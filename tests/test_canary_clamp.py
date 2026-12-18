@@ -294,3 +294,25 @@ def test_the_claude_planner_caps_a_canary_agent(externals, claude_on, fake_claud
     resp = asyncio.run(orchestrator_svc.decompose(INTENT))
 
     assert [s.agent_id for s in resp.steps] == [CANARY, ADMITTED]
+
+
+def test_a_failed_read_is_none_and_logged(externals, monkeypatch, caplog):
+    class _Down:
+        async def get_many(self, agent_ids: Any) -> Any:
+            raise admission.StoreUnavailable(admission.STORE_NAME, OSError("down"))
+
+    monkeypatch.setattr(admission, "get_admission_store", lambda: _Down())
+
+    with caplog.at_level(logging.WARNING, logger="app.services.admission"):
+        assert asyncio.run(admission.plan_states([CANARY])) is None
+
+    assert "decompose read failed (StoreUnavailable)" in caplog.text
+
+
+def test_states_for_nothing_reads_nothing(externals, monkeypatch):
+    def no_store() -> Any:
+        raise AssertionError("nothing to read")
+
+    monkeypatch.setattr(admission, "get_admission_store", no_store)
+
+    assert asyncio.run(admission.states_for([])) == {}
