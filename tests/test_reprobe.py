@@ -205,7 +205,7 @@ def test_the_route_answers_409_with_retry_after_and_keeps_the_nonce(client, herm
     assert 22 * 3600 < int(refused.headers["Retry-After"]) <= 23 * 3600 + 1
 
     # Past the wait, the same signed challenge still works: the 409 did not spend it.
-    asyncio.run(admission.get_admission_store().transition(AGENT, "demoted", "demoted", now=time.time() - 2 * DAY))
+    monkeypatch.setattr(admission, "DEMOTION_COOLDOWN_SECONDS", 0.0)
     calls: list[str] = []
 
     async def probed(agent_id: str, *, trigger: str, transport: Any = None) -> Any:
