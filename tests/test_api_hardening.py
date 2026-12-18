@@ -148,6 +148,8 @@ def test_readiness_ready_without_signing_key(client, monkeypatch):
             "idle_pause_seconds": 600.0,
             "pausing_cells": ["adoption", "overview"],
         },
+        # The admission gate is off in the hermetic suite (S2-10): nothing counted.
+        "admission": {"enabled": False, "states": {}, "probes_last_hour": 0},
         # From memory, never a database read: off as it ships.
         "ingest": _INGEST_OFF,
         # No Claude or jev key in the hermetic suite (app/llm/testing.py).
@@ -195,6 +197,8 @@ def test_readiness_reports_a_floor_that_locks_newcomers_out_and_stays_ready(clie
             "idle_pause_seconds": 600.0,
             "pausing_cells": ["adoption", "overview"],
         },
+        # The admission gate is off in the hermetic suite (S2-10): nothing counted.
+        "admission": {"enabled": False, "states": {}, "probes_last_hour": 0},
         # From memory, never a database read: off as it ships.
         "ingest": _INGEST_OFF,
         # No Claude or jev key in the hermetic suite (app/llm/testing.py).

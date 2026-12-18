@@ -31,6 +31,8 @@ from app.services.endpoint_policy import EndpointPolicyError
 SECRET = "s3cr3t-probe-token"
 BOUND = f"https://agent.example/run?token={SECRET}"
 PUBLIC_V4 = "93.184.216.34"
+# What an agent answers a GET with (the operator guide, and reference agent v1).
+HEALTH = {"ok": True, "endpoint_url": BOUND, "network": "testnet"}
 
 
 def _pin_to(monkeypatch: pytest.MonkeyPatch, *addresses: str) -> list[str]:
@@ -76,7 +78,7 @@ def _assert_coarse(result: readiness.ProbeResult) -> None:
 
 def test_probe_fetches_the_bound_url_through_the_pinned_address(monkeypatch):
     asked = _pin_to(monkeypatch, PUBLIC_V4)
-    seen = _respond_with(monkeypatch, lambda _r: httpx.Response(200, text="ignored body"))
+    seen = _respond_with(monkeypatch, lambda _r: httpx.Response(200, json=HEALTH))
 
     result = _probe()
 
@@ -132,7 +134,7 @@ def test_the_probe_logs_nothing_that_names_the_endpoint(monkeypatch, caplog):
     query-string credential into our log."""
     caplog.set_level(logging.DEBUG)
     _pin_to(monkeypatch, PUBLIC_V4)
-    _respond_with(monkeypatch, lambda _r: httpx.Response(200))
+    _respond_with(monkeypatch, lambda _r: httpx.Response(200, json=HEALTH))
 
     assert _probe().outcome == "ok"
     assert SECRET not in caplog.text
@@ -170,12 +172,88 @@ def test_a_redirect_is_reported_not_followed(monkeypatch):
     assert len(seen) == 1
 
 
-@pytest.mark.parametrize("code", [201, 204, 299])
-def test_any_2xx_is_ok(monkeypatch, code):
+# --- a 2xx must be an agent's health answer (F-033) ----------------------------
+
+
+@pytest.mark.parametrize("code", [200, 201, 299])
+@pytest.mark.parametrize("body", [HEALTH, {"ok": True}, {"ok": True, "endpoint_url": None, "extra": [1, 2]}])
+def test_2xx_with_health_json_is_ok(monkeypatch, code, body):
     _pin_to(monkeypatch, PUBLIC_V4)
-    _respond_with(monkeypatch, lambda _r: httpx.Response(code))
+    _respond_with(monkeypatch, lambda _r: httpx.Response(code, json=body))
 
     assert _probe() == readiness.ProbeResult("ok", status_code=code)
+
+
+def test_2xx_html_is_not_an_agent(monkeypatch):
+    # F-033: a parked domain answers 200 with a web page, and used to read "reachable".
+    _pin_to(monkeypatch, PUBLIC_V4)
+    _respond_with(
+        monkeypatch,
+        lambda _r: httpx.Response(
+            200, text="<html>This domain is for sale</html>", headers={"content-type": "text/html"}
+        ),
+    )
+
+    result = _probe()
+
+    assert result == readiness.ProbeResult("not_an_agent", status_code=200)
+    _assert_coarse(result)
+
+
+@pytest.mark.parametrize(
+    "body", [b"", b"{}", b'{"ok": false}', b'{"ok": "true"}', b'{"status": "ok"}', b"[true]", b'"ok"']
+)
+def test_2xx_json_without_ok_true_is_not_an_agent(monkeypatch, body):
+    _pin_to(monkeypatch, PUBLIC_V4)
+    _respond_with(monkeypatch, lambda _r: httpx.Response(200, content=body))
+
+    assert _probe() == readiness.ProbeResult("not_an_agent", status_code=200)
+
+
+def test_health_over_16k_is_not_an_agent(monkeypatch):
+    padded = {"ok": True, "pad": "x" * readiness.HEALTH_MAX_BYTES}
+    _pin_to(monkeypatch, PUBLIC_V4)
+    _respond_with(monkeypatch, lambda _r: httpx.Response(200, json=padded))
+
+    assert readiness.HEALTH_MAX_BYTES == 16_384
+    assert _probe() == readiness.ProbeResult("not_an_agent", status_code=200)
+
+
+def test_a_compressed_health_answer_is_not_an_agent(monkeypatch):
+    class _Gzipped(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"\x1f\x8b"
+
+    _pin_to(monkeypatch, PUBLIC_V4)
+    _respond_with(monkeypatch, lambda _r: httpx.Response(200, headers={"content-encoding": "gzip"}, stream=_Gzipped()))
+
+    assert _probe() == readiness.ProbeResult("not_an_agent", status_code=200)
+
+
+def test_a_streamed_health_answer_is_read_and_capped(monkeypatch):
+    class _Chunks(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"ok": '
+            yield b"true}"
+
+    _pin_to(monkeypatch, PUBLIC_V4)
+    _respond_with(monkeypatch, lambda _r: httpx.Response(200, stream=_Chunks()))
+
+    assert _probe() == readiness.ProbeResult("ok", status_code=200)
+
+
+def test_declared_endpoint_mismatch_fails(monkeypatch):
+    # Reference agent v1 defaults ORIZON_ENDPOINT_URL to a loopback address; an
+    # agent that believes it lives elsewhere rejects every signed dispatch.
+    _pin_to(monkeypatch, PUBLIC_V4)
+    _respond_with(
+        monkeypatch, lambda _r: httpx.Response(200, json={"ok": True, "endpoint_url": "http://127.0.0.1:8787/dispatch"})
+    )
+
+    result = _probe()
+
+    assert result == readiness.ProbeResult("endpoint_mismatch", status_code=200)
+    _assert_coarse(result)
 
 
 @pytest.mark.parametrize("code", [301, 403, 404, 405, 500, 502, 530])

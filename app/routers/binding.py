@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field
 from ..config import settings
 from ..schemas import AGENT_ID_PATTERN
 from ..security import ErrorEnvelope
-from ..services import external_binding, operator_readiness
+from ..services import admission, external_binding, operator_readiness
 from ..services.binding_registry import note_bound, note_unbound
 from ..services.binding_store import STORE_NAME, get_binding_store
 from ..services.endpoint_policy import EndpointPolicyError, resolve_and_check, validate_endpoint_url
@@ -412,6 +412,14 @@ async def bind(
     # works off an in-memory set, which would otherwise not know about this
     # agent until the next process start.
     note_bound(agent_id)
+    # The admission row follows the binding (S2-10): created `bound`, or taken
+    # back to `bound` when the endpoint changed from the one a probe proved.
+    # A no-op while ADMISSION_ENABLED is off, and it never raises: the binding
+    # is stored, and an admission outage must not turn that into a 503.
+    await admission.on_bound(agent_id, record.endpoint_url)
+    # And probe it in the background (OD-B9): the bind answers now, the
+    # verdict lands in the agent's admission status. A no-op while off.
+    admission.auto_probe(agent_id)
     replaced = record.previous_endpoint_url is not None
     # The accept path is the one place the full URL is logged — it is now
     # operator-declared configuration, not attacker-controlled text. `replaced`
@@ -514,6 +522,8 @@ async def unbind(
     # reads the store, so a set that says "gone" over a store that says "bound"
     # would look revoked while still delivering work.
     note_unbound(agent_id)
+    # Back to `registered`, keeping `last_demoted_at`. Same guarantees as bind's hook.
+    await admission.on_unbound(agent_id)
     if record is None:
         logger.info("unbind: agent_id=%s owner=%s was_bound=false — already not bound", agent_id, owner)
         return UnbindResponse(agent_id=agent_id, owner=owner, was_bound=False, unbound_at=None)

@@ -305,6 +305,55 @@ class Settings(BaseSettings):
     # runs with no key at all. A malformed value degrades the same way.
     orizon_dispatch_signing_key: str = ""
 
+    # ── Admission gate (S2-10, ADR 0018) ──────────────────────
+    # Off (the default): no probe runs, the admission routes answer 503
+    # `admission_disabled`, bind and unbind touch no admission table, and
+    # nothing reads Postgres for admission at boot. Routing is unaffected
+    # either way this week — PLANNER_ROUTE_EXTERNAL still decides whether any
+    # external agent is planned; S2-24 replaces it with per-agent admission.
+    # Set in the Render dashboard only, never in render.yaml.
+    admission_enabled: bool = False
+
+    @model_validator(mode="after")
+    def _admission_needs_a_dispatch_key(self) -> "Settings":
+        """Refuse the gate without a usable dispatch key. Names the variable, never the value.
+
+        The probe exists to prove an agent answers OUR signed dispatch; with no
+        key every probe would go out unsigned and the gate would admit agents
+        on a test that proved nothing. The probe refuses at run time too
+        (`platform_unsigned`), so a key removed after boot still fails closed.
+
+        The two accepted forms are `dispatch_signing._derive`'s — an S… secret
+        or a 12/24-word mnemonic — so a key this accepts is one the signer can
+        build. Raised inside the model validator so `_load_settings` turns it
+        into a `ConfigurationError` that quotes nothing, and the SDK's own
+        exception is dropped whole (`from None`): its text quotes the seed.
+        """
+        if not self.admission_enabled:
+            return self
+        secret = (self.orizon_dispatch_signing_key or "").strip()
+        if not secret:
+            raise ValueError(
+                "ADMISSION_ENABLED requires ORIZON_DISPATCH_SIGNING_KEY — every admission probe is a signed "
+                "dispatch, and without the key it would be unsigned"
+            )
+        # Lazy for `_report_malformed_stellar_signing_key`'s reason: this module
+        # is imported by everything, and stellar_sdk costs ~250 ms to import.
+        from stellar_sdk import Keypair
+
+        words = secret.split()
+        try:
+            if len(words) >= 12:
+                Keypair.from_mnemonic_phrase(" ".join(words))
+            else:
+                Keypair.from_secret(secret)
+        except Exception:
+            raise ValueError(
+                "ORIZON_DISPATCH_SIGNING_KEY is malformed (value withheld) — it must be an S… secret key or a "
+                "12/24-word mnemonic phrase while ADMISSION_ENABLED is on"
+            ) from None
+        return self
+
     # ── Reputation (Bayesian smoothing + routing floor) ───────
     # The on-chain ReputationLedger stores decayed, value-weighted rating
     # evidence; the backend smooths it with a Bayesian prior so new agents

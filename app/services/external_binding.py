@@ -141,6 +141,14 @@ DISPUTE_MESSAGE_PREFIX = "orizon-dispute:v1"
 DISPUTE_READ_MESSAGE_PREFIX = "orizon-dispute-read:v1"
 DISPUTE_READ_SUBJECT = DISPUTE_READ_MESSAGE_PREFIX
 
+# The domain for the owner's proof that they asked for an admission probe
+# (S2-10), and the SUBJECT that challenge occupies in the shared table, scoped
+# by agent id: one outstanding probe challenge per agent. Its own prefix, so a
+# bind, unbind or dispute signature can never run a probe and a probe
+# signature can never bind, unbind or dispute anything.
+ADMISSION_MESSAGE_PREFIX = "orizon-admission:v1"
+ADMISSION_SUBJECT = ADMISSION_MESSAGE_PREFIX
+
 # Retention budget for outstanding challenges, PER PURPOSE. The three public
 # mint routes share one table but not one allowance, because a shared allowance
 # is a shared weapon: any caller who could fill the table displaced whatever was
@@ -174,7 +182,18 @@ DISPUTE_READ_SUBJECT = DISPUTE_READ_MESSAGE_PREFIX
 # about the number: an entry is two short strings and a float, a few hundred
 # bytes with the dict's overhead, so 600 of them is well under a megabyte on a
 # 512 MB instance — and the bound is still a hard one.
-CHALLENGE_BUDGETS: dict[str, int] = {"bind": 150, "unbind": 150, "dispute": 200, "dispute_read": 100}
+#
+# `admission` (S2-10) is the fifth, and ADDED for the same reason: its key is
+# (agent_id, ADMISSION_SUBJECT), the route mints only for an agent the chain
+# names an owner for, and a probe is rate limited to 6 a minute per client, so
+# 100 is ample. The cap moves to 700.
+CHALLENGE_BUDGETS: dict[str, int] = {
+    "bind": 150,
+    "unbind": 150,
+    "dispute": 200,
+    "dispute_read": 100,
+    "admission": 100,
+}
 
 # Retention cap for outstanding challenges across all four purposes. Matches
 # ramp_store._MAX_RAMPS in spirit, and for the same reason with sharper teeth: the
@@ -397,6 +416,10 @@ def _purpose_of(subject: str) -> str:
     """
     if subject == UNBIND_SUBJECT:
         return "unbind"
+    # Exact equality, and before the bind fallback: an admission subject has no
+    # URL scheme, so it would otherwise be counted against bind's budget.
+    if subject == ADMISSION_SUBJECT:
+        return "admission"
     # Exact equality, and asked BEFORE the dispute prefix. The two prefixes
     # cannot be confused (see DISPUTE_READ_MESSAGE_PREFIX), so the order is not
     # what keeps them apart — it is what keeps the next reader from having to
@@ -830,4 +853,42 @@ def verify_dispute_read_challenge(task_id: str, payer: str, signature_b64: str) 
         payer,
         signature_b64,
         lambda nonce: dispute_read_message(task_id, nonce),
+    )
+
+
+def admission_message(agent_id: str, nonce: str) -> str:
+    """The exact UTF-8 string the agent's owner signs to ask for an admission probe:
+
+        orizon-admission:v1:{agent_id}:{nonce}
+
+    No endpoint: the probe runs against whatever the binding store holds, which
+    the owner already proved at bind time. The agent id pins the proof to one
+    agent and the nonce makes it single use.
+    """
+    return f"{ADMISSION_MESSAGE_PREFIX}:{agent_id}:{nonce}"
+
+
+def issue_admission_challenge(agent_id: str, ttl_seconds: int = CHALLENGE_TTL_SECONDS) -> tuple[str, float]:
+    """Mint and store a challenge the owner signs to run an admission probe of `agent_id`.
+
+    The one issuer again, spending the `admission` budget only. The caller
+    must have read the agent's owner from the chain first, so the table only
+    ever holds keys that could really be proved against.
+    """
+    return issue_challenge(agent_id, ADMISSION_SUBJECT, ttl_seconds)
+
+
+def verify_admission_challenge(agent_id: str, owner: str, signature_b64: str) -> bool:
+    """Verify a base64 ed25519 signature over `admission_message(...)`; consumes the nonce on success only.
+
+    `owner` is the chain's, read by the caller — never the request's. A bind,
+    unbind or dispute signature cannot reach this: different prefix, so
+    different bytes, and a different key in the table, so a different nonce.
+    """
+    return _verify(
+        agent_id,
+        ADMISSION_SUBJECT,
+        owner,
+        signature_b64,
+        lambda nonce: admission_message(agent_id, nonce),
     )
