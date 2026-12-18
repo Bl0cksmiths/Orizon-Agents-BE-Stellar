@@ -385,3 +385,8 @@ def test_the_decompose_read_runs_the_lazy_reprobe(gate, monkeypatch):
 
     assert rows is not None
     assert seen == [rows]
+
+
+def test_nothing_is_started_outside_a_running_loop(gate, scheduled):
+    assert admission.refresh_due({AGENT: _rec("canary")}, now=NOW) == []
+    assert scheduled == []
