@@ -179,6 +179,8 @@ _ROW_COLUMNS = (
 )
 
 _SELECT_ROW_SQL = f"SELECT {_ROW_COLUMNS} FROM agent_admission WHERE agent_id = $1"
+# One decompose's read (S2-11): every row it needs in one round trip.
+_SELECT_ROWS_SQL = f"SELECT {_ROW_COLUMNS} FROM agent_admission WHERE agent_id = ANY($1::text[])"
 
 # Insert-if-absent, then read whatever is there: one round trip, and a second
 # `ensure` racing the first finds the row and writes nothing.
@@ -333,6 +335,10 @@ class AdmissionStore(Protocol):
         """The row for `agent_id`, or None if nothing has ever bound or probed it."""
         ...
 
+    async def get_many(self, agent_ids: Sequence[str]) -> dict[str, AdmissionRecord]:
+        """The rows that exist for `agent_ids`, in one read; an agent with no row is absent."""
+        ...
+
     async def ensure(self, agent_id: str, state: AdmissionState, now: float) -> AdmissionRecord:
         """The row, created in `state` at `now` if there is none. Never changes an existing row."""
         ...
@@ -409,6 +415,9 @@ class InMemoryAdmissionStore:
 
     async def get(self, agent_id: str) -> AdmissionRecord | None:
         return self._rows.get(agent_id)
+
+    async def get_many(self, agent_ids: Sequence[str]) -> dict[str, AdmissionRecord]:
+        return {a: self._rows[a] for a in agent_ids if a in self._rows}
 
     async def ensure(self, agent_id: str, state: AdmissionState, now: float) -> AdmissionRecord:
         existing = self._rows.get(agent_id)
@@ -610,6 +619,14 @@ class PostgresAdmissionStore:
         return None if row is None else self._to_record(row)
 
     @outage_boundary(STORE_NAME)
+    async def get_many(self, agent_ids: Sequence[str]) -> dict[str, AdmissionRecord]:
+        if not agent_ids:
+            return {}
+        pool = await self._ready_pool()
+        rows = await pool.fetch(_SELECT_ROWS_SQL, list(dict.fromkeys(agent_ids)))
+        return {row["agent_id"]: self._to_record(row) for row in rows}
+
+    @outage_boundary(STORE_NAME)
     async def ensure(self, agent_id: str, state: AdmissionState, now: float) -> AdmissionRecord:
         pool = await self._ready_pool()
         row = await pool.fetchrow(_ENSURE_SQL, agent_id, state, now)
@@ -755,6 +772,43 @@ async def take_canary_slot(agent_id: str, *, today: date | None = None) -> Canar
         return "granted"
     record = await store.get(agent_id)
     return "capped" if record is not None and record.state == "canary" else "not_canary"
+
+
+# ── one decompose's admission read (S2-11) ──────────────────────
+#
+# The planner reads the rows of the external agents a plan may use, and of
+# every bound external the mirror shows in canary, admitted or demoted (so the
+# lazy re-probe reaches demoted agents no plan routes to, D8). One SELECT,
+# started beside the reputation read so it adds no latency, and skipped
+# outright when the set is empty — which is every decompose while external
+# routing is off and nobody is admitted. S2-13 reads the same rows (canary
+# capacity, `last_demoted_at`) through `states_for`.
+
+# The mirror states whose agents a decompose reads even when no plan offers them.
+WATCHED_STATES: frozenset[AdmissionState] = frozenset({"canary", "admitted", "demoted"})
+
+
+async def states_for(agent_ids: Sequence[str]) -> dict[str, AdmissionRecord]:
+    """The admission rows of `agent_ids`, in one read. Raises StoreUnavailable."""
+    if not agent_ids:
+        return {}
+    return await get_admission_store().get_many(agent_ids)
+
+
+async def plan_states(agent_ids: Sequence[str]) -> dict[str, AdmissionRecord] | None:
+    """`states_for` for a decompose: never raises, and no I/O at all when there is nothing to read.
+
+    {} while ADMISSION_ENABLED is off or `agent_ids` is empty. None when the
+    read failed, so the caller can fail closed rather than read "no rows" as
+    "no canary agents".
+    """
+    if not settings.admission_enabled or not agent_ids:
+        return {}
+    try:
+        return await states_for(agent_ids)
+    except Exception as exc:
+        logger.warning("admission: decompose read failed (%s) — canary caps applied fail-closed", type(exc).__name__)
+        return None
 
 
 # ── the execute gate (S2-11) ────────────────────────────────────
