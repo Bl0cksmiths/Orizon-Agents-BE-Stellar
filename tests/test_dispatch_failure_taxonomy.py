@@ -153,6 +153,8 @@ CASES: tuple[Case, ...] = (
     Case("not_an_object", _answers([1, 2, 3]), "invalid_response"),
     Case("no_summary", _answers({"artifact": {"title": "x", "files": []}}), "invalid_response"),
     Case("hostile_artifact", _answers({"summary": "done", "artifact": "boom"}), "invalid_response"),
+    # S2-11: a paid step's reply that delivers no work.
+    Case("summary_only", _answers({"summary": "done"}), "invalid_response"),
 )
 
 _IDS = [c.name for c in CASES]
