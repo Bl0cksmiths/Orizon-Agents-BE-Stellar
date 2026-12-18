@@ -48,7 +48,7 @@ from ..schemas import (
 )
 from ..security import redact_secrets
 from ..state import state
-from . import intent_screening, reachability, reputation_svc
+from . import admission, intent_screening, reachability, reputation_svc
 from .binding_registry import is_dispatchable
 from .plan_notices import (
     below_floor_exclusion,
@@ -1698,6 +1698,36 @@ def _understood(spec: Spec | None) -> UnderstoodSpec | None:
         return None
 
 
+def _admission_ids(registry: _RegistrySnapshot) -> list[str]:
+    """The agents one decompose reads admission rows for (S2-11): sorted, and empty when there are none.
+
+    The externals a plan may be offered, and every bound agent the mirror
+    shows in canary, admitted or demoted, so the lazy re-probe reaches a
+    demoted agent no plan routes to (D8). Built-ins have no admission row.
+    """
+    offered = {a.id for a in registry.routable if _is_external(a.id) and plannable(a)}
+    return sorted(offered.union(admission.watched_ids()))
+
+
+def _read_admission(registry: _RegistrySnapshot) -> asyncio.Task[dict[str, admission.AdmissionRecord] | None]:
+    """Start the decompose's admission read, to run beside the reputation read."""
+    return asyncio.create_task(admission.plan_states(_admission_ids(registry)))
+
+
+def _with_canary(shortlist: _Shortlist, rows: dict[str, admission.AdmissionRecord] | None) -> _Shortlist:
+    """`shortlist` with its canary agents marked from the admission read.
+
+    A failed read (None) fails closed: every offered external the mirror does
+    not show admitted is capped as canary. A cap that cannot be checked is
+    applied, never skipped.
+    """
+    if rows is None:
+        canary = frozenset(a for a in shortlist.offered if _is_external(a) and admission.state_of(a) != "admitted")
+    else:
+        canary = frozenset(a for a, row in rows.items() if row.state == "canary")
+    return shortlist._replace(canary=canary & shortlist.offered)
+
+
 async def decompose(intent: str, *, spec: UnderstoodSpec | None = None) -> DecomposeResponse:
     """Plan an intent: a curated kit's fixed pipeline, or a planner's clamped plan.
 
@@ -1730,17 +1760,20 @@ async def _decompose_claude(intent: str, user_spec: UnderstoodSpec | None) -> De
         # Before any paid call, as on the legacy path: no agent, nothing to screen for.
         raise NoRoutableAgentsError(_NO_ROUTABLE_AGENTS)
     reading = asyncio.create_task(reputation_svc.fetch_reps([a.id for a in registry.routable]))
+    admitting = _read_admission(registry)
     try:
         if kit is not None:
             screening = await asyncio.wait_for(intent_screening.screen_kit(intent), settings.decompose_timeout_seconds)
             pipeline = _PipelineFacts(screening=screening, plan_stage=f"Curated demo plan: {kit.brand.name}")
             return await _build_kit_plan(intent, kit, await reading, registry, pipeline)
         return await asyncio.wait_for(
-            _screen_and_plan(intent, user_spec, registry, reading), timeout=settings.decompose_timeout_seconds
+            _screen_and_plan(intent, user_spec, registry, reading, admitting),
+            timeout=settings.decompose_timeout_seconds,
         )
     finally:
-        if not reading.done():
-            reading.cancel()
+        for task in (reading, admitting):
+            if not task.done():
+                task.cancel()
 
 
 async def _screen_and_plan(
@@ -1748,6 +1781,7 @@ async def _screen_and_plan(
     user_spec: UnderstoodSpec | None,
     registry: _RegistrySnapshot,
     reading: asyncio.Task[dict[str, reputation_svc.RepInfo]],
+    admitting: asyncio.Task[dict[str, admission.AdmissionRecord] | None],
 ) -> DecomposeResponse:
     """The free-form half, inside the planning gate: every call in it is a paid model call."""
     async with _decompose_gate().slot(max(0, settings.decompose_max_queued)):
@@ -1760,6 +1794,7 @@ async def _screen_and_plan(
         shortlist = _routable_registry(reps, registry)
         if not shortlist.offered:
             raise NoRoutableAgentsError(_NO_ROUTABLE_AGENTS)
+        shortlist = _with_canary(shortlist, await admitting)
         request: str | Spec = screening.spec if screening.spec is not None else intent
         try:
             result = await draft_plan(request, tier=tier, agents_block=shortlist.block)
@@ -1814,6 +1849,20 @@ async def _decompose_legacy(intent: str) -> DecomposeResponse:
     # to that has no fresh health verdict (D-084). It never delays this plan;
     # it is what lets the next one leave a dead endpoint out.
     reachability.refresh_stale([a.id for a in registry.routable if a.source == "onchain"])
+    admitting = _read_admission(registry)
+    try:
+        return await _plan_legacy(intent, registry, admitting)
+    finally:
+        if not admitting.done():
+            admitting.cancel()
+
+
+async def _plan_legacy(
+    intent: str,
+    registry: _RegistrySnapshot,
+    admitting: asyncio.Task[dict[str, admission.AdmissionRecord] | None],
+) -> DecomposeResponse:
+    """The legacy planner after the snapshot, with the admission read running beside the reputation read."""
     reps = await reputation_svc.fetch_reps([a.id for a in registry.routable])
 
     # ── Demo-kit short circuit ─────────────────────────────────────────────
@@ -1831,6 +1880,7 @@ async def _decompose_legacy(intent: str) -> DecomposeResponse:
         # block can only produce steps the clamp discards, so the LLM call would
         # be paid for, hold a planning slot, and change nothing.
         raise NoRoutableAgentsError(_NO_ROUTABLE_AGENTS)
+    shortlist = _with_canary(shortlist, await admitting)
     prompt = build_planning_prompt(shortlist.block, intent)
 
     async def _bounded_plan() -> Any:
