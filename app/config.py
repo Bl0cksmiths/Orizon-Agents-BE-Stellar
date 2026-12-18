@@ -368,6 +368,35 @@ class Settings(BaseSettings):
     reputation_prior_weight_usdc: float = 12.0
     # Routing floor applied to the smoothed lower bound at decompose time.
     reputation_floor_bps: int = 5500
+
+    # ── Selection (S2-13, ADR 0018) ───────────────────────────
+    # The per-role shortlist ranks the agents that cleared the floor above by
+    # one lower-bound score; these two shape it (CANON §5). Neither changes the
+    # floor, and neither removes an agent from the marketplace listing.
+    # Trial places past each role's six best, for a canary agent with little
+    # evidence yet (0–2). Externals are report-only in Week 1, so no slot fills.
+    exploration_slots: int = 1
+    # The most of one role's shortlist a single owner may hold, as a share of
+    # its six places (0 < cap ≤ 1); never less than one place. Built-ins count
+    # as the platform treasury's.
+    owner_share_cap: float = 0.34
+
+    @model_validator(mode="after")
+    def _selection_shortlist_is_sane(self) -> "Settings":
+        """Refuse an exploration count or owner cap that would shape a shortlist nobody meant.
+
+        A NaN cap compares false with every share, so it would cap nothing; 0
+        or less would leave no place for anyone; more than two trial places
+        would let untested agents crowd the six measured ones. Names the
+        variable, never the value.
+        """
+        if not 0 <= self.exploration_slots <= 2:
+            raise ValueError("EXPLORATION_SLOTS must be a whole number of trial places from zero to two")
+        if not (math.isfinite(self.owner_share_cap) and 0.0 < self.owner_share_cap <= 1.0):
+            raise ValueError("OWNER_SHARE_CAP must be a finite share above zero and at most the whole shortlist")
+        return self
+
+    # ── Reputation, continued: reads and their deadlines ──────
     # TTL for cached on-chain rep_state reads (per agent).
     reputation_read_ttl_seconds: float = 15.0
     # Wall-clock bound on ONE batched reputation read — the deadline fetch_reps'

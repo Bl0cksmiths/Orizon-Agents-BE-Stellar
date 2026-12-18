@@ -81,6 +81,7 @@ from .services import (
     refund_reconcile,
     registry_sync,
     reputation_svc,
+    selection,
     snapshots,
     task_persistence,
     task_warmup,
@@ -1070,6 +1071,40 @@ def _admission_readiness() -> AdmissionReadiness:
     )
 
 
+class SelectionReadiness(BaseModel):
+    """What the last decompose's selection covered (S2-13), from this process's memory alone.
+
+    `routable` is the agents that decompose could route to; `with_metrics` the
+    ones with a derived metrics row; `ranked` the ones with a rank in at least
+    one role; `roles` the roles with at least one agent shortlisted. Counts
+    only: no agent id reaches this unauthenticated route. All zero, and
+    `computed_at` null, until a decompose has scored since boot.
+    """
+
+    computed_at: float | None
+    routable: int
+    with_metrics: int
+    ranked: int
+    roles: int
+    excluded_by_reason: dict[str, int]
+
+
+def _selection_readiness() -> SelectionReadiness:
+    got = selection.coverage()
+    if got is None:
+        return SelectionReadiness(
+            computed_at=None, routable=0, with_metrics=0, ranked=0, roles=0, excluded_by_reason={}
+        )
+    return SelectionReadiness(
+        computed_at=got.computed_at,
+        routable=got.routable,
+        with_metrics=got.with_metrics,
+        ranked=got.ranked,
+        roles=got.roles,
+        excluded_by_reason=dict(got.excluded_by_reason),
+    )
+
+
 class ReadinessResponse(BaseModel):
     """Per-dependency readiness report. No live network calls, so the probe
     stays cheap and deterministic: everything is config-derived except
@@ -1090,6 +1125,7 @@ class ReadinessResponse(BaseModel):
     keep_warm: snapshots.KeepWarmReadiness  # informational, never gates readiness
     admission: AdmissionReadiness  # informational, never gates readiness
     ingest: IngestReadiness  # informational, never gates readiness
+    selection: SelectionReadiness  # informational, never gates readiness
     # Informational. Anyone: provider and planning active|paused (+ when a
     # pause lifts). With the operator X-API-Key: keys present, models, and
     # today's spend against the cap — numbers an abuser must not see.
@@ -1179,6 +1215,8 @@ async def readiness(
         admission=_admission_readiness(),
         # From memory: the chain ingester's position per contract (S2-12).
         ingest=_ingest_readiness(),
+        # From memory: what the last decompose's selection covered (S2-13).
+        selection=_selection_readiness(),
         # A wrong or absent key is simply the public view: a probe never 401s.
         orchestrator=llm_provider.readiness(operator=header_secret_matches(x_api_key, settings.api_key)),
     )

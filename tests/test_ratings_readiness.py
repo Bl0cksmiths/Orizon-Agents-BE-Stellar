@@ -143,6 +143,15 @@ def test_a_scorer_deployment_reports_the_full_payload(client, monkeypatch):
             "cause": None,
             "contracts": [],
         },
+        # Selection's coverage (S2-13), from memory: no decompose has scored yet.
+        "selection": {
+            "computed_at": None,
+            "routable": 0,
+            "with_metrics": 0,
+            "ranked": 0,
+            "roles": 0,
+            "excluded_by_reason": {},
+        },
         # No Claude or jev key in the hermetic suite (app/llm/testing.py).
         "orchestrator": offline_readiness(),
     }

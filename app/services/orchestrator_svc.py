@@ -5,10 +5,12 @@ import functools
 import logging
 import re
 import secrets
+import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, NamedTuple, Protocol
 
 from pydantic import ValidationError
@@ -48,7 +50,8 @@ from ..schemas import (
 )
 from ..security import redact_secrets
 from ..state import state
-from . import admission, intent_screening, reachability, reputation_svc
+from . import admission, intent_screening, reachability, reputation_svc, selection
+from .agent_metrics import AgentMetrics
 from .binding_registry import is_dispatchable
 from .plan_notices import (
     below_floor_exclusion,
@@ -515,26 +518,44 @@ def _scored(agents: list[Agent], reps: dict[str, reputation_svc.RepInfo]) -> lis
     return kept
 
 
-def _backstop_rank(agent: Agent, reps: dict[str, reputation_svc.RepInfo]) -> tuple[int, str]:
-    """Sort key for the starvation backstop: best smoothed score first, id breaking ties.
+def _backstop_rank(
+    agent: Agent, reps: dict[str, reputation_svc.RepInfo], scores: Mapping[str, int]
+) -> tuple[int, int, str]:
+    """Sort key for every ranking site: best selection score first, then smoothed score, id breaking ties.
 
-    ONE rule for both planning paths. They used to rank separately — the kit
-    path by `(-smoothed, id)`, the free-form path by smoothed score alone, ties
-    left to registry insertion order and self-declared `Agent.rep` standing in
-    for a missing entry — so one reputation snapshot could re-admit different
-    agents depending on which path planned the intent, which is exactly the
+    ONE rule for both planning paths and all five sites — the prompt cap, the
+    free-form and kit starvation backstops, the kit floor substitute and the
+    fallback agent. They used to rank separately — the kit path by
+    `(-smoothed, id)`, the free-form path by smoothed score alone, ties left to
+    registry insertion order and self-declared `Agent.rep` standing in for a
+    missing entry — so one reputation snapshot could re-admit different agents
+    depending on which path planned the intent, which is exactly the
     divergence `plan_notices` exists to rule out for the notices themselves.
 
-    The backstops only ever rank sub-floor agents, and a sub-floor agent always
-    has an entry (`passes_floor(None)` admits the agent outright). The one
-    other caller, `_fallback_agent`, uses it as a last tie-breaker, and
-    `fetch_reps` returns an entry for every agent it is asked about. So the 0
-    for a missing entry is a totality guard, not a policy — and it is
-    deliberately not `Agent.rep`, a number an on-chain registrant writes about
-    itself, which has no place in a ranking that stands in for evidence.
+    The score is S2-13's (`selection`): the quality lower bound, reliability,
+    disputes, speed and value, from one score book per decompose. It only
+    orders the agents a site may already choose from; which agents those are
+    is still the floor's, the offered set's and the builder-first rule's call.
+    Smoothed reputation then id break its ties, so a registry with no
+    evidence ranks exactly as it did before selection existed.
+
+    A missing score or reputation entry ranks as 0. That is a totality guard,
+    not a policy: every caller ranks agents the book scored and the snapshot
+    has an entry for (`_scored`), and it is deliberately not `Agent.rep`, a
+    number an on-chain registrant writes about itself, which has no place in a
+    ranking that stands in for evidence.
     """
     info = reps.get(agent.id)
-    return (-(info.smoothed_bps if info is not None else 0), agent.id)
+    return (-scores.get(agent.id, 0), -(info.smoothed_bps if info is not None else 0), agent.id)
+
+
+def _score_book(registry: _RegistrySnapshot, reps: dict[str, reputation_svc.RepInfo]) -> Mapping[str, int]:
+    """The selection score of every routable agent on this reputation snapshot alone.
+
+    For a caller handed no book: a decompose passes the one it scored from its
+    own metrics and admission reads (`_select`).
+    """
+    return selection.scores_for(registry.routable, reps)
 
 
 # Kit-pipeline agent ids. Substitutes are drawn from OUTSIDE this set —
@@ -583,11 +604,15 @@ def _floor_substitute(
     reps: dict[str, reputation_svc.RepInfo],
     taken: set[str],
     registry: _RegistrySnapshot | None = None,
+    *,
+    scores: Mapping[str, int] | None = None,
 ) -> Agent | None:
     """Deterministically pick a floor-clearing replacement for a sub-floor kit
     agent: dispatchable, OFF the kit pipeline, sharing >=1 skill, not already
-    used in this plan. Highest smoothed score wins, id breaks ties — a pure
-    function of the reputation snapshot, so the plan stays reproducible.
+    used in this plan. Best by `_backstop_rank` — selection score, then smoothed
+    score, then id — a pure function of the snapshots, so the plan stays
+    reproducible. `scores` is the decompose's book; without one, the registry
+    is scored on the reputation snapshot alone.
 
     "Dispatchable" is a local worker OR a bound external endpoint (story 2.01).
     The floor is unchanged and still applied here: a bound agent stands in for
@@ -604,7 +629,9 @@ def _floor_substitute(
     already), narrowed to the agents it scored: a stand-in is chosen on
     evidence, so an agent with no entry is never one.
     """
-    pool = _scored(list((registry or _snapshot_registry()).routable), reps)
+    registry = registry or _snapshot_registry()
+    book = scores if scores is not None else _score_book(registry, reps)
+    pool = _scored(list(registry.routable), reps)
     wanted = set(designated.skills)
     candidates = [
         a
@@ -617,7 +644,7 @@ def _floor_substitute(
     ]
     if not candidates:
         return None
-    return min(candidates, key=lambda a: (-_smoothed_score(a, reps), a.id))
+    return min(candidates, key=lambda a: _backstop_rank(a, reps, book))
 
 
 # Line-break characters that could split one agent's entry into two. Not in
@@ -681,6 +708,11 @@ class _Shortlist(NamedTuple):
     # CANARY_STEPS_PER_PLAN steps by the clamp. Set by the decompose from its
     # admission read; empty while admission is off.
     canary: frozenset[str] = frozenset()
+    # The selection score book the shortlist was ranked by, which the fallback
+    # ranks by too, and every role's shortlist (S2-13). Set by the decompose
+    # from its own reads; `roles` is not yet routed on (S2-24 will).
+    scores: Mapping[str, int] = MappingProxyType({})
+    roles: Mapping[str, selection.RoleShortlist] = MappingProxyType({})
 
 
 def _registry_notices(registry: _RegistrySnapshot) -> list[PlanFloorNotice]:
@@ -741,6 +773,8 @@ def _registry_notices(registry: _RegistrySnapshot) -> list[PlanFloorNotice]:
 def _routable_registry(
     reps: dict[str, reputation_svc.RepInfo],
     registry: _RegistrySnapshot | None = None,
+    *,
+    scores: Mapping[str, int] | None = None,
 ) -> _Shortlist:
     """The AVAILABLE_AGENTS block, the floor actions that shaped it, and its ids.
 
@@ -768,6 +802,7 @@ def _routable_registry(
     #     their own service, and re-admitting on starvation would route paid
     #     work to an operator who asked us to stop.
     registry = registry or _snapshot_registry()
+    book = scores if scores is not None else _score_book(registry, reps)
     agents = _scored(list(registry.routable), reps)
     cleared = [a for a in agents if reputation_svc.passes_floor(reps.get(a.id))]
     # Prompt cap. Every listed agent is prompt tokens on every planner call,
@@ -778,7 +813,7 @@ def _routable_registry(
     # reasoning that keeps `not_selected_by_planner` out of the vocabulary.
     cap = max(_MIN_ROUTABLE_AGENTS, settings.decompose_prompt_max_agents)
     if len(cleared) > cap:
-        listed = {a.id for a in sorted(cleared, key=lambda a: _backstop_rank(a, reps))[:cap]}
+        listed = {a.id for a in sorted(cleared, key=lambda a: _backstop_rank(a, reps, book))[:cap]}
         logger.info("%d agents cleared the floor; listing the best-scored %d to the planner", len(cleared), cap)
         cleared = [a for a in cleared if a.id in listed]
     # Starvation backstop: TOP UP the agents that cleared the floor, never
@@ -791,7 +826,7 @@ def _routable_registry(
     deficit = max(0, _MIN_ROUTABLE_AGENTS - len(cleared))
     readmitted = sorted(
         (a for a in agents if not reputation_svc.passes_floor(reps.get(a.id))),
-        key=lambda a: _backstop_rank(a, reps),
+        key=lambda a: _backstop_rank(a, reps, book),
     )[:deficit]
     if readmitted:
         logger.warning(
@@ -856,7 +891,9 @@ def _routable_registry(
     # absent, and it is advice nobody wants acted on.
     notices += _registry_notices(registry)
 
-    return _Shortlist(render_agents_block(routable, reps), notices, frozenset(offered))
+    return _Shortlist(
+        render_agents_block(routable, reps), notices, frozenset(offered), scores=MappingProxyType(dict(book))
+    )
 
 
 def _prompt_price(price: float) -> str:
@@ -962,6 +999,8 @@ def _kit_backstop(
     placed: int,
     reps: dict[str, reputation_svc.RepInfo],
     role_tier: Callable[[str], Tier | None],
+    *,
+    scores: Mapping[str, int] | None = None,
 ) -> tuple[list[tuple[int, PlanStep]], list[PlanFloorNotice]]:
     """The starvation backstop over the sub-floor kit roles: the steps it
     re-admits, at their pipeline positions, and a notice for every dropped role.
@@ -978,7 +1017,8 @@ def _kit_backstop(
     research + brand + tokens with no code.gen: three paid steps preparing
     inputs for a build nobody was asked to do, and no artifact at the end.
     """
-    by_priority = sorted(dropped, key=lambda d: (d.agent.id != _KIT_BUILDER_ID, _backstop_rank(d.agent, reps)))
+    book = scores if scores is not None else selection.scores_for([d.agent for d in dropped], reps)
+    by_priority = sorted(dropped, key=lambda d: (d.agent.id != _KIT_BUILDER_ID, _backstop_rank(d.agent, reps, book)))
     deficit = max(0, _MIN_ROUTABLE_AGENTS - placed)
     readmit_ids = {d.agent.id for d in by_priority[:deficit]}
     if readmit_ids:
@@ -1056,6 +1096,8 @@ async def _build_kit_plan(
     reps: dict[str, reputation_svc.RepInfo],
     registry: _RegistrySnapshot | None = None,
     pipeline: _PipelineFacts | None = None,
+    *,
+    scores: Mapping[str, int] | None = None,
 ) -> DecomposeResponse:
     """Deterministic 6-step plan for a curated demo intent. No LLM call.
 
@@ -1080,6 +1122,7 @@ async def _build_kit_plan(
     # Snapshot before the pause, not after: an agent that lands during it was
     # never covered by the reputation read this plan is judged on.
     registry = registry or _snapshot_registry()
+    book = scores if scores is not None else _score_book(registry, reps)
     routable = {a.id for a in registry.routable}
     by_id = {a.id: a for a in registry.agents}
     plan_tier = pipeline.screening.tier if pipeline is not None else None
@@ -1117,7 +1160,7 @@ async def _build_kit_plan(
 
         # Sub-floor: substitute with a floor-clearing off-pipeline worker that
         # shares a skill, else drop the step. Either way the buyer is told.
-        sub = _floor_substitute(agent, reps, taken, registry)
+        sub = _floor_substitute(agent, reps, taken, registry, scores=book)
         if sub is not None:
             placed.append(
                 (position, _kit_step(sub, rationale, eta, reps, substituted_for=agent.id, tier=role_tier(agent_id)))
@@ -1127,7 +1170,7 @@ async def _build_kit_plan(
         else:
             dropped.append(_DroppedKitRole(position, agent, rationale, info))
 
-    readmitted, backstop_notices = _kit_backstop(dropped, len(placed), reps, role_tier)
+    readmitted, backstop_notices = _kit_backstop(dropped, len(placed), reps, role_tier, scores=book)
     placed += readmitted
     notices += backstop_notices
     # Last, as on the free-form path, so both lists group the same way: what
@@ -1175,7 +1218,12 @@ async def _build_kit_plan(
 _FALLBACK_AGENT_ID = "agt_01h8"
 
 
-def _fallback_agent(offered: frozenset[str], reps: dict[str, reputation_svc.RepInfo]) -> Agent | None:
+def _fallback_agent(
+    offered: frozenset[str],
+    reps: dict[str, reputation_svc.RepInfo],
+    *,
+    scores: Mapping[str, int] | None = None,
+) -> Agent | None:
     """The agent an emptied or failed model plan falls back to — from `offered` only.
 
     The fallback exists so the UI never gets stuck on a plan the clamp emptied
@@ -1191,19 +1239,22 @@ def _fallback_agent(offered: frozenset[str], reps: dict[str, reputation_svc.RepI
       1. `agt_01h8` whenever it is offered, as before;
       2. an agent that CLEARED the floor ahead of one the backstop re-admitted —
          a relaxation is a last resort, not a tie-breaker;
-      3. `_backstop_rank`: best smoothed score, id breaking ties.
+      3. `_backstop_rank`: best selection score from the decompose's book
+         (`scores`; the registry scored on `reps` alone without one), then
+         smoothed score, id breaking ties.
 
     None when nothing offered is still routable; the caller refuses the plan.
     """
     candidates = [a for a in state.list_agents() if a.id in offered and _still_routable(a.id)]
     if not candidates:
         return None
+    book = scores if scores is not None else _score_book(_snapshot_registry(), reps)
     return min(
         candidates,
         key=lambda a: (
             a.id != _FALLBACK_AGENT_ID,
             not reputation_svc.passes_floor(reps.get(a.id)),
-            _backstop_rank(a, reps),
+            _backstop_rank(a, reps, book),
         ),
     )
 
@@ -1580,7 +1631,7 @@ def _finish_free_form(
         # on-chain can delist it; true, but the FLOOR can exclude it, and the
         # fallback then routed to an agent the plan card was simultaneously
         # reporting as below the floor.
-        fallback = _fallback_agent(shortlist.offered, reps)
+        fallback = _fallback_agent(shortlist.offered, reps, scores=shortlist.scores or None)
         if fallback is None:
             # Everything offered was delisted or unbound while the planner ran.
             raise NoRoutableAgentsError("every offered agent left the registry during planning")
@@ -1728,6 +1779,60 @@ def _with_canary(shortlist: _Shortlist, rows: dict[str, admission.AdmissionRecor
     return shortlist._replace(canary=canary & shortlist.offered)
 
 
+def _read_metrics(registry: _RegistrySnapshot) -> asyncio.Task[dict[str, AgentMetrics] | None]:
+    """Start the decompose's selection metrics read (S2-13), beside the reputation and admission reads.
+
+    One read for every routable agent, bounded, never raising: a store that is
+    down or slow answers None, and this plan ranks on the priors
+    (`selection.load_metrics`).
+    """
+    return asyncio.create_task(selection.load_metrics([a.id for a in registry.routable]))
+
+
+class _Selection(NamedTuple):
+    """One decompose's selection: the score book every ranking site sorts by, and every role's shortlist."""
+
+    scores: Mapping[str, int]
+    roles: Mapping[str, selection.RoleShortlist]
+
+
+async def _select(
+    registry: _RegistrySnapshot,
+    reps: dict[str, reputation_svc.RepInfo],
+    metering: asyncio.Task[dict[str, AgentMetrics] | None],
+    admitting: asyncio.Task[dict[str, admission.AdmissionRecord] | None],
+) -> _Selection:
+    """Score this decompose's routable agents into their roles, once, from its own reads (S2-13).
+
+    The admission rows only gate who may set a role's price minimum and who is
+    shortlisted; they are waited on for at most the metrics read's bound, and
+    an answer that is late counts as a failed read (externals fail closed).
+    The planner's canary cap still waits for the read in full (`_with_canary`).
+
+    Also asks S2-12 to refresh, in the background, the rows this decompose
+    found missing or a day old — never after a failed read, which says
+    nothing about the rows and would only hammer a store that is down — and
+    records coverage for `/readiness`.
+    """
+    read = await metering
+    rows = read if read is not None else {}
+    try:
+        admitted = await asyncio.wait_for(asyncio.shield(admitting), selection.LOAD_TIMEOUT_SECONDS)
+    except TimeoutError:
+        admitted = None
+    ids = [a.id for a in registry.routable]
+    inputs = selection.SelectionInputs(
+        metrics=rows, admission=admitted, unreachable=frozenset(a.id for a in registry.unreachable)
+    )
+    now = time.time()
+    lists = selection.shortlists(registry.routable, reps, inputs, now=now)
+    if read is not None:
+        selection.schedule_upkeep(ids, rows, now=now)
+    selection.record_coverage(lists, ids, rows, now=now)
+    scores = selection.book({role: (*sl.shortlisted, *sl.excluded) for role, sl in lists.items()})
+    return _Selection(MappingProxyType(scores), MappingProxyType(lists))
+
+
 async def decompose(intent: str, *, spec: UnderstoodSpec | None = None) -> DecomposeResponse:
     """Plan an intent: a curated kit's fixed pipeline, or a planner's clamped plan.
 
@@ -1761,17 +1866,20 @@ async def _decompose_claude(intent: str, user_spec: UnderstoodSpec | None) -> De
         raise NoRoutableAgentsError(_NO_ROUTABLE_AGENTS)
     reading = asyncio.create_task(reputation_svc.fetch_reps([a.id for a in registry.routable]))
     admitting = _read_admission(registry)
+    metering = _read_metrics(registry)
     try:
         if kit is not None:
             screening = await asyncio.wait_for(intent_screening.screen_kit(intent), settings.decompose_timeout_seconds)
             pipeline = _PipelineFacts(screening=screening, plan_stage=f"Curated demo plan: {kit.brand.name}")
-            return await _build_kit_plan(intent, kit, await reading, registry, pipeline)
+            reps = await reading
+            selected = await _select(registry, reps, metering, admitting)
+            return await _build_kit_plan(intent, kit, reps, registry, pipeline, scores=selected.scores)
         return await asyncio.wait_for(
-            _screen_and_plan(intent, user_spec, registry, reading, admitting),
+            _screen_and_plan(intent, user_spec, registry, reading, admitting, metering),
             timeout=settings.decompose_timeout_seconds,
         )
     finally:
-        for task in (reading, admitting):
+        for task in (reading, admitting, metering):
             if not task.done():
                 task.cancel()
 
@@ -1782,6 +1890,7 @@ async def _screen_and_plan(
     registry: _RegistrySnapshot,
     reading: asyncio.Task[dict[str, reputation_svc.RepInfo]],
     admitting: asyncio.Task[dict[str, admission.AdmissionRecord] | None],
+    metering: asyncio.Task[dict[str, AgentMetrics] | None],
 ) -> DecomposeResponse:
     """The free-form half, inside the planning gate: every call in it is a paid model call."""
     async with _decompose_gate().slot(max(0, settings.decompose_max_queued)):
@@ -1791,10 +1900,11 @@ async def _screen_and_plan(
         # screen_free_form refuses an untiered verdict instead of returning it.
         assert tier is not None
         reps = await reading
-        shortlist = _routable_registry(reps, registry)
+        selected = await _select(registry, reps, metering, admitting)
+        shortlist = _routable_registry(reps, registry, scores=selected.scores)
         if not shortlist.offered:
             raise NoRoutableAgentsError(_NO_ROUTABLE_AGENTS)
-        shortlist = _with_canary(shortlist, await admitting)
+        shortlist = _with_canary(shortlist, await admitting)._replace(roles=selected.roles)
         request: str | Spec = screening.spec if screening.spec is not None else intent
         try:
             result = await draft_plan(request, tier=tier, agents_block=shortlist.block)
@@ -1850,20 +1960,24 @@ async def _decompose_legacy(intent: str) -> DecomposeResponse:
     # it is what lets the next one leave a dead endpoint out.
     reachability.refresh_stale([a.id for a in registry.routable if a.source == "onchain"])
     admitting = _read_admission(registry)
+    metering = _read_metrics(registry)
     try:
-        return await _plan_legacy(intent, registry, admitting)
+        return await _plan_legacy(intent, registry, admitting, metering)
     finally:
-        if not admitting.done():
-            admitting.cancel()
+        for task in (admitting, metering):
+            if not task.done():
+                task.cancel()
 
 
 async def _plan_legacy(
     intent: str,
     registry: _RegistrySnapshot,
     admitting: asyncio.Task[dict[str, admission.AdmissionRecord] | None],
+    metering: asyncio.Task[dict[str, AgentMetrics] | None],
 ) -> DecomposeResponse:
-    """The legacy planner after the snapshot, with the admission read running beside the reputation read."""
+    """The legacy planner after the snapshot, the admission and metrics reads running beside the reputation read."""
     reps = await reputation_svc.fetch_reps([a.id for a in registry.routable])
+    selected = await _select(registry, reps, metering, admitting)
 
     # ── Demo-kit short circuit ─────────────────────────────────────────────
     # If the intent matches a curated kit (tetris / calculator / snake /
@@ -1871,16 +1985,16 @@ async def _plan_legacy(
     # deterministic 6-step pipeline. Reliable for live demos; no LLM cost.
     kit = detect_kit(intent)
     if kit is not None:
-        return await _build_kit_plan(intent, kit, reps, registry)
+        return await _build_kit_plan(intent, kit, reps, registry, scores=selected.scores)
 
     # ── Free-form path: LLM orchestrator decides the plan ──────────────────
-    shortlist = _routable_registry(reps, registry)
+    shortlist = _routable_registry(reps, registry, scores=selected.scores)
     if not shortlist.offered:
         # Checked before the gate, not after the call: an empty AVAILABLE_AGENTS
         # block can only produce steps the clamp discards, so the LLM call would
         # be paid for, hold a planning slot, and change nothing.
         raise NoRoutableAgentsError(_NO_ROUTABLE_AGENTS)
-    shortlist = _with_canary(shortlist, await admitting)
+    shortlist = _with_canary(shortlist, await admitting)._replace(roles=selected.roles)
     prompt = build_planning_prompt(shortlist.block, intent)
 
     async def _bounded_plan() -> Any:
