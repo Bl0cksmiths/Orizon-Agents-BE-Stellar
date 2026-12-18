@@ -1628,6 +1628,32 @@ class ProbeCooldown(Exception):
         self.retry_after = max(1, math.ceil(retry_after))
 
 
+class DemotedRecently(Exception):
+    """A demoted agent probed sooner than DEMOTION_COOLDOWN_SECONDS after its demotion (S2-11)."""
+
+    def __init__(self, retry_after: float) -> None:
+        super().__init__("demoted_recently")
+        self.retry_after = max(1, math.ceil(retry_after))
+
+
+# A demoted agent's wait before any probe but the operator's (CANON §7). A
+# failed re-probe moves probing -> demoted, which re-stamps last_demoted_at
+# (the CAS), so the wait restarts (owner ruling).
+DEMOTION_COOLDOWN_SECONDS = 86_400.0
+
+
+def demotion_wait(record: AdmissionRecord | None, now: float) -> float:
+    """Seconds until a demoted agent may be probed again; 0 for any other row, or none. Pure."""
+    if record is None or record.state != "demoted" or record.last_demoted_at is None:
+        return 0.0
+    return max(0.0, DEMOTION_COOLDOWN_SECONDS - (now - record.last_demoted_at))
+
+
+async def demoted_recently(agent_id: str) -> float:
+    """`demotion_wait` for the agent's stored row. The probe route's pre-check, so a 409 spends no nonce."""
+    return demotion_wait(await get_admission_store().get(agent_id), time.time())
+
+
 _in_flight: dict[str, asyncio.Task[tuple[ProbeRecord, AdmissionState]]] = {}
 _last_started: dict[str, float] = {}
 _probe_times: deque[float] = deque()
@@ -1723,6 +1749,13 @@ async def _probe(
         store = get_admission_store()
         now = time.time()
         record = await store.get(agent_id) or await store.ensure(agent_id, "bound", now)
+        override = False
+        if (wait := demotion_wait(record, now)) > 0:
+            if trigger != "operator":
+                raise DemotedRecently(wait)
+            # S11-G: the platform's own key may re-admit at once — say so.
+            override = True
+            logger.warning("admission: probe agent_id=%s operator_override of the demotion wait", agent_id)
         before: AdmissionState = record.state
         if before == "registered":
             # The binding store says bound; a bind hook that failed left this row behind.
@@ -1745,6 +1778,8 @@ async def _probe(
 
         started = time.monotonic()
         checks: dict[str, Any] = {"meta": {"trigger": trigger, "warmup_status": None, "rule": None}}
+        if override:
+            checks["meta"]["override"] = "operator_override"
         if binding_owner != owner:
             checks.update(_owner_changed_checks())
         else:
@@ -1797,7 +1832,8 @@ async def run_probe(
     """Probe one bound agent, record the probe, and move its state on the verdict.
 
     Raises AdmissionDisabled (flag off), ProbeCooldown (too soon, or being
-    probed elsewhere), AgentNotRegistered, NotBound, OwnerLookupError (chain
+    probed elsewhere), DemotedRecently (demoted under 24 h ago; never for the
+    operator trigger), AgentNotRegistered, NotBound, OwnerLookupError (chain
     unreadable) and StoreUnavailable. An agent's own failure never raises: it
     is a recorded probe with `ok` false. One probe per agent at a time: a
     second caller while one runs gets the same result.
@@ -1827,7 +1863,12 @@ async def run_probe(
     _in_flight[agent_id] = task
     task.add_done_callback(lambda _t: _in_flight.pop(agent_id, None))
     # Shielded: a caller that hangs up does not cancel a probe half-recorded.
-    return await asyncio.shield(task)
+    try:
+        return await asyncio.shield(task)
+    except DemotedRecently:
+        # No probe ran, so none starts the owner's minute.
+        _last_started.pop(agent_id, None)
+        raise
 
 
 # The bind auto-probes still running, held so they are not collected mid-run
