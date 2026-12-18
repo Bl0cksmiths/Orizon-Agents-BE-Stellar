@@ -304,7 +304,124 @@ days.**
 
 ## Canary and demotion
 
-(filled by S2-11)
+### Context
+
+Admission proves an endpoint speaks the contract once. It says nothing about
+how the agent does on paid work. A new agent's first steps need a ceiling, so
+one bad operator cannot fail many buyers' plans in a day. An agent whose paid
+steps keep failing must leave routing without anyone watching. And an agent
+that delivers must graduate without anyone signing it off. CANON §7 names the
+states; this section fixes the numbers and the rules it left open.
+
+### Decision
+
+**Settings.** `CANARY_STEPS_PER_DAY` (3, 1–50), `CANARY_STEPS_PER_PLAN` (1,
+1–the daily cap) and `DEMOTE_FAIL_RATE` (0.5, strictly between 0 and 1). Boot
+refuses a value outside its range. `GET …/admission` shows both caps in its
+`canary` block.
+
+**The daily cap, at execute.** `admission.execute_gate(agent_id, built_in=…)`
+runs for every step after its worker resolves and before anything is sent.
+Built-ins, and every step while `ADMISSION_ENABLED` is off, pass with no I/O.
+An external step passes when its row is `admitted`, or `canary` with a slot
+left today (UTC). The slot is ONE conditional `UPDATE … RETURNING`, monotone in
+the day, so concurrent runs and the deploy overlap's two instances cannot take
+more than `CANARY_STEPS_PER_DAY` between them. The in-memory store has no
+`await` between its read and its write. Entering `canary` resets the counters.
+Anything else is refused, fail closed, with a sentence that names the agent id
+and nothing the operator sent: not admitted, over its canary limit, record
+unreadable (store outage), check failed (any other error), or admission
+changed while checked (two reads disagreed). A refused step follows ADR 0005
+D5: not dispatched, not billed, not rated, not a failure and no
+`dispatch_outcomes` row.
+
+**The per-plan cap, at the clamp (S11-D).** Each decompose reads the admission
+rows of the externals it may offer, plus every bound agent the mirror shows in
+`canary`, `admitted` or `demoted`, in one SELECT started beside the reputation
+read. An empty id set costs no query. `_clamp` keeps at most
+`CANARY_STEPS_PER_PLAN` steps per `canary` agent (`_canary_room`, after the
+dedupe) and logs each step it holds back. A failed read fails closed: every
+offered external the mirror does not show `admitted` is capped. The kit path
+uses each substitute once, so it never exceeds the cap. S2-23 calls
+`_canary_room` for the new planner.
+
+**Demotion on the fail rate.** After each batch S2-12's outcome writer stores,
+every external agent in the batch that is `canary` or `admitted` is judged on
+its newest `DEMOTE_WINDOW` (10) counted dispatches. A dispatch older than
+`DEMOTE_LOOKBACK_SECONDS` (7 days), or from before the agent's last demotion,
+is not judged. Counted means delivered, or failed in `COUNTED_FAILURES`: the
+dispatch vocabulary plus the run loop's `step_timeout`, `not_a_dict` and
+`unusable_output`. `unclassified` may be our own bug, so it is on neither side.
+The class filter is applied before the limit. At least
+`DEMOTE_MIN_DISPATCHES` (4) counted and more than `DEMOTE_FAIL_RATE` of them
+failed demotes, with reason `fail_rate` ("N of M recent dispatches failed.").
+Exactly the rate stays (2 of 4). The window does not restart on promotion, so
+an agent failing half its steps does not get a clean slate when its cap lifts.
+The record is `dispatch_outcomes`, never an in-memory streak a deploy erases.
+S2-13 reads `DEMOTE_MIN_DISPATCHES` and `COUNTED_FAILURES`.
+
+**Promotion (S11-C, S11-F).** After each per-agent metrics refresh, a `canary`
+agent with `PROMOTE_AFTER_SETTLED_JOBS` (3) clean jobs moves to `admitted`,
+reason `settled_3`. A job is a distinct escrow v2 job with a `charged` event
+for the agent and an `authd` naming its payer. It is counted from the later of
+entering `canary` and the agent's last upheld dispute. The payer is neither
+the owner (OD-B6, self-pay) nor any wallet on the team register (S11-F: the
+team's own buyers count in the metrics, never toward graduation). An unread
+payer is not counted, and with no registry owner nothing is. The owner comes
+from the registry mirror, never an RPC read. `settled_jobs` on the row is
+written only when it changes.
+
+**Both moves** are one CAS plus a mirror update in the same process (`_move`),
+so the planner never routes on a state the database has left. A lost CAS
+leaves the mirror alone. The callbacks are registered in the lifespan,
+idempotently, and go quiet once `admission.stop()` has run: shutdown closes
+the admission store before the writer's last drain, and a late batch must not
+build a pool nobody closes. Such a batch is judged with the next one.
+
+**The 24 h after a demotion.** A `demoted` agent cannot be probed until
+`DEMOTION_COOLDOWN_SECONDS` (24 h) after `last_demoted_at`. That applies to
+its owner (409 `demoted_recently` with Retry-After, checked before the
+challenge nonce is spent), to a bind (the background probe is refused and
+logged; the bind itself succeeds) and to the lazy re-probe. A refused probe
+records nothing and starts no cooldown. A failed re-probe re-stamps
+`last_demoted_at`, so the wait restarts (owner ruling). The operator key
+bypasses the wait (S11-G): logged at WARNING and recorded on the probe as
+`meta.override = "operator_override"`.
+
+**The lazy re-probe (D8).** After each decompose's admission read,
+`refresh_due` probes in the background, with trigger `reprobe`:
+
+- every read `demoted` agent past its 24 h;
+- every `canary` or `admitted` agent whose last probe is missing or 24 h old.
+
+Each agent is re-probed at most once an hour per process, in a bounded record
+(4,096). The tasks are held with the bind probes, so shutdown cancels them.
+There is no timer: an idle API never wakes Neon (PR #128).
+
+**Listing.** None of this deletes, delists, resets or reorders a registered
+agent. `tests/test_demotion_listing.py` holds `GET /api/agents` byte-identical
+across a demotion.
+
+### Consequences
+
+- **Turning it off:** `ADMISSION_ENABLED=false` stops the gate, the caps,
+  demotion, promotion and re-probes at once. Rows stay as they are.
+- **v2 only.** Promotion counts escrow v2 jobs. v3 has no settled read yet
+  (OD-S12-B deferred it to S2-30/S2-33), so R-11's v3 half is a seam:
+  `settled_since` is the one place to extend.
+- **No hold for the dispute window.** v2 jobs count at `charged`. A v2 dispute
+  upheld after a promotion does not undo it. The fail-rate rule and S2-13's
+  dispute bound still act on the agent.
+- **Slow to demote under the cap.** Four counted dispatches are needed, and a
+  canary gets three a day, so a canary failing every step is demoted on its
+  second day at the earliest.
+- **Platform blips count.** `no_connection` and `transport_error` are in the
+  vocabulary, so an outage on our side counts against operators. The undo is
+  an operator-key re-probe (S11-G) or turning the flag off.
+- **The deliverable gap.** The output rule's `delivers_work` and
+  `reputation_svc._carries_checkable_work` are two predicates and may drift.
+  They are not merged here. A reply the rule refuses is never rated, so the gap
+  has no billing effect today.
 
 ## Selection
 
