@@ -675,7 +675,12 @@ def _admission_label(agent_id: str, inputs: SelectionInputs) -> str:
 
 
 def _has_canary_room(row: AdmissionRecord | None, day: date) -> bool:
-    if row is None or row.canary_day != day:
+    """S2-11's rule (`take_canary_slot`): a count from an EARLIER day is spent; one from today or later counts.
+
+    Monotone in the day, never "a different day", so a row another instance
+    stamped a day ahead of this clock is not read as a fresh allowance.
+    """
+    if row is None or row.canary_day is None or row.canary_day < day:
         return True
     return row.canary_steps_today < settings.canary_steps_per_day
 
