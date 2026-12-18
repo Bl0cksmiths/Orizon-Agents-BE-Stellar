@@ -889,6 +889,30 @@ async def _mirror_from_store(agent_id: str) -> None:
         _set_mirror(agent_id, record.state, record.since, record.endpoint_sha256)
 
 
+async def _move(record: AdmissionRecord, new: AdmissionState, reason: dict[str, Any], now: float) -> bool:
+    """CAS `record`'s state to `new` and, when it lands, the mirror with it (S2-11, D9).
+
+    For the moves this process decides on its own — demotion and promotion —
+    which no probe or hook follows with a mirror refresh. Without this the
+    planner (S2-23/S2-24) would keep routing an agent the database has just
+    demoted. A lost CAS (another instance moved the row first) leaves the
+    mirror alone: the winner's process holds the truth, and this one re-reads
+    at its next boot. Raises what the store raises.
+    """
+    moved = await get_admission_store().transition(record.agent_id, record.state, new, reasons=(reason,), now=now)
+    if moved:
+        _set_mirror(record.agent_id, new, now, record.endpoint_sha256)
+        logger.info(
+            "admission: agent_id=%s %s -> %s (%s: %s)",
+            record.agent_id,
+            record.state,
+            new,
+            reason["code"],
+            reason["detail"],
+        )
+    return moved
+
+
 def state_of(agent_id: str) -> AdmissionState:
     """The agent's admission state, from memory. Never touches a database.
 
