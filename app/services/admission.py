@@ -35,7 +35,7 @@ import math
 import secrets
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from typing import Any, Literal, NamedTuple, Protocol
@@ -814,10 +814,12 @@ async def plan_states(agent_ids: Sequence[str]) -> dict[str, AdmissionRecord] | 
     if not settings.admission_enabled or not agent_ids:
         return {}
     try:
-        return await states_for(agent_ids)
+        rows = await states_for(agent_ids)
     except Exception as exc:
         logger.warning("admission: decompose read failed (%s) — canary caps applied fail-closed", type(exc).__name__)
         return None
+    refresh_due(rows)
+    return rows
 
 
 # ── the execute gate (S2-11) ────────────────────────────────────
@@ -1021,8 +1023,9 @@ async def _on_recorded(agent_ids: frozenset[str]) -> None:
 
 def register_callbacks() -> None:
     """Hook demotion and promotion onto S2-12's metrics. From the lifespan (and tests), never at import; idempotent."""
-    global _callbacks_open
+    global _callbacks_open, _closing
     _callbacks_open = True
+    _closing = False
     agent_metrics.on_recorded(_on_recorded)
     agent_metrics.on_refreshed(_on_refreshed)
 
@@ -1904,14 +1907,84 @@ def auto_probe(agent_id: str) -> None:
     task.add_done_callback(_auto_tasks.discard)
 
 
+# ── the lazy re-probe (S2-11, D8) ───────────────────────────────
+#
+# After each decompose's admission read, never on a timer: a timer would wake
+# a suspended Neon compute while the API is idle (PR #128). A demoted agent is
+# re-probed once its 24 h are up, and a canary or admitted one once its last
+# probe is 24 h old, so an endpoint that went bad between plans is caught
+# without a buyer's step. Each agent at most once per REPROBE_SPACING_SECONDS
+# by this process, so a busy planner does not probe one agent per request
+# while its probe is failing to land.
+REPROBE_AFTER_SECONDS = 86_400.0
+REPROBE_SPACING_SECONDS = 3_600.0
+# The attempt record is bounded: past this many agents, the oldest attempts
+# are forgotten (they are at worst retried an hour early).
+MAX_REPROBE_ATTEMPTS = 4_096
+
+_reprobe_attempts: dict[str, float] = {}
+# Set by `stop()`, so a decompose finishing during shutdown starts no probe
+# the shutdown would not cancel; cleared by the next start.
+_closing = False
+
+
+def _reprobe_is_due(record: AdmissionRecord, now: float) -> bool:
+    if record.state == "demoted":
+        return record.last_demoted_at is not None and demotion_wait(record, now) == 0.0
+    if record.state in ROUTABLE_STATES:
+        return record.last_probe_at is None or now - record.last_probe_at >= REPROBE_AFTER_SECONDS
+    return False
+
+
+async def _reprobe(agent_id: str) -> None:
+    try:
+        await run_probe(agent_id, trigger="reprobe")
+    except Exception as exc:
+        # The class only: nothing about the endpoint reaches the log.
+        logger.info("admission: re-probe skipped agent_id=%s reason=%s", agent_id, type(exc).__name__)
+
+
+def refresh_due(rows: Mapping[str, AdmissionRecord], now: float | None = None) -> list[str]:
+    """Start a background re-probe of every agent in `rows` that is due one; the ids started, sorted.
+
+    Never raises, never waits, and starts nothing while the flag is off,
+    after shutdown, or outside a running loop. The probes are held in
+    `_auto_tasks`, so `stop()` cancels them.
+    """
+    if not settings.admission_enabled or _closing:
+        return []
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return []
+    at = time.time() if now is None else now
+    started: list[str] = []
+    for agent_id in sorted(rows):
+        if not _reprobe_is_due(rows[agent_id], at) or agent_id in _in_flight:
+            continue
+        last = _reprobe_attempts.get(agent_id)
+        if last is not None and at - last < REPROBE_SPACING_SECONDS:
+            continue
+        _reprobe_attempts.pop(agent_id, None)
+        _reprobe_attempts[agent_id] = at
+        while len(_reprobe_attempts) > MAX_REPROBE_ATTEMPTS:
+            del _reprobe_attempts[next(iter(_reprobe_attempts))]
+        task = loop.create_task(_reprobe(agent_id), name="admission-reprobe")
+        _auto_tasks.add(task)
+        task.add_done_callback(_auto_tasks.discard)
+        started.append(agent_id)
+    return started
+
+
 async def stop() -> None:
     """Cancel every probe and lazy mirror load still running. Lifespan shutdown, before the store closes.
 
     A probe cut off here leaves its row in `probing`, which reads as `bound`
     once STALE_PROBING_SECONDS pass: the next process can probe it again.
     """
-    global _callbacks_open
+    global _callbacks_open, _closing
     _callbacks_open = False
+    _closing = True
     tasks: list[asyncio.Task[Any]] = [t for t in (*_auto_tasks, *_in_flight.values(), *_mirror_tasks) if not t.done()]
     for task in tasks:
         task.cancel()
@@ -1920,8 +1993,10 @@ async def stop() -> None:
 
 
 def _reset_probe_state() -> None:
-    global _semaphore
+    global _semaphore, _closing
     _auto_tasks.clear()
+    _reprobe_attempts.clear()
+    _closing = False
     _in_flight.clear()
     _last_started.clear()
     _probe_times.clear()
