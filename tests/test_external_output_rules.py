@@ -5,8 +5,8 @@ Three checks on top of the contract's allowlist (tests/test_external_contract.py
 * **no_deliverable** (OD-B3, S11-B) — a paid step's reply must deliver work:
   an artifact with at least one file or a `preview_html`, or a
   `critic_violations` list. A summary alone, a `preview_url` alone, a
-  title-only or an empty artifact is refused: unbilled, unrated, a failed
-  step. Paid steps only: the admission probe still accepts a summary.
+  title-only or an empty artifact is refused: a failed step, unbilled and
+  rated as any failed step is. Paid steps only: the admission probe still accepts a summary.
 * **output_oversize** (S11-A) — the PARSED output, as UTF-8 compact JSON, may
   weigh at most 1 MiB + 64 KiB: the 1 MiB body cap plus room for the CSP the
   contract injects and its truncation notes. Never hit by an honest reply.
