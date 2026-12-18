@@ -13,11 +13,14 @@ agent listing or any agent's record.
 
 from __future__ import annotations
 
+import hashlib
 import math
-from dataclasses import asdict, dataclass, fields
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, fields, replace
+from datetime import date
 from typing import Any, Literal
 
-from . import reputation_svc
+from . import admission, reputation_svc
 
 # The routing floor's z (≈84 % one-sided), so every bound in the score is
 # taken at one confidence level.
@@ -345,3 +348,99 @@ class Candidate:
             "exploration": self.exploration,
             "rank": self.rank,
         }
+
+
+# ── The per-role shortlist ──────────────────────────────────────────────────
+
+# The measured places on a role's shortlist; EXPLORATION_SLOTS trial places
+# follow them.
+SHORTLIST_N = 6
+
+
+@dataclass(frozen=True, slots=True)
+class RoleShortlist:
+    """One role's shortlist: who may be offered, in rank order (exploration last), and everyone else."""
+
+    role: str
+    shortlisted: tuple[Candidate, ...]
+    excluded: tuple[Candidate, ...]  # by exclusion (gate order), then rank key
+
+
+def exploration_hash(role: str, agent_id: str, day: date) -> str:
+    """The exploration draw: deterministic for one day and candidate set, rotating across days."""
+    return hashlib.sha256(f"{role}:{agent_id}:{day.isoformat()}".encode()).hexdigest()
+
+
+def owner_limit(n: int, owner_share_cap: float) -> int:
+    """The most places one owner may hold on a list of `n`: the share, rounded down, never under one."""
+    return max(1, math.floor(owner_share_cap * n))
+
+
+def _explores(c: Candidate) -> bool:
+    """A canary agent with too little counted evidence for S2-11 to judge it yet."""
+    return c.admission == "canary" and c.counted_dispatches < admission.DEMOTE_MIN_DISPATCHES
+
+
+def shortlist(
+    role: str,
+    candidates: Iterable[Candidate],
+    *,
+    n: int = SHORTLIST_N,
+    exploration_slots: int,
+    owner_share_cap: float,
+    day: date,
+) -> RoleShortlist:
+    """The role's `n` best by `Candidate.rank_key`, one owner capped, then up to `exploration_slots` trials.
+
+    Pure: the result depends on the candidate set alone, never on its order,
+    the clock (the UTC day is a parameter) or chance. A candidate a gate
+    stopped passes through unranked. Every gate-passing candidate is ranked,
+    shortlisted or not. The owner cap is taken greedily in rank order, so an
+    owner keeps its best; it binds the exploration slot too. The slot goes to
+    canary agents below S2-11's evidence threshold that missed the measured
+    places, lowest `exploration_hash` first.
+    """
+    pool = list(candidates)
+    seen: set[str] = set()
+    for c in pool:
+        if c.role != role:
+            raise ValueError(f"{c.agent_id} is a candidate in role {c.role!r}, not {role!r}")
+        if c.agent_id in seen:
+            raise ValueError(f"{c.agent_id} appears twice in role {role!r}")
+        seen.add(c.agent_id)
+
+    gated_out = [c for c in pool if not c.eligible]
+    in_order = sorted((c for c in pool if c.eligible), key=Candidate.rank_key)
+    ranked = [replace(c, rank=i) for i, c in enumerate(in_order, 1)]
+
+    limit = owner_limit(n, owner_share_cap)
+    held: dict[str, int] = {}
+    chosen: list[Candidate] = []
+    capped: list[Candidate] = []
+    rest: list[Candidate] = []
+    for c in ranked:
+        if len(chosen) >= n:
+            rest.append(c)
+        elif held.get(c.owner, 0) >= limit:
+            capped.append(replace(c, eligible=False, exclusion="owner_cap"))
+        else:
+            held[c.owner] = held.get(c.owner, 0) + 1
+            chosen.append(c)
+
+    explorers: list[Candidate] = []
+    draw = sorted((c for c in rest if _explores(c)), key=lambda c: (exploration_hash(role, c.agent_id, day), c.rank))
+    for c in draw:
+        if len(explorers) >= exploration_slots:
+            break
+        if held.get(c.owner, 0) >= limit:
+            continue
+        held[c.owner] = held.get(c.owner, 0) + 1
+        explorers.append(replace(c, exploration=True))
+
+    explored = {c.agent_id for c in explorers}
+    passed_over = [replace(c, exclusion="not_shortlisted") for c in rest if c.agent_id not in explored]
+    excluded = sorted(
+        gated_out + capped + passed_over,
+        key=lambda c: (EXCLUSIONS.index(c.exclusion) if c.exclusion is not None else len(EXCLUSIONS), c.rank_key()),
+    )
+    return RoleShortlist(role=role, shortlisted=tuple(chosen + explorers), excluded=tuple(excluded))
