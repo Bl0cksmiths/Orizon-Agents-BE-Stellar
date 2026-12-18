@@ -378,8 +378,10 @@ idempotently, and go quiet once `admission.stop()` has run: shutdown closes
 the admission store before the writer's last drain, and a late batch must not
 build a pool nobody closes. Such a batch is judged with the next one.
 
-**The 24 h after a demotion.** A `demoted` agent cannot be probed until
-`DEMOTION_COOLDOWN_SECONDS` (24 h) after `last_demoted_at`. That applies to
+**The 24 h after a demotion.** A demoted agent cannot be probed until
+`DEMOTION_COOLDOWN_SECONDS` (24 h) after `last_demoted_at`. The wait is keyed
+on that stamp, not on the state, so an unbind and a rebind (`registered`, then
+`bound`) do not skip it; a `canary` or `admitted` row is exempt. That applies to
 its owner (409 `demoted_recently` with Retry-After, checked before the
 challenge nonce is spent), to a bind (the background probe is refused and
 logged; the bind itself succeeds) and to the lazy re-probe. A refused probe
