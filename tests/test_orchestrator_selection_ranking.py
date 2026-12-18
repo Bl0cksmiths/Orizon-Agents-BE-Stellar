@@ -384,3 +384,37 @@ def test_a_decompose_records_selection_coverage(
     got = selection.coverage()
     assert got is not None
     assert (got.routable, got.ranked, got.with_metrics) == (len(_routable_ids()), len(_routable_ids()), 0)
+
+
+def test_a_late_admission_read_scores_fail_closed_and_still_reaches_the_canary_cap(
+    seeded: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Selection waits for the admission rows only as long as for the metrics; the
+    clamp's canary cap still gets the full answer, so the task is never cancelled."""
+    monkeypatch.setattr(selection, "LOAD_TIMEOUT_SECONDS", 0.05)
+    seen: list[selection.SelectionInputs] = []
+    real_shortlists = selection.shortlists
+
+    def spy(agents: Any, reps: Any, inputs: selection.SelectionInputs = selection.EMPTY, **kw: Any) -> Any:
+        seen.append(inputs)
+        return real_shortlists(agents, reps, inputs, **kw)
+
+    monkeypatch.setattr(selection, "shortlists", spy)
+
+    async def run() -> tuple[bool, Any]:
+        async def no_rows() -> dict[str, AgentMetrics]:
+            return {}
+
+        async def late_rows() -> dict[str, Any]:
+            await asyncio.sleep(0.2)
+            return {}
+
+        registry = orchestrator_svc._snapshot_registry()
+        admitting = asyncio.create_task(late_rows())
+        await orchestrator_svc._select(registry, _clearing(), asyncio.create_task(no_rows()), admitting)
+        return admitting.cancelled(), await admitting
+
+    cancelled, rows = asyncio.run(run())
+
+    assert [i.admission for i in seen] == [None]
+    assert (cancelled, rows) == (False, {})
