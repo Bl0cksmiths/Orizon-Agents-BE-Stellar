@@ -206,3 +206,21 @@ def test_the_report_fetches_the_listing_and_the_reputation_batch() -> None:
 
     assert report.main(["--api", "http://api.example/", "--no-metrics"], fetch=fetch, now=NOW) == 0
     assert asked == ["http://api.example/api/agents", "http://api.example/api/stellar/reputation"]
+
+
+def test_only_listed_and_bound_agents_are_candidates() -> None:
+    """The decompose routes `registry.routable`; offline the report can apply its
+    listing and binding halves, and says which halves it cannot."""
+    agents = _agents()
+    delisted = {**agents[-1], "id": "ext_gone1", "status": "offline"}
+    unbound = {**agents[-1], "id": "ext_unbound1", "bound": False}
+    listed = [*agents, delisted, unbound]
+
+    built = report.build(listed, _batch(listed), {}, now=NOW)
+
+    ids = {c.agent_id for sl in built.lists.values() for c in (*sl.shortlisted, *sl.excluded)}
+    assert "ext_seo1" in ids
+    assert not ids & {"ext_gone1", "ext_unbound1"}
+    text = report.render(built)
+    assert f"selection report: {len(listed)} listed agents, {len(agents)} listed and bound" in text
+    assert "not evaluated offline: reachability, worker policy, admission" in text
