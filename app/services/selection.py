@@ -14,16 +14,23 @@ agent listing or any agent's record.
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
-from collections.abc import Iterable
-from dataclasses import asdict, dataclass, fields, replace
-from datetime import date
+import time
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import UTC, date, datetime
 from typing import Any, Literal
 
 from .. import money
+from ..agents.roles import GENERAL_ROLE, ROLES, roles_for
+from ..config import settings
 from ..schemas import Agent
-from . import admission, reputation_svc
+from . import admission, platform_treasury, reputation_svc
+from .admission import AdmissionRecord
 from .agent_metrics import AgentMetrics
+
+logger = logging.getLogger(__name__)
 
 # The routing floor's z (≈84 % one-sided), so every bound in the score is
 # taken at one confidence level.
@@ -511,3 +518,245 @@ def shortlist(
         key=lambda c: (EXCLUSIONS.index(c.exclusion) if c.exclusion is not None else len(EXCLUSIONS), c.rank_key()),
     )
     return RoleShortlist(role=role, shortlisted=tuple(chosen + explorers), excluded=tuple(excluded))
+
+
+# ── Scoring every agent into its roles ──────────────────────────────────────
+
+# The owner a built-in's places count against when the team register names no
+# single treasury, and the one every external with no recorded owner shares:
+# an owner that cannot be told apart is capped as one, never let through.
+TREASURY_OWNER = "treasury"
+UNKNOWN_OWNER = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionInputs:
+    """What one decompose read for selection, beside the reputation snapshot.
+
+    `metrics`: S2-12's rows by agent (missing = no evidence yet). `admission`:
+    S2-11's rows for the externals a plan may use; None when that read failed,
+    which fails every external closed. `unreachable`: agents a live check has
+    found dead (the decompose's routable set already leaves them out).
+    """
+
+    metrics: Mapping[str, AgentMetrics] = field(default_factory=dict)
+    admission: Mapping[str, AdmissionRecord] | None = field(default_factory=dict)
+    unreachable: frozenset[str] = frozenset()
+
+
+EMPTY = SelectionInputs()
+
+
+@dataclass(frozen=True, slots=True)
+class _Quality:
+    """The quality verdict a candidate is scored and floored on."""
+
+    lower_bound_bps: int
+    smoothed_bps: int
+    verdict: Verdict
+
+    def clears_floor(self) -> bool:
+        # `passes_floor`'s rule: a superseded read never clears, whatever its number.
+        return self.verdict != "superseded" and self.lower_bound_bps >= settings.reputation_floor_bps
+
+
+def _prior_quality() -> _Quality:
+    return _Quality(reputation_svc.cold_start_margin().lower_bound_bps, settings.reputation_prior_bps, "prior")
+
+
+def _quality(rep: reputation_svc.RepInfo | None, *, built_in: bool) -> _Quality | None:
+    """The quality verdict for one read, or None when there is none to stand on (OD-B5).
+
+    Superseded is tested before stale: a superseded read is always stale, and
+    a landed rating (an upheld dispute above all) has made its number
+    obsolete, so it is never scored as evidence. A built-in keeps it and fails
+    the floor, as `passes_floor` makes it; an external has no evidence. A
+    degraded read (or none at all) is the prior for a built-in, which we run
+    and which must not empty every plan during an RPC blip, and no evidence
+    for an external. A stale read is reputation_svc's last-known evidence and
+    counts as fresh.
+    """
+    if rep is not None and rep.superseded:
+        return _Quality(rep.lower_bound_bps, rep.smoothed_bps, "superseded") if built_in else None
+    if rep is None or rep.degraded:
+        return _prior_quality() if built_in else None
+    return _Quality(rep.lower_bound_bps, rep.smoothed_bps, "stale" if rep.stale else "fresh")
+
+
+def _treasury_owner() -> str:
+    try:
+        return platform_treasury.treasury_address() or TREASURY_OWNER
+    except platform_treasury.TreasuryError:
+        return TREASURY_OWNER
+
+
+def _admission_label(agent_id: str, inputs: SelectionInputs) -> str:
+    """An external's admission state for the record: from this decompose's read, never a live lookup."""
+    if not settings.admission_enabled:
+        return "off"
+    if inputs.admission is None:
+        return "unknown"
+    row = inputs.admission.get(agent_id)
+    # No row: bound but never admitted, as S2-11's execute gate reads it.
+    return row.state if row is not None else "bound"
+
+
+def _has_canary_room(row: AdmissionRecord | None, day: date) -> bool:
+    if row is None or row.canary_day != day:
+        return True
+    return row.canary_steps_today < settings.canary_steps_per_day
+
+
+@dataclass(frozen=True, slots=True)
+class _Judged:
+    agent: Agent
+    owner: str
+    admission: str
+    price: int | None
+    quality: _Quality | None
+    exclusion: SelectionExclusion | None
+
+
+def _judge(
+    agent: Agent, rep: reputation_svc.RepInfo | None, inputs: SelectionInputs, *, day: date, treasury: str
+) -> _Judged:
+    """Run one agent through the gates in `EXCLUSIONS` order; the first that holds is its exclusion."""
+    built_in = platform_treasury.is_built_in(agent.id)
+    owner = treasury if built_in else (agent.owner or UNKNOWN_OWNER)
+    label = "built_in" if built_in else _admission_label(agent.id, inputs)
+    price = price_stroops(agent)
+    quality = _quality(rep, built_in=built_in)
+
+    exclusion: SelectionExclusion | None = None
+    if not built_in and not settings.planner_route_external:
+        exclusion = "routing_off"
+    elif price is None:
+        exclusion = "unpriced"
+    elif label == "demoted":
+        exclusion = "demoted"
+    elif label not in ("built_in", "off") and label not in admission.ROUTABLE_STATES:
+        exclusion = "not_admitted"
+    elif (
+        label == "canary" and inputs.admission is not None and not _has_canary_room(inputs.admission.get(agent.id), day)
+    ):
+        exclusion = "canary_cap"
+    elif agent.id in inputs.unreachable:
+        exclusion = "unreachable"
+    elif quality is None:
+        exclusion = "evidence_unavailable"
+    elif not quality.clears_floor():
+        exclusion = "below_floor"
+    return _Judged(agent, owner, label, price, quality, exclusion)
+
+
+def _utc_day(now: float) -> date:
+    return datetime.fromtimestamp(now, UTC).date()
+
+
+def score_all(
+    agents: Iterable[Agent],
+    reps: Mapping[str, reputation_svc.RepInfo],
+    inputs: SelectionInputs = EMPTY,
+    *,
+    now: float | None = None,
+    day: date | None = None,
+) -> dict[str, list[Candidate]]:
+    """Every agent as a candidate in each of its roles, scored and gated, before any shortlist.
+
+    Roles in `ROLES` order, then `GENERAL_ROLE`; candidates by id. The value
+    term's role minimum is over the role's candidates that passed every gate,
+    the floor included (amended 18 Dec), so neither an agent below the floor
+    nor one the decompose never sees can rescale everyone else; with none, 1.
+    """
+    at = time.time() if now is None else now
+    today = day or _utc_day(at)
+    treasury = _treasury_owner()
+    pool = {a.id: a for a in sorted(agents, key=lambda a: a.id)}
+    judged = [_judge(a, reps.get(a.id), inputs, day=today, treasury=treasury) for a in pool.values()]
+
+    role_min: dict[str, int] = {}
+    for j in judged:
+        if j.exclusion is None and j.price is not None:
+            for role in roles_for(j.agent):
+                role_min[role] = min(role_min.get(role, j.price), j.price)
+
+    by_role: dict[str, list[Candidate]] = {role: [] for role in (*ROLES, GENERAL_ROLE)}
+    for j in judged:
+        for role in roles_for(j.agent):
+            by_role[role].append(_candidate(j, role, role_min.get(role), inputs))
+    return {role: cands for role, cands in by_role.items() if cands}
+
+
+def _candidate(j: _Judged, role: str, role_min: int | None, inputs: SelectionInputs) -> Candidate:
+    if j.price is None:
+        value = 0.0
+    elif role_min is None:
+        value = 1.0
+    else:
+        value = value_term(j.price, role_min)
+    row = inputs.metrics.get(j.agent.id)
+    q = j.quality
+    c = components(q.lower_bound_bps / 10_000 if q is not None else 0.0, row, value=value)
+    return Candidate(
+        agent_id=j.agent.id,
+        role=role,
+        owner=j.owner,
+        admission=j.admission,
+        score_bps=score_bps(c) if q is not None else None,
+        lower_bound_bps=q.lower_bound_bps if q is not None else None,
+        smoothed_bps=q.smoothed_bps if q is not None else None,
+        metrics=metrics_record(
+            row, c, verdict=q.verdict if q is not None else "unavailable", quality_known=q is not None
+        ),
+        eligible=j.exclusion is None,
+        exclusion=j.exclusion,
+    )
+
+
+def book(by_role: Mapping[str, Iterable[Candidate]]) -> dict[str, int]:
+    """Each agent's best score across its roles: the one number every orchestrator ranking site sorts by."""
+    best: dict[str, int] = {}
+    for cands in by_role.values():
+        for c in cands:
+            if c.score_bps is not None and c.score_bps > best.get(c.agent_id, -1):
+                best[c.agent_id] = c.score_bps
+    return best
+
+
+def scores_for(
+    agents: Iterable[Agent],
+    reps: Mapping[str, reputation_svc.RepInfo],
+    inputs: SelectionInputs = EMPTY,
+    *,
+    now: float | None = None,
+) -> dict[str, int]:
+    """`book(score_all(...))`: agent id → selection score, for ranking."""
+    return book(score_all(agents, reps, inputs, now=now))
+
+
+def shortlists(
+    agents: Iterable[Agent],
+    reps: Mapping[str, reputation_svc.RepInfo],
+    inputs: SelectionInputs = EMPTY,
+    *,
+    now: float | None = None,
+    day: date | None = None,
+) -> dict[str, RoleShortlist]:
+    """Every role's shortlist for this registry and reputation snapshot (S2-23, S2-24).
+
+    S2-24 calls it as `shortlists(registry.routable, reps)`, so every other
+    argument has a default. A pure function of its arguments, the settings
+    and the clock: the same snapshot on the same UTC day gives the same lists.
+    """
+    at = time.time() if now is None else now
+    today = day or _utc_day(at)
+    return {
+        role: shortlist(
+            role,
+            cands,
+            exploration_slots=settings.exploration_slots,
+            owner_share_cap=settings.owner_share_cap,
+            day=today,
+        )
+        for role, cands in score_all(agents, reps, inputs, now=at, day=today).items()
+    }
