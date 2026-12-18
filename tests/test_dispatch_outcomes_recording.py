@@ -196,7 +196,10 @@ def test_built_in_and_external_are_both_recorded_with_their_deadline(monkeypatch
     rows = _run(
         monkeypatch,
         "tsk_outcome_both",
-        {"agt_a": _Local({"summary": "done"}), "agt_ext": _external(200, {"summary": "built it"})},
+        {
+            "agt_a": _Local({"summary": "done"}),
+            "agt_ext": _external(200, {"summary": "built it", "critic_violations": []}),
+        },
         built_in={"agt_a"},
     )
 
