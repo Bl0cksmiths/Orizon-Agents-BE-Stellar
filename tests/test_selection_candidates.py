@@ -253,6 +253,10 @@ def test_an_unpriced_agent_is_excluded_with_no_value(routing_on: None) -> None:
         (_row("ext_a", "canary", steps_today=0, day=DAY), None, "canary"),
         (_row("ext_a", "canary", steps_today=3, day=DAY), "canary_cap", "canary"),
         (_row("ext_a", "canary", steps_today=3, day=date(2027, 1, 7)), None, "canary"),
+        # A day AHEAD of ours (the other instance's clock, or the deploy
+        # overlap's) is still spent: S2-11 counts the day monotonically.
+        (_row("ext_a", "canary", steps_today=3, day=date(2027, 1, 9)), "canary_cap", "canary"),
+        (_row("ext_a", "canary", steps_today=3, day=None), None, "canary"),
     ],
 )
 def test_admission_gates_an_external(
