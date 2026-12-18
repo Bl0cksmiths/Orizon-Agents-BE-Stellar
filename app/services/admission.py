@@ -63,7 +63,7 @@ from .dispatch_signing import (
     sign_dispatch,
 )
 from .pg_schema import create_schema
-from .store_errors import outage_boundary
+from .store_errors import StoreUnavailable, outage_boundary
 
 logger = logging.getLogger(__name__)
 
@@ -729,6 +729,56 @@ async def take_canary_slot(agent_id: str, *, today: date | None = None) -> Canar
         return "granted"
     record = await store.get(agent_id)
     return "capped" if record is not None and record.state == "canary" else "not_canary"
+
+
+# ── the execute gate (S2-11) ────────────────────────────────────
+
+
+async def execute_gate(agent_id: str, *, built_in: bool) -> str | None:
+    """Why this step must not be dispatched on admission grounds, or None to dispatch it.
+
+    None, with no I/O at all, for a built-in step and while ADMISSION_ENABLED
+    is off. For an external agent: `admitted` passes; `canary` passes when it
+    takes one of today's slots; every other state is refused. The sentence is
+    the buyer's trace line — it names the rule and the agent id, never
+    operator data — and the caller appends "not dispatched, not charged".
+
+    NEVER raises. The gate runs outside the run loop's per-step try, so an
+    exception here would fail the whole workflow and release the buyer's
+    authorization. Any failure refuses THIS step, fail closed: an agent whose
+    admission cannot be read is not one to send a buyer's step to.
+    """
+    if built_in or not settings.admission_enabled:
+        return None
+    try:
+        return await _gate(agent_id)
+    except StoreUnavailable:
+        logger.warning("admission gate: agent_id=%s store_unavailable — step refused", agent_id)
+        return f"{agent_id}'s admission record could not be read"
+    except Exception:
+        logger.exception("admission gate: agent_id=%s could not be checked — step refused", agent_id)
+        return f"{agent_id}'s admission could not be checked"
+
+
+async def _gate(agent_id: str) -> str | None:
+    """The gate's rule. Two passes at most: a `canary` row whose slot says "not canary" moved
+    in between (promoted, demoted, unbound) and is read once more; it is never a loop."""
+    store = get_admission_store()
+    for _ in range(2):
+        record = await store.get(agent_id)
+        # No row: bound (the step resolved to a worker) but never admitted.
+        state: AdmissionState = record.state if record is not None else "bound"
+        if state not in ROUTABLE_STATES:
+            return f"{agent_id} is not admitted ({state})"
+        if state == "admitted":
+            return None
+        verdict = await take_canary_slot(agent_id)
+        if verdict == "granted":
+            return None
+        if verdict == "capped":
+            return f"{agent_id} reached its canary limit of {settings.canary_steps_per_day} steps today"
+    logger.warning("admission gate: agent_id=%s state changed during the check twice — step refused", agent_id)
+    return f"{agent_id}'s admission changed while its step was checked"
 
 
 # ── the bind and unbind hooks ───────────────────────────────────
