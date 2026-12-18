@@ -17,6 +17,7 @@ import hashlib
 import logging
 import math
 import time
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, date, datetime
@@ -564,23 +565,72 @@ def _prior_quality() -> _Quality:
     return _Quality(reputation_svc.cold_start_margin().lower_bound_bps, settings.reputation_prior_bps, "prior")
 
 
-def _quality(rep: reputation_svc.RepInfo | None, *, built_in: bool) -> _Quality | None:
+# ── The last quality verdict (OD-B5, amended) ───────────────────────────────
+#
+# When a reputation read degrades (the RPC missed), an agent is judged on the
+# last quality verdict a real read gave it, if that is under a day old. Only
+# the verdict is kept — never a candidate — so admission, eligibility and
+# rank are judged afresh every time. Written only from fresh or stale reads,
+# in sorted-id order (so which entries the bound evicts depends on the agent
+# set, never the registry's order), and dropped the moment a rating lands.
+
+VERDICT_TTL_SECONDS = 86_400.0
+VERDICT_CACHE_MAX = 2_048
+
+
+@dataclass(frozen=True, slots=True)
+class CachedVerdict:
+    lower_bound_bps: int
+    smoothed_bps: int
+    read_at: float
+
+
+_last_verdicts: OrderedDict[str, CachedVerdict] = OrderedDict()
+
+
+def _remember(agent_id: str, q: _Quality, now: float) -> None:
+    _last_verdicts.pop(agent_id, None)
+    _last_verdicts[agent_id] = CachedVerdict(q.lower_bound_bps, q.smoothed_bps, now)
+    while len(_last_verdicts) > VERDICT_CACHE_MAX:
+        _last_verdicts.popitem(last=False)
+
+
+def cached_verdict(agent_id: str, *, now: float) -> CachedVerdict | None:
+    """The agent's last quality verdict from a real read, if under VERDICT_TTL_SECONDS old."""
+    cached = _last_verdicts.get(agent_id)
+    if cached is None or now - cached.read_at > VERDICT_TTL_SECONDS:
+        return None
+    return cached
+
+
+def clear_verdicts() -> None:
+    """Forget every cached verdict (tests, and nothing else)."""
+    _last_verdicts.clear()
+
+
+def _quality(rep: reputation_svc.RepInfo | None, *, agent_id: str, built_in: bool, now: float) -> _Quality | None:
     """The quality verdict for one read, or None when there is none to stand on (OD-B5).
 
-    Superseded is tested before stale: a superseded read is always stale, and
-    a landed rating (an upheld dispute above all) has made its number
-    obsolete, so it is never scored as evidence. A built-in keeps it and fails
-    the floor, as `passes_floor` makes it; an external has no evidence. A
-    degraded read (or none at all) is the prior for a built-in, which we run
-    and which must not empty every plan during an RPC blip, and no evidence
-    for an external. A stale read is reputation_svc's last-known evidence and
-    counts as fresh.
+    Superseded is tested first, before stale and before the cache: a
+    superseded read is always stale, and a landed rating (an upheld dispute
+    above all) has made its number obsolete, so it is neither scored as
+    evidence, nor cached, nor replaced from the cache. A built-in keeps it and
+    fails the floor, as `passes_floor` makes it; an external has no evidence.
+    A degraded read (or none) takes the cached verdict when there is one; else
+    the prior for a built-in, which we run and which must not empty every plan
+    during an RPC blip, and no evidence for an external. A stale read is
+    reputation_svc's last-known evidence and counts as fresh.
     """
     if rep is not None and rep.superseded:
         return _Quality(rep.lower_bound_bps, rep.smoothed_bps, "superseded") if built_in else None
     if rep is None or rep.degraded:
+        cached = cached_verdict(agent_id, now=now)
+        if cached is not None:
+            return _Quality(cached.lower_bound_bps, cached.smoothed_bps, "cached")
         return _prior_quality() if built_in else None
-    return _Quality(rep.lower_bound_bps, rep.smoothed_bps, "stale" if rep.stale else "fresh")
+    q = _Quality(rep.lower_bound_bps, rep.smoothed_bps, "stale" if rep.stale else "fresh")
+    _remember(agent_id, q, now)
+    return q
 
 
 def _treasury_owner() -> str:
@@ -618,14 +668,20 @@ class _Judged:
 
 
 def _judge(
-    agent: Agent, rep: reputation_svc.RepInfo | None, inputs: SelectionInputs, *, day: date, treasury: str
+    agent: Agent,
+    rep: reputation_svc.RepInfo | None,
+    inputs: SelectionInputs,
+    *,
+    now: float,
+    day: date,
+    treasury: str,
 ) -> _Judged:
     """Run one agent through the gates in `EXCLUSIONS` order; the first that holds is its exclusion."""
     built_in = platform_treasury.is_built_in(agent.id)
     owner = treasury if built_in else (agent.owner or UNKNOWN_OWNER)
     label = "built_in" if built_in else _admission_label(agent.id, inputs)
     price = price_stroops(agent)
-    quality = _quality(rep, built_in=built_in)
+    quality = _quality(rep, agent_id=agent.id, built_in=built_in, now=now)
 
     exclusion: SelectionExclusion | None = None
     if not built_in and not settings.planner_route_external:
@@ -672,7 +728,7 @@ def score_all(
     today = day or _utc_day(at)
     treasury = _treasury_owner()
     pool = {a.id: a for a in sorted(agents, key=lambda a: a.id)}
-    judged = [_judge(a, reps.get(a.id), inputs, day=today, treasury=treasury) for a in pool.values()]
+    judged = [_judge(a, reps.get(a.id), inputs, now=at, day=today, treasury=treasury) for a in pool.values()]
 
     role_min: dict[str, int] = {}
     for j in judged:
