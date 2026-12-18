@@ -199,13 +199,13 @@ def test_refusal_sentences_name_the_rule_and_carry_no_operator_data(monkeypatch,
 
 
 class _Local:
-    """A first-party worker that delivers."""
+    """A first-party worker that delivers an artifact, so a run that keeps it ends `complete`."""
 
     real = True
     name = "w.local"
 
     async def run(self, intent: str, rationale: str, context: dict[str, Any] | None = None) -> dict[str, Any]:
-        return {"summary": "done"}
+        return {"summary": "done", "artifact": {"title": "page", "preview_html": "<p>done</p>"}}
 
 
 def _external(calls: list[str]) -> eh.ExternalHttpWorker:
