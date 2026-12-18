@@ -154,6 +154,18 @@ class MetricsStore(Protocol):
 
     async def count_outcomes(self, agent_id: str) -> int: ...
 
+    async def recent_counted(
+        self, agent_id: str, *, since: float, classes: Iterable[str], limit: int
+    ) -> list[tuple[str, str | None]]:
+        """An external agent's newest `limit` counted outcomes from `since`, newest first (S2-11).
+
+        Counted means delivered, or failed with a class in `classes`; anything
+        else (`unclassified`) is filtered out BEFORE the limit, so the limit
+        is of counted outcomes. Built-in rows are never returned. Each item is
+        (outcome, failure_class).
+        """
+        ...
+
     async def upsert_metrics(self, metrics: AgentMetrics) -> AgentMetrics:
         """Write one derived row and return it as stored.
 
@@ -269,6 +281,21 @@ class InMemoryMetricsStore:
 
     async def count_outcomes(self, agent_id: str) -> int:
         return sum(1 for o in self.outcomes if o.agent_id == agent_id)
+
+    async def recent_counted(
+        self, agent_id: str, *, since: float, classes: Iterable[str], limit: int
+    ) -> list[tuple[str, str | None]]:
+        counted = frozenset(classes)
+        mine = [
+            o
+            for o in self.outcomes
+            if o.agent_id == agent_id
+            and o.executor == "external"
+            and o.at >= since
+            and (o.outcome == "delivered" or o.failure_class in counted)
+        ]
+        mine.sort(key=lambda o: o.at, reverse=True)
+        return [(o.outcome, o.failure_class) for o in mine[:limit]]
 
     async def upsert_metrics(self, metrics: AgentMetrics) -> AgentMetrics:
         current = self.metrics.get(metrics.agent_id)
@@ -597,6 +624,17 @@ SELECT count(*) FROM chain_events
 _SELECT_CURSORS_SQL = "SELECT contract, last_ledger, paging_token, updated_at FROM chain_cursor"
 _COUNT_EVENTS_SQL = "SELECT count(*) FROM chain_events WHERE contract = $1"
 _COUNT_OUTCOMES_SQL = "SELECT count(*) FROM dispatch_outcomes WHERE agent_id = $1"
+# S2-11's demotion read: the class filter sits in the WHERE, before the
+# LIMIT, so "the newest 10" are the newest 10 COUNTED. Served by
+# dispatch_outcomes_agent_at_idx (agent_id, at DESC); `id` breaks ties in
+# insertion order.
+_RECENT_COUNTED_SQL = """
+SELECT outcome, failure_class FROM dispatch_outcomes
+ WHERE agent_id = $1 AND executor = 'external' AND at >= $2
+   AND (outcome = 'delivered' OR failure_class = ANY($3::text[]))
+ ORDER BY at DESC, id DESC
+ LIMIT $4
+"""
 
 
 def _import_asyncpg() -> Any:
@@ -707,6 +745,14 @@ class PostgresMetricsStore:
     async def count_outcomes(self, agent_id: str) -> int:
         async with self._connection() as conn:
             return int(await conn.fetchval(_COUNT_OUTCOMES_SQL, agent_id))
+
+    @outage_boundary(STORE_NAME)
+    async def recent_counted(
+        self, agent_id: str, *, since: float, classes: Iterable[str], limit: int
+    ) -> list[tuple[str, str | None]]:
+        async with self._connection() as conn:
+            rows = await conn.fetch(_RECENT_COUNTED_SQL, agent_id, since, sorted(classes), limit)
+        return [(r["outcome"], r["failure_class"]) for r in rows]
 
     @outage_boundary(STORE_NAME)
     async def upsert_metrics(self, metrics: AgentMetrics) -> AgentMetrics:
