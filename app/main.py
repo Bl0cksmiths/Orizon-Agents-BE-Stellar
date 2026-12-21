@@ -1132,6 +1132,9 @@ class SelectionReadiness(BaseModel):
     one role; `roles` the roles with at least one agent shortlisted. Counts
     only: no agent id reaches this unauthenticated route. All zero, and
     `computed_at` null, until a decompose has scored since boot.
+
+    `routing_mode` is the ROUTING_MODE in force (S2-24): what an owner reads
+    after each flip, and after an undo, to see which one the process took.
     """
 
     computed_at: float | None
@@ -1140,13 +1143,20 @@ class SelectionReadiness(BaseModel):
     ranked: int
     roles: int
     excluded_by_reason: dict[str, int]
+    routing_mode: Literal["off", "admitted"]
 
 
 def _selection_readiness() -> SelectionReadiness:
     got = selection.coverage()
     if got is None:
         return SelectionReadiness(
-            computed_at=None, routable=0, with_metrics=0, ranked=0, roles=0, excluded_by_reason={}
+            computed_at=None,
+            routable=0,
+            with_metrics=0,
+            ranked=0,
+            roles=0,
+            excluded_by_reason={},
+            routing_mode=settings.routing_mode,
         )
     return SelectionReadiness(
         computed_at=got.computed_at,
@@ -1155,6 +1165,7 @@ def _selection_readiness() -> SelectionReadiness:
         ranked=got.ranked,
         roles=got.roles,
         excluded_by_reason=dict(got.excluded_by_reason),
+        routing_mode=settings.routing_mode,
     )
 
 
