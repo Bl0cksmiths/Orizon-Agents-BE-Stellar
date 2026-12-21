@@ -260,6 +260,20 @@ def fresh_selection():
     selection.reset()
 
 
+@pytest.fixture(autouse=True)
+def fresh_selection_records():
+    """Every test starts with no queued selection record, no writer and no store (S2-24).
+
+    The queue and the in-memory store live for the process, so one test's
+    plans would otherwise be the next test's operator counts.
+    """
+    from app.services import selection_store
+
+    selection_store.reset()
+    yield
+    selection_store.reset()
+
+
 @pytest.fixture
 def admitted_routing(monkeypatch: pytest.MonkeyPatch) -> None:
     """`ROUTING_MODE=admitted`, with every bound outside agent read as admitted (S2-24).
