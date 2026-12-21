@@ -54,6 +54,6 @@ def test_the_f027_two_step_shape_keeps_both_steps_in_either_order(proposed: tupl
     assert sorted(_final(proposed)) == sorted(proposed)
 
 
-@pytest.mark.xfail(strict=True, reason="S2-23 role-order tie-break (OD-C12)")
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S2-23 role-order tie-break (OD-C12)")
 def test_every_proposal_order_composes_to_one_final_order_in_role_order() -> None:
     assert {_final(p) for p in itertools.permutations(SITE)} == {SITE}
