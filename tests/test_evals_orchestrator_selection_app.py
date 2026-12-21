@@ -19,7 +19,7 @@ import pytest
 from app.agents.orchestrator import ModelPlan
 from app.agents.roles import ROLES
 from app.config import settings
-from app.llm import claude
+from app.llm import claude, spend
 from app.llm.errors import LLMUnavailable
 from app.llm.testing import FakeClaude
 from app.services import orchestrator_svc
@@ -198,3 +198,12 @@ def test_the_apps_daily_spend_cap_stops_the_run_before_anything_is_billed(shippe
     assert result.stopped is not None and result.stopped.startswith("the app's daily spend cap stopped planning")
     assert result.not_started == 282
     assert fake_claude.calls == []
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_a_selection_run_keeps_its_own_spend_ledger(live):
+    # Never the process's ledger, which DATABASE_URL may point at production's daily record.
+    before = spend.get_ledger()
+    PlannerPipeline(live=live)
+    after = spend.get_ledger()
+    assert after is not before and isinstance(after.store, spend.InMemorySpendStore)
