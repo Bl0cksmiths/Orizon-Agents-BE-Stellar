@@ -53,6 +53,7 @@ from app.services.refund_reconcile import (
     Decision,
     reconcile_claim,
 )
+from app.stellar import channels
 
 SETTLER = Keypair.random().public_key
 PAYER = Keypair.random().public_key
@@ -676,9 +677,11 @@ def test_a_young_claim_is_not_even_looked_up(store: DisputeStore, chain: Chain) 
 
 def test_the_timeout_the_sweep_assumes_is_the_one_refunds_are_built_with() -> None:
     """The NOT_FOUND rule is only sound while REFUND_TX_TIMEOUT_SECONDS is at
-    least the timeout the refund is actually built with."""
-    source = inspect.getsource(sc._send_server_signed)
-    assert f".set_timeout({REFUND_TX_TIMEOUT_SECONDS})" in source
+    least the timeout the refund is actually built with: on a channel inside a
+    fee bump (pool mode), or from the platform account (single mode)."""
+    assert channels.INNER_TIMEOUT_SECONDS == REFUND_TX_TIMEOUT_SECONDS
+    assert ".set_timeout(INNER_TIMEOUT_SECONDS)" in inspect.getsource(channels._build_inner)
+    assert f".set_timeout({REFUND_TX_TIMEOUT_SECONDS})" in inspect.getsource(sc._send_server_signed)
 
 
 # ── the pass ──────────────────────────────────────────────────────────────
