@@ -367,3 +367,91 @@ def test_one_pool_per_event_loop(monkeypatch: pytest.MonkeyPatch, platform: Keyp
     assert first is again
     assert other is not first
     assert channels.snapshot() == other.snapshot()
+
+
+# ── the boot check ──────────────────────────────────────────────
+
+
+class _Ledger:
+    """The read server's `load_account`: accounts that exist, are missing, or fail."""
+
+    def __init__(self, *, missing: set[str] = frozenset(), failing: set[str] = frozenset(), slow: float = 0.0):
+        self.missing = missing
+        self.failing = failing
+        self.slow = slow
+        self.read: list[str] = []
+
+    def load_account(self, account_id: str) -> Any:
+        from stellar_sdk import Account
+        from stellar_sdk.exceptions import AccountNotFoundException
+
+        self.read.append(account_id)
+        time.sleep(self.slow)
+        if account_id in self.missing:
+            raise AccountNotFoundException(account_id)
+        if account_id in self.failing:
+            raise ConnectionError("rpc unreachable")
+        return Account(account_id, 1)
+
+
+def _boot_check(monkeypatch: pytest.MonkeyPatch, ledger: _Ledger) -> channels.ChannelPool:
+    def server(*, submit: bool = False) -> _Ledger:
+        assert not submit, "the boot check is a read"
+        return ledger
+
+    monkeypatch.setattr(sc, "_server", server)
+
+    async def go() -> channels.ChannelPool:
+        await channels.verify_on_ledger()
+        return channels.get_pool()
+
+    return asyncio.run(go())
+
+
+def test_boot_check_disables_a_channel_the_ledger_does_not_hold(
+    monkeypatch: pytest.MonkeyPatch, platform: Keypair, caplog: pytest.LogCaptureFixture
+) -> None:
+    _pool(monkeypatch, 3)
+    gone = CHANNEL_KEYS[1].public_key
+    ledger = _Ledger(missing={gone})
+
+    with caplog.at_level("WARNING", logger="app.stellar.channels"):
+        pool = _boot_check(monkeypatch, ledger)
+
+    assert ledger.read == [kp.public_key for kp in CHANNEL_KEYS[:3]]
+    assert [ch.state for ch in pool.channels] == ["free", "disabled", "free"]
+    [line] = [r.getMessage() for r in caplog.records]
+    assert _short(gone) in line
+    assert "disabled" in line
+
+
+def test_boot_check_leaves_an_unreadable_channel_in_the_pool(
+    monkeypatch: pytest.MonkeyPatch, platform: Keypair, caplog: pytest.LogCaptureFixture
+) -> None:
+    _pool(monkeypatch, 2)
+
+    with caplog.at_level("WARNING", logger="app.stellar.channels"):
+        pool = _boot_check(monkeypatch, _Ledger(failing={CHANNEL_KEYS[0].public_key}))
+
+    assert [ch.state for ch in pool.channels] == ["free", "free"]
+    assert [_short(CHANNEL_KEYS[0].public_key) in r.getMessage() for r in caplog.records] == [True]
+
+
+def test_boot_check_is_bounded_per_channel(monkeypatch: pytest.MonkeyPatch, platform: Keypair) -> None:
+    monkeypatch.setattr(channels, "VERIFY_TIMEOUT_SECONDS", 0.02)
+    _pool(monkeypatch, 2)
+    started = time.monotonic()
+
+    pool = _boot_check(monkeypatch, _Ledger(slow=0.2))
+
+    assert time.monotonic() - started < 0.35
+    assert [ch.state for ch in pool.channels] == ["free", "free"]
+
+
+def test_boot_check_reads_nothing_in_single_mode(monkeypatch: pytest.MonkeyPatch, platform: Keypair) -> None:
+    ledger = _Ledger()
+
+    pool = _boot_check(monkeypatch, ledger)
+
+    assert pool.mode == "single"
+    assert ledger.read == []
