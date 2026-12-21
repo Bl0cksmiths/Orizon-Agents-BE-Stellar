@@ -9,7 +9,9 @@ signature checks run on the real shapes. Nothing reaches a network.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import threading
 import time
 from typing import Any
 
@@ -477,3 +479,227 @@ def test_single_mode_never_signs_twice_with_the_platform_key(monkeypatch, platfo
     [envelope] = rpc.sent
     assert envelope.transaction.operations[0].source is None
     assert len(envelope.signatures) == 1
+
+
+# ── the entry point: lease, send, poll, and what happens to the channel ──
+
+
+def _poll(monkeypatch: pytest.MonkeyPatch, outcome: Any = "SUCCESS") -> list[str]:
+    """Answer `client._poll_final` with `outcome`: a status, "timeout", or an exception to raise."""
+    polled: list[str] = []
+
+    async def fake(tx_hash: str, finalize: Any) -> dict[str, Any]:
+        polled.append(tx_hash)
+        if isinstance(outcome, Exception):
+            raise outcome
+        if outcome == "timeout":
+            return {"hash": tx_hash, "status": "timeout"}
+        return {"hash": tx_hash, "status": outcome, "ledger": 7, "result": None}
+
+    monkeypatch.setattr(sc, "_poll_final", fake)
+    return polled
+
+
+def _invoke(**kwargs: Any) -> tuple[Any, channels.ChannelPool]:
+    """`channels.invoke` once on a fresh loop: (its result or exception, the pool it used)."""
+
+    async def go() -> tuple[Any, channels.ChannelPool]:
+        try:
+            result: Any = await channels.invoke(CONTRACT, "transfer", ARGS, **kwargs)
+        except Exception as e:
+            result = e
+        return result, channels.get_pool()
+
+    return asyncio.run(go())
+
+
+def test_invoke_returns_the_polled_result_and_frees_the_channel(monkeypatch, pool) -> None:
+    rpc = _rpc(monkeypatch, FakeRpc())
+    polled = _poll(monkeypatch)
+
+    result, used = _invoke()
+
+    outer = rpc.sent[0].hash_hex()
+    assert result == {"hash": outer, "status": "SUCCESS", "ledger": 7, "result": None}
+    assert polled == [outer]
+    assert used.mode == "pool"
+    assert [ch.state for ch in used.channels] == ["free"] * 4
+    assert used.channels[0].next_seq == LEDGER_SEQ + 2
+
+
+def test_invoke_passes_the_auth_signer_to_the_channel_send(monkeypatch, pool) -> None:
+    rpc = _rpc(monkeypatch, FakeRpc())
+    _poll(monkeypatch)
+
+    _invoke(auth_signer=ARBITER)
+
+    [op] = rpc.sent[0].transaction.inner_transaction_envelope.transaction.operations
+    assert op.source.account_id == ARBITER.public_key
+
+
+def test_poll_timeout_returns_timeout_and_quarantines(monkeypatch, pool) -> None:
+    _rpc(monkeypatch, FakeRpc())
+    _poll(monkeypatch, "timeout")
+    before = time.time()
+
+    result, used = _invoke()
+
+    assert result["status"] == "timeout"
+    ch = used.channels[0]
+    assert ch.state == "quarantined"
+    assert ch.next_seq is None
+    # Until the transaction can no longer land: built + 30 s + the margin.
+    held_for = channels.INNER_TIMEOUT_SECONDS + channels.QUARANTINE_MARGIN_SECONDS
+    assert before + held_for <= ch.quarantined_until <= time.time() + held_for
+
+
+def test_poll_exception_raises_in_flight_with_outer_hash_and_quarantines(monkeypatch, pool) -> None:
+    rpc = _rpc(monkeypatch, FakeRpc())
+    _poll(monkeypatch, ConnectionError("rpc gone mid-poll"))
+
+    result, used = _invoke()
+
+    assert isinstance(result, sc.InFlightError)
+    assert result.tx_hash == rpc.sent[0].hash_hex()
+    assert used.channels[0].state == "quarantined"
+
+
+def test_send_exception_is_in_flight_and_quarantines(monkeypatch, pool) -> None:
+    rpc = _rpc(monkeypatch, FakeRpc([ConnectionError("the connection dropped after the send")]))
+    polled = _poll(monkeypatch)
+
+    result, used = _invoke()
+
+    assert isinstance(result, sc.InFlightError)
+    assert result.tx_hash == rpc.sent[0].hash_hex()
+    assert polled == []
+    assert used.channels[0].state == "quarantined"
+    assert used.channels[0].next_seq is None
+
+
+def test_a_final_refusal_frees_the_channel_at_once(monkeypatch, pool) -> None:
+    _rpc(monkeypatch, FakeRpc([(SendTransactionStatus.ERROR, _result(Code.txBAD_AUTH))]))
+    polled = _poll(monkeypatch)
+
+    result, used = _invoke()
+
+    assert type(result) is sc.NotSubmittedError
+    assert polled == []
+    assert [ch.state for ch in used.channels] == ["free"] * 4
+
+
+def test_a_contract_rejection_reaches_the_caller_as_itself(monkeypatch, pool) -> None:
+    _rpc(monkeypatch, FakeRpc(reject="HostError: Error(Contract, #7)\n\nEvent log"))
+    _poll(monkeypatch)
+
+    result, used = _invoke()
+
+    assert isinstance(result, sc.ContractError)
+    assert result.code == 7
+    assert used.channels[0].state == "free"
+
+
+def test_single_mode_invoke_sends_todays_envelope_from_the_platform(monkeypatch, platform) -> None:
+    rpc = _rpc(monkeypatch, FakeRpc())
+    polled = _poll(monkeypatch)
+
+    result, used = _invoke()
+
+    [envelope] = rpc.sent
+    assert not isinstance(envelope, FeeBumpTransactionEnvelope)
+    assert envelope.transaction.source.account_id == PLATFORM.public_key
+    assert result["hash"] == envelope.hash_hex() == polled[0]
+    assert used.mode == "single"
+    assert used.channels[0].state == "free"
+
+
+def test_single_mode_invoke_passes_the_auth_signer(monkeypatch, platform) -> None:
+    rpc = _rpc(monkeypatch, FakeRpc())
+    _poll(monkeypatch)
+
+    _invoke(auth_signer=ARBITER)
+
+    [envelope] = rpc.sent
+    assert envelope.transaction.operations[0].source.account_id == ARBITER.public_key
+    assert _verifies(ARBITER, envelope)
+
+
+def test_single_mode_poll_failure_is_in_flight_and_never_quarantines(monkeypatch, platform) -> None:
+    rpc = _rpc(monkeypatch, FakeRpc())
+    _poll(monkeypatch, ConnectionError("rpc gone mid-poll"))
+
+    result, used = _invoke()
+
+    assert isinstance(result, sc.InFlightError)
+    assert result.tx_hash == rpc.sent[0].hash_hex()
+    assert used.channels[0].state == "free"
+
+
+class _GatedRpc(FakeRpc):
+    """Holds the send until the test opens the gate, as a slow RPC would."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.gate = threading.Event()
+
+    def send_transaction(self, envelope: FeeBumpTransactionEnvelope) -> _Sent:
+        self.entered.set()
+        self.gate.wait(5)
+        return super().send_transaction(envelope)
+
+
+def test_a_cancelled_invoke_holds_the_channel_until_its_send_returns(monkeypatch, pool) -> None:
+    """The caller is gone but its worker thread is not: it may still send on
+    the channel, so the channel stays out until it returns, then is
+    quarantined, since what it sent may land."""
+    rpc = _rpc(monkeypatch, _GatedRpc())
+    _poll(monkeypatch)
+
+    async def go() -> channels.Channel:
+        task = asyncio.create_task(channels.invoke(CONTRACT, "transfer", ARGS))
+        await asyncio.to_thread(rpc.entered.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        ch = channels.get_pool().channels[0]
+        assert ch.state == "quarantined"
+        assert ch.quarantined_until == float("inf")
+        rpc.gate.set()
+        for _ in range(200):
+            if ch.quarantined_until != float("inf"):
+                break
+            await asyncio.sleep(0.01)
+        return ch
+
+    ch = asyncio.run(go())
+
+    assert len(rpc.sent) == 1
+    assert ch.state == "quarantined"
+    assert ch.quarantined_until <= time.time() + channels.INNER_TIMEOUT_SECONDS + channels.QUARANTINE_MARGIN_SECONDS
+
+
+def test_a_cancelled_poll_quarantines_the_channel(monkeypatch, pool) -> None:
+    # Sent and PENDING: whatever the caller does now, the transaction may land.
+    _rpc(monkeypatch, FakeRpc())
+    polling = threading.Event()
+
+    async def hanging(tx_hash: str, finalize: Any) -> dict[str, Any]:
+        polling.set()
+        await asyncio.sleep(60)
+        raise AssertionError("never answered")
+
+    monkeypatch.setattr(sc, "_poll_final", hanging)
+
+    async def go() -> channels.Channel:
+        task = asyncio.create_task(channels.invoke(CONTRACT, "transfer", ARGS))
+        await asyncio.to_thread(polling.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return channels.get_pool().channels[0]
+
+    ch = asyncio.run(go())
+
+    assert ch.state == "quarantined"
+    assert ch.next_seq is None
