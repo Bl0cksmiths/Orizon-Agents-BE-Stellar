@@ -38,7 +38,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from stellar_sdk import Account, Keypair, TransactionBuilder
 from stellar_sdk import xdr as stellar_xdr
@@ -72,6 +72,8 @@ MAX_SEQ_RETRIES = 2
 FEE_BUMP_BASE_FEE = 100
 
 ChannelState = Literal["free", "busy", "quarantined", "disabled"]
+
+T = TypeVar("T")
 
 
 class ChannelBusyError(sc.NotSubmittedError):
@@ -364,6 +366,91 @@ def _refusal(result_xdr: str | None) -> Literal["bad_seq", "final"]:
     if result.code == stellar_xdr.TransactionResultCode.txFEE_BUMP_INNER_FAILED and result.inner_result_pair:
         codes.add(result.inner_result_pair.result.result.code)
     return "bad_seq" if stellar_xdr.TransactionResultCode.txBAD_SEQ in codes else "final"
+
+
+async def invoke(
+    contract_id: str,
+    function_name: str,
+    args: list[Any],
+    *,
+    auth_signer: Keypair | None = None,
+) -> dict[str, Any]:
+    """Submit one backend-signed contract call and wait for its outcome (R-02).
+
+    The one entry point for every backend-signed write, with the return shape
+    (`hash`, `status`, `ledger`, `result`) and the exception types of
+    `client.invoke_with_server_key_async`: `NotSubmittedError` (a
+    `ContractError` or a `ChannelBusyError` included) when nothing reached the
+    network, `InFlightError` with the outer hash when it may have. A poll that
+    runs out answers `status: "timeout"`, as before.
+
+    `auth_signer` is the key the call's `require_auth` names when that is not
+    the platform key (S2-30's arbiter): the invoke operation's source and an
+    inner signer. The platform key pays the fee either way.
+
+    Pool mode leases a channel from before the build until the poll ends; a
+    channel whose transaction may still land (a timeout, a lost send or poll,
+    a cancelled caller) is quarantined until it cannot. Single mode sends
+    today's envelope from the platform account, one submit at a time.
+    """
+    pool = get_pool()
+    deadline = time.monotonic() + LEASE_WAIT_SECONDS
+    if not pool.fee_bump:
+        return await _invoke_single(pool, deadline, contract_id, function_name, args, auth_signer)
+    async with pool.lease(deadline) as ch:
+        send = asyncio.ensure_future(
+            asyncio.to_thread(send_on_channel, ch, contract_id, function_name, args, op_signer=auth_signer)
+        )
+        try:
+            tx_hash, built_at = await _sent(pool, ch, send)
+        except sc.InFlightError:
+            pool.quarantine(ch, time.time())  # built before now, so this outlasts it
+            raise
+        try:
+            result = await sc._poll_final(tx_hash, sc._finalize_invoke)
+        except asyncio.CancelledError:
+            pool.quarantine(ch, built_at)
+            raise
+        except Exception as e:
+            pool.quarantine(ch, built_at)
+            raise sc.InFlightError(f"poll failed: {e}", tx_hash) from e
+        if result.get("status") == "timeout":
+            pool.quarantine(ch, built_at)
+        return result
+
+
+async def _invoke_single(
+    pool: ChannelPool,
+    deadline: float,
+    contract_id: str,
+    function_name: str,
+    args: list[Any],
+    auth_signer: Keypair | None,
+) -> dict[str, Any]:
+    """Single mode: `client._send_server_signed` and its poll, unchanged, one submit at a time."""
+    async with pool.lease(deadline) as slot:
+        send = asyncio.ensure_future(
+            asyncio.to_thread(sc._send_server_signed, contract_id, function_name, args, op_signer=auth_signer)
+        )
+        tx_hash = await _sent(pool, slot, send)
+        try:
+            return await sc._poll_final(tx_hash, sc._finalize_invoke)
+        except Exception as e:
+            # Sent and PENDING, then the poll raised: the transaction may land.
+            raise sc.InFlightError(f"poll failed: {e}", tx_hash) from e
+
+
+async def _sent(pool: ChannelPool, ch: Channel, send: asyncio.Future[T]) -> T:
+    """The answer of a send running in a worker thread.
+
+    If the caller is cancelled meanwhile, the thread still runs and may still
+    send on `ch`, so the channel is held until it returns.
+    """
+    try:
+        return await asyncio.shield(send)
+    except asyncio.CancelledError:
+        pool.hold_until_done(ch, send)
+        raise
 
 
 # The pool for the running event loop: built on first use, and again for a new
