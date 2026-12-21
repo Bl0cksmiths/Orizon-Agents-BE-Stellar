@@ -7,6 +7,7 @@ import re
 import pytest
 
 from app.agents.role_cards import ROLE_CARDS, card_for
+from app.agents.roles import ROLES
 from app.seed import _SEED
 
 SEEDED_IDS = [row[0] for row in _SEED]
@@ -33,21 +34,40 @@ def test_a_card_renders_as_one_line_that_cannot_pass_for_an_entry(agent_id: str)
     assert "; use when: " in line
 
 
-@pytest.mark.parametrize("agent_id", SEEDED_IDS)
-def test_a_card_names_only_agents_that_exist(agent_id: str) -> None:
-    # A card that taught a handoff to an agent the catalog does not have would
-    # teach the planner a pipeline it cannot build.
-    named = set(re.findall(r"\b[a-z]+(?:\.[a-z0-9]+)+\b", ROLE_CARDS[agent_id].render()))
+# The one card that names an agent: code_review's worker reads code.gen's
+# single-file artifact and nothing else, and a card must stay true to its worker.
+NAMED_AGENTS = {"agt_12r0": {"code.gen"}}
 
-    assert named <= SEEDED_NAMES, named - SEEDED_NAMES
+
+@pytest.mark.parametrize("agent_id", SEEDED_IDS)
+def test_a_card_names_roles_not_agents(agent_id: str) -> None:
+    # A card is part of the guidance every agent in a role competes under, so
+    # its handoffs name roles (S2-23): a card that taught a handoff to one
+    # particular agent would be a built-in preference in the trusted prompt.
+    text = ROLE_CARDS[agent_id].render()
+    named = set(re.findall(r"\b[a-z]+(?:\.[a-z0-9]+)+\b", text))
+    roles = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", text))
+
+    assert named == NAMED_AGENTS.get(agent_id, set())
+    assert named <= SEEDED_NAMES
+    assert roles <= set(ROLES), roles - set(ROLES)
 
 
 def test_a_card_renders_in_its_pinned_shape() -> None:
     assert ROLE_CARDS["agt_08j2"].render() == (
         "does: seals the finished build and issues a preview link; "
-        "reads: the latest code artifact (after code.critic when it ran); "
+        "reads: the latest build output (after code_review when it ran), from any build agent; "
         "hands on: the sealed build and its preview link, as the last step; "
-        "use when: a build should be live, shared or deployed; never without a code builder before it"
+        "use when: a build should be live, shared or deployed; never without a build role before it"
+    )
+
+
+def test_the_review_card_stays_true_to_its_worker() -> None:
+    assert ROLE_CARDS["agt_12r0"].render() == (
+        "does: reviews and fixes a code.gen build: accessibility, polish, edge cases; "
+        "reads: the platform's code.gen single-file artifact only, with the copy and tokens it was built from; "
+        "hands on: the improved artifact, for deploy to seal; "
+        "use when: right after code.gen; never for a build_react project"
     )
 
 
