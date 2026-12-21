@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Any, NamedTuple, Protocol
+from typing import Any, Literal, NamedTuple, Protocol
 
 from pydantic import ValidationError
 
@@ -20,7 +20,7 @@ from ..agents.model_factory import claude_workers
 from ..agents.orchestrator import draft_plan, orchestrator_agent
 from ..agents.registry import get_worker
 from ..agents.role_cards import card_for
-from ..agents.roles import BUILT_IN_ROLE, GENERAL_ROLE, ROLES
+from ..agents.roles import BUILT_IN_ROLE, GENERAL_ROLE, ROLES, roles_for
 from ..agents.workers.base import ModelWorker
 from ..agents.workers.claude_only import ClaudeOnlyWorker
 from ..agents.workers.context import CODE_GEN as CODE_GEN_ROLE
@@ -1619,10 +1619,61 @@ def _canary_room(agent_id: str, canary_used: dict[str, int], shortlist: _Shortli
     return True
 
 
+# The reason a legacy (OpenAI) step carries: that planner's output has no
+# reason field, and its path stays as it was (D-14).
+LEGACY_REASON = "legacy planner: no reason recorded"
+
+
+class _Kept(NamedTuple):
+    """A step the clamp kept, with the choice behind it: what S2-24 records."""
+
+    step: PlanStep
+    role: str
+    reason: str
+    # Whether the agent held its role's exploration slot.
+    exploration: bool
+
+
+# Why the clamp dropped a step. Logged, never stored. The per-plan canary cap
+# is not here: it is S2-11's drop, logged where it is made (`_canary_room`).
+RejectionCode = Literal["off_shortlist", "off_role", "no_reason", "not_routable", "unreachable", "duplicate"]
+
+
+class _Rejected(NamedTuple):
+    agent_id: str
+    role: str
+    why: RejectionCode
+
+
 class _Clamped(NamedTuple):
     steps: list[PlanStep]
     # Offered agents whose endpoint was found dead WHILE the planner ran.
     went_unreachable: dict[str, Agent]
+    # The same steps as `steps`, in order, with their role, reason and slot.
+    kept: tuple[_Kept, ...] = ()
+    rejected: tuple[_Rejected, ...] = ()
+
+
+def _sole_plan_role(agent_id: str, shortlist: _Shortlist) -> str:
+    """The one role `agent_id` was offered under; "" when it was offered under none or several."""
+    offered_in = [role for role, ids in shortlist.offered_by_role.items() if agent_id in ids]
+    return offered_in[0] if len(offered_in) == 1 else ""
+
+
+def _step_role(step: _ProposedStep, shortlist: _Shortlist) -> str:
+    """The role a proposed step is in: the one it names, else the only one its agent was offered under.
+
+    A legacy step names none (its schema has no role); a Claude step must, and
+    a blank one is read as its agent's only offered role rather than guessed
+    between several.
+    """
+    named = str(getattr(step, "role", "") or "").strip()
+    return named or _sole_plan_role(step.agent_id, shortlist)
+
+
+def _explores(agent_id: str, role: str, shortlist: _Shortlist) -> bool:
+    listed = shortlist.roles.get(role)
+    return listed is not None and any(c.agent_id == agent_id and c.exploration for c in listed.shortlisted)
 
 
 def _clamp(
@@ -1638,7 +1689,22 @@ def _clamp(
     empty-plan fallback by the same road as a plan the clamp emptied. Every
     planner goes through here — the legacy one and Claude — so the floor, the
     allowlist and the dead-endpoint check cannot differ between them.
+
+    A shortlist offered by role (the Claude planner's, S2-23) also holds each
+    step to the role it names: its agent must be listed under that role, and
+    the step must give a reason. The legacy shortlist is one flat list, so its
+    steps are held to it alone and carry `LEGACY_REASON`. Every drop is logged
+    once as `selection_rejected`, with the role and agent but never the
+    reason, which can echo the request.
     """
+    by_role = bool(shortlist.offered_by_role)
+    kept: list[_Kept] = []
+    rejected: list[_Rejected] = []
+
+    def reject(agent_id: str, role: str, why: RejectionCode) -> None:
+        rejected.append(_Rejected(agent_id, role, why))
+        logger.info("selection_rejected plan_role=%s agent=%s why=%s", role or "-", agent_id, why)
+
     cleaned: list[PlanStep] = []
     # (agent, rationale) pairs already kept. A repeated pair is the same paid
     # work bought twice — whitespace and case are the model's, not the task's.
@@ -1654,6 +1720,7 @@ def _clamp(
             # Capped on the steps KEPT, so an invented id the clamp drops
             # never costs the plan a legitimate step.
             break
+        role = _step_role(step, shortlist)
         if step.agent_id not in shortlist.offered:
             # The planner may only route to what it was OFFERED. The block is
             # what it was SHOWN and this is what it RETURNED, and the two are
@@ -1666,7 +1733,22 @@ def _clamp(
             # makes the floor a gate rather than a suggestion, and it is also
             # why no step can ever share an agent with an exclusion notice:
             # every excluded agent is, by construction, not offered.
+            reject(step.agent_id, role, "off_shortlist")
             continue
+        if by_role and step.agent_id not in shortlist.offered_by_role.get(role, frozenset()):
+            # Offered, but not for this work: a copywriter named for the build.
+            # The role is what the step hands on and what the agent is judged
+            # in, so an agent may take only a role it was listed under.
+            reject(step.agent_id, role, "off_role")
+            continue
+        reason = str(getattr(step, "reason", "") or "").strip()
+        if not reason:
+            if by_role:
+                # The planner must say why this agent, on the evidence it was
+                # shown: a pick with no reason is one nobody can audit.
+                reject(step.agent_id, role, "no_reason")
+                continue
+            reason = LEGACY_REASON
         agent = state.agents.get(step.agent_id)
         if not agent or not _is_listed(agent) or not is_dispatchable(agent.id) or not plannable(agent):
             # Offered, but no longer routable at the point of use. The
@@ -1678,12 +1760,15 @@ def _clamp(
             # again here rather than trusted from the snapshot: a delisted
             # agent reaching /execute is the whole bug, and a step with nothing
             # to execute it would only reach /execute's unknown-agent skip.
+            reject(step.agent_id, role, "not_routable")
             continue
         if reachability.is_failing(agent.id):
             went_unreachable[agent.id] = agent
+            reject(agent.id, role, "unreachable")
             continue
         rationale = step.rationale.strip()
         if (agent.id, rationale.casefold()) in seen:
+            reject(agent.id, role, "duplicate")
             continue
         if not _canary_room(agent.id, canary_used, shortlist):
             # After the dedupe, so a repeated pair never uses the room. The
@@ -1697,28 +1782,30 @@ def _clamp(
             continue
         seen.add((agent.id, rationale.casefold()))
         info = reps.get(agent.id)
-        cleaned.append(
-            PlanStep(
-                agent_id=agent.id,
-                agent_name=agent.name,
-                rationale=rationale,
-                price_stroops=money.to_stroops(agent.price),
-                est_eta_seconds=max(0.3, min(step.est_eta_seconds, 3.0)),
-                # The model's own tier, never above the plan's: a step cannot be
-                # harder than the request it is part of, and the cap is what keeps
-                # an over-eager plan off the most expensive model.
-                tier=_capped_tier(step.tier, plan_tier),
-                # An OFFERED agent below the floor can only be one the
-                # starvation backstop re-admitted, which already carries a
-                # `floor_relaxed` notice — so the inline flag and the notice
-                # agree, as they do on the kit path. Recomputed from the same
-                # snapshot rather than trusted from the model's output, whose
-                # copy of this field is whatever it chose to write.
-                degraded=not reputation_svc.passes_floor(info),
-                **_rep_fields(info),
-            )
+        planned_step = PlanStep(
+            agent_id=agent.id,
+            agent_name=agent.name,
+            rationale=rationale,
+            price_stroops=money.to_stroops(agent.price),
+            est_eta_seconds=max(0.3, min(step.est_eta_seconds, 3.0)),
+            # The model's own tier, never above the plan's: a step cannot be
+            # harder than the request it is part of, and the cap is what keeps
+            # an over-eager plan off the most expensive model.
+            tier=_capped_tier(step.tier, plan_tier),
+            # An OFFERED agent below the floor can only be one the
+            # starvation backstop re-admitted, which already carries a
+            # `floor_relaxed` notice — so the inline flag and the notice
+            # agree, as they do on the kit path. Recomputed from the same
+            # snapshot rather than trusted from the model's output, whose
+            # copy of this field is whatever it chose to write.
+            degraded=not reputation_svc.passes_floor(info),
+            **_rep_fields(info),
         )
-    return _Clamped(cleaned, went_unreachable)
+        cleaned.append(planned_step)
+        # A legacy step names no role: it is recorded in its agent's first.
+        role = role if by_role else roles_for(agent)[0]
+        kept.append(_Kept(planned_step, role, reason, _explores(agent.id, role, shortlist)))
+    return _Clamped(cleaned, went_unreachable, tuple(kept), tuple(rejected))
 
 
 # ── Plan composition: the handoffs a step depends on must exist ───────────
