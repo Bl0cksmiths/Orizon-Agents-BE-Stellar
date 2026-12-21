@@ -733,6 +733,28 @@ class Settings(BaseSettings):
     # On: externals compete on merit again, under the reputation floor and the
     # reachability check, exactly as before this switch existed.
     planner_route_external: bool = False
+    # Which outside agents a plan may route to (S2-24, CANON §5).
+    # off: none — plans use the platform's built-in agents only, and the plan
+    # card says so once (`external_not_routed`).
+    # admitted: a bound outside agent while its admission state is canary or
+    # admitted (S2-10/S2-11); it still faces the selection score, the role
+    # shortlist and the planner, and canary caps and demotion apply.
+    # Set in the Render dashboard; `off` is the undo, with no new build.
+    routing_mode: Literal["off", "admitted"] = "off"
+
+    @model_validator(mode="after")
+    def _routing_needs_admission(self) -> "Settings":
+        """Refuse `admitted` routing with the admission gate off.
+
+        With the gate off no agent is probed, so every outside agent reads
+        `bound` and the mode would route nobody while claiming to route on
+        admission. Turn routing off first (or change both in one save): a
+        refused boot on Render is an outage.
+        """
+        if self.routing_mode == "admitted" and not self.admission_enabled:
+            raise ValueError("ROUTING_MODE=admitted requires ADMISSION_ENABLED=true")
+        return self
+
     # Canary exposure and demotion (S2-11, CANON §5, ADR 0018). Inert unless
     # ADMISSION_ENABLED is on, and then only for external agents. A `canary`
     # agent takes at most CANARY_STEPS_PER_DAY buyer steps per UTC day,
