@@ -2277,6 +2277,7 @@ def _finish_free_form(
         stages=pipeline.stages_with(planner_fallback) if pipeline else [],
     )
     state.add_plan(stored)
+    _record_selection(stored, shortlist.roles)
 
     return DecomposeResponse(
         plan_id=plan_id,
