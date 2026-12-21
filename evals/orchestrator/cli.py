@@ -354,7 +354,7 @@ def _git(rev: str) -> str:
     """`rev`'s short commit in this checkout, or "unknown" where git cannot say."""
     try:
         done = subprocess.run(
-            ["git", "rev-parse", "--short", rev],
+            ["git", "rev-parse", "--verify", "--quiet", "--short", f"{rev}^{{commit}}"],
             cwd=Path(__file__).parent,
             capture_output=True,
             text=True,
@@ -363,7 +363,7 @@ def _git(rev: str) -> str:
         )
     except (OSError, subprocess.SubprocessError):
         return "unknown"
-    return done.stdout.strip() or "unknown"
+    return done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else "unknown"
 
 
 def _select_eval(args: argparse.Namespace) -> int:
