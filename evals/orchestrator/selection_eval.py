@@ -32,7 +32,8 @@ role-grouped block and operator cards), fake unless `--live`.
 
 Money: the runner plans fixture by fixture, every rep of a fixture before the
 next, so each cached system prefix (the planner prompt plus one fixture's
-block in one listing order) is written once and read while warm. A live call
+block in one listing order) is written once, by a first call that runs alone,
+and read while warm. A live call
 is not started once measured spend plus what calls in flight may still spend
 plus its own ceiling would pass the cap (`runner._Meter`).
 """
@@ -527,8 +528,16 @@ async def run(
             return obs
 
     for group in jobs(cases, reps):
-        for obs in await asyncio.gather(*(one(job) for job in group)):
-            if obs is not None:
-                result.observations.append(obs)
+        # A cache entry is readable only once the first response has begun, so
+        # the first call on each prefix runs alone and writes it; the rest read.
+        firsts: dict[Order, int] = {}
+        for i, job in enumerate(group):
+            firsts.setdefault(job.order, i)
+        answers: dict[int, SelectionObs | None] = {}
+        for i in firsts.values():
+            answers[i] = await one(group[i])
+        rest = [i for i in range(len(group)) if i not in answers]
+        answers.update(zip(rest, await asyncio.gather(*(one(group[i]) for i in rest)), strict=True))
+        result.observations.extend(obs for _, obs in sorted(answers.items()) if obs is not None)
     result.spent_usd = meter.spent
     return result
