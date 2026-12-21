@@ -20,6 +20,7 @@ from ..agents.model_factory import claude_workers
 from ..agents.orchestrator import draft_plan, orchestrator_agent
 from ..agents.registry import get_worker
 from ..agents.role_cards import card_for
+from ..agents.roles import ROLES
 from ..agents.workers.base import ModelWorker
 from ..agents.workers.claude_only import ClaudeOnlyWorker
 from ..agents.workers.context import CODE_GEN as CODE_GEN_ROLE
@@ -951,6 +952,127 @@ def render_agents_block(agents: Sequence[Agent], reps: dict[str, reputation_svc.
         card = card_for(a.id)
         if card is not None and not _is_external(a.id):
             lines.append(f"  {card.render()}")
+    return "\n".join(lines)
+
+
+# ── The role block: what the Claude planner chooses from (S2-23) ──────────
+#
+# The block is the tail of the planner's cached prompt prefix, so every number
+# in it is BUCKETED: the bytes change only when a measurement crosses a bucket,
+# never on every settle. No timestamp, no exact count past ten, and no
+# operator-written text beyond the sanitized name: an operator's card goes in
+# the fenced user turn (`render_operator_cards`), never here.
+
+# The legend for the measured fields, written once above the roles.
+_METRIC_LEGEND = (
+    "(score = measured record 0-100; delivered = share of counted steps delivered; p90 = 90th-percentile "
+    "delivery time; disputes = upper bound on upheld disputes; n = settled jobs; new = a newcomer on trial, "
+    "not scored yet; - = nothing measured yet)"
+)
+
+# p90 is shown in half-second buckets up to this, and as `100s+` past it: the
+# speed term's own reference deadline (`selection.SPEED_REFERENCE_MS`).
+_P90_BUCKET_MS = 500
+_P90_CAP_MS = selection.SPEED_REFERENCE_MS
+
+
+def _canonical(c: selection.Candidate) -> tuple[str, str]:
+    """The order agents are listed in within a role: by id, never by rank or registry order.
+
+    A position is not a recommendation: listing the best-scored first would
+    tell the planner to prefer it on top of the score it already reads, and
+    registry order would move with every registration.
+    """
+    return (c.agent_id.casefold(), c.agent_id)
+
+
+def _is_newcomer(c: selection.Candidate) -> bool:
+    """Whether `c` is shown as `score=new`: on trial, not yet judged on its record (OD-C4, OD-C14).
+
+    The exploration slot, a candidate with no usable quality verdict, and any
+    canary agent below S2-11's evidence threshold (`DEMOTE_MIN_DISPATCHES`
+    counted dispatches, the test `selection` explores on) — even one holding a
+    measured place, whose score is still mostly the prior.
+    """
+    if c.exploration or c.score_bps is None:
+        return True
+    return c.admission == "canary" and c.counted_dispatches < admission.DEMOTE_MIN_DISPATCHES
+
+
+def _jobs_bucket(n: int) -> str:
+    """Settled jobs: exact to 9, then tens (`40+`), then `100+`."""
+    if n < 10:
+        return str(n)
+    if n < 100:
+        return f"{n // 10 * 10}+"
+    return "100+"
+
+
+def _metric_fields(c: selection.Candidate) -> str:
+    """One candidate's measured record as the block shows it, every number bucketed.
+
+    `-` where nothing is measured yet, so a prior is never shown as a
+    measurement: no counted dispatch, no delivered share; no p90, no speed;
+    no settled job, no dispute bound (the bound with no jobs is the prior's
+    ~17 %).
+    """
+    m = c.metrics
+    score = "new" if c.score_bps is None or _is_newcomer(c) else str((c.score_bps + 50) // 100)
+    counted = m.delivered + m.counted_failures
+    delivered = "-" if counted == 0 or m.delivered_bps is None else f"{m.delivered_bps // 100}%"
+    if m.p90_ms is None:
+        p90 = "-"
+    elif m.p90_ms > _P90_CAP_MS:
+        p90 = f"{_P90_CAP_MS // 1000}s+"
+    else:
+        p90 = f"{-(-m.p90_ms // _P90_BUCKET_MS) * _P90_BUCKET_MS / 1000:.1f}s"
+    # An upper bound reads as one: `disputes<=3%`, and `disputes=-` with no settled job.
+    disputes = "disputes=-" if m.settled_jobs == 0 else f"disputes<={-(-m.dispute_ub_bps // 100)}%"
+    return f"score={score} delivered={delivered} p90={p90} {disputes} n={_jobs_bucket(m.settled_jobs)}"
+
+
+def render_role_block(
+    shortlists: Mapping[str, selection.RoleShortlist],
+    agents: Mapping[str, Agent],
+    *,
+    order: Callable[[selection.Candidate], Any] = _canonical,
+) -> str:
+    """The Claude planner's AVAILABLE_AGENTS: each role's shortlist under its ROLE heading.
+
+    Roles in `ROLES` order, and only those: an agent in no role
+    (`general`) has no fit text to be judged by and is never offered
+    (OD-23-B). Within a role, `order` (by id unless an eval permutes it). An
+    agent shortlisted in two roles is listed under both. Each entry is one
+    `- id=…` line with its price and measured record, then, for a platform
+    agent, its role card on an indented line.
+
+    `agents` must hold every shortlisted agent: the shortlists are scored from
+    the same registry snapshot. Public so the evals harness renders exactly
+    what decompose would. The legacy planner keeps `render_agents_block`.
+    """
+    lines = [
+        "AVAILABLE_AGENTS:",
+        f"(price = what one step costs the buyer, exactly, in {money.asset_code()})",
+        _METRIC_LEGEND,
+    ]
+    for role in ROLES:
+        listed = shortlists.get(role)
+        if listed is None or not listed.shortlisted:
+            continue
+        lines.append(f"ROLE {role}:")
+        for candidate in sorted(listed.shortlisted, key=order):
+            agent = agents[candidate.agent_id]
+            by = "operator" if _is_external(agent.id) else "platform"
+            # Only `name` is operator text, and `_prompt_name` keeps it inside
+            # one quoted field on this one line; see `render_agents_block` for
+            # why the id and the skills are safe as they are.
+            lines.append(
+                f"- id={agent.id} name={_prompt_name(agent.name)} by={by} price={_prompt_price(agent.price)} "
+                f"{_metric_fields(candidate)} skills={','.join(agent.skills)}"
+            )
+            card = card_for(agent.id)
+            if card is not None and by == "platform":
+                lines.append(f"  {card.render()}")
     return "\n".join(lines)
 
 
