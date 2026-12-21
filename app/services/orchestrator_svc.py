@@ -855,16 +855,7 @@ def _routable_registry(
     # verdict the floor reached against an agent the buyer could otherwise have
     # been routed to, and story 3.02 forbids a floor verdict going unsaid. A
     # cap would silence exactly the agents past the cut.
-    notices = [
-        below_floor_exclusion(a, reps.get(a.id))
-        for a in agents
-        if a.id not in offered and not reputation_svc.passes_floor(reps.get(a.id))
-    ]
-    notices += [
-        relaxation(a, reps.get(a.id), min_routable=_MIN_ROUTABLE_AGENTS)
-        for a in routable
-        if not reputation_svc.passes_floor(reps.get(a.id))
-    ]
+    notices = _floor_notices(agents, offered, reps)
     # Unbound on-chain agents, which `_registry_notices` selects the same way
     # for both paths, come last.
     #
@@ -895,6 +886,28 @@ def _routable_registry(
     return _Shortlist(
         render_agents_block(routable, reps), notices, frozenset(offered), scores=MappingProxyType(dict(book))
     )
+
+
+def _floor_notices(
+    agents: Sequence[Agent], offered: set[str] | frozenset[str], reps: dict[str, reputation_svc.RepInfo]
+) -> list[PlanFloorNotice]:
+    """The floor's verdicts on `agents`, in their order: each one left out below it, then each one let in below it.
+
+    Computed against the set actually OFFERED, so no agent is both offered and
+    excluded: a sub-floor agent that is offered can only be a starvation
+    backstop's, and it is told as a `floor_relaxed`, never a `below_floor`.
+    """
+    notices = [
+        below_floor_exclusion(a, reps.get(a.id))
+        for a in agents
+        if a.id not in offered and not reputation_svc.passes_floor(reps.get(a.id))
+    ]
+    notices += [
+        relaxation(a, reps.get(a.id), min_routable=_MIN_ROUTABLE_AGENTS)
+        for a in agents
+        if a.id in offered and not reputation_svc.passes_floor(reps.get(a.id))
+    ]
+    return notices
 
 
 def _prompt_price(price: float) -> str:
