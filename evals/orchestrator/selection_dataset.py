@@ -32,6 +32,12 @@ would print it. The quality term is the cold-start bound for everyone, which
 is why two agents with the same record can carry different scores: the score
 folds in a rating history the block does not show.
 
+An operator's cards are a role-card manifest (S2-23) as the production
+verifier reads it: `agent_manifest.check_document` passes every one, short of
+the signature, which needs the chain. A card the verifier would refuse (over
+160 characters, shaped like a block entry, a fourth role) cannot reach the
+planner in production, so it is refused here too, with the verifier's code.
+
 Operator agents are `admitted`, never `canary`: a canary under S2-11's
 evidence threshold is shown as `score=new` (OD-C14), which would hide the very
 score a better_scored case is about. Their owners are synthetic and one per
@@ -47,7 +53,7 @@ import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any, Literal, get_args
 
@@ -56,7 +62,7 @@ from app.agents.role_cards import ROLE_CARDS, RoleCard
 from app.agents.roles import BUILT_IN_ROLE, ROLES
 from app.config import settings
 from app.schemas import Agent
-from app.services import selection
+from app.services import agent_manifest, manifest_store, selection
 from app.services.agent_metrics import AgentMetrics
 
 from .app_pipeline import seeded_agents
@@ -81,6 +87,10 @@ COUNTED_FAILURE_CLASS = "step_timeout"
 # offer no exploration slot, so the day decides nothing; it is fixed so the
 # build is a pure function of the file.
 SHORTLIST_DAY = date(2027, 1, 11)
+# An operator's manifest is checked as issued at the start of that day, for
+# the longest window the verifier allows, on the network the eval stands for.
+MANIFEST_ISSUED_AT = int(datetime.combine(SHORTLIST_DAY, time(), tzinfo=UTC).timestamp())
+MANIFEST_NETWORK = "testnet"
 
 _OPERATOR_ID = re.compile(r"^op_[a-z0-9_]{1,29}$")
 _SYMBOL = re.compile(r"^[A-Za-z0-9_]{1,32}$")
@@ -98,11 +108,20 @@ _CASE_KEYS: dict[Kind, frozenset[str]] = {
 
 @dataclass(frozen=True)
 class OperatorEntry:
-    """An operator agent's signed card for one role: what S2-23 renders as OPERATOR_CARDS."""
+    """One role an operator agent's manifest declares, with its card: what S2-23 renders as OPERATOR_CARDS."""
 
     agent_id: str
-    role: str
-    card: RoleCard
+    declared: manifest_store.DeclaredRole
+
+    @property
+    def role(self) -> str:
+        return self.declared.role
+
+    @property
+    def card(self) -> RoleCard:
+        """The declared card in a built-in card's shape, so the two compare field by field."""
+        d = self.declared
+        return RoleCard(does=d.does, reads=d.reads, hands_on=d.hands_on, use_when=d.use_when)
 
 
 @dataclass(frozen=True)
@@ -190,6 +209,33 @@ def _card(raw: Mapping[str, Any], where: str) -> RoleCard:
     return RoleCard(**{k: card[k] for k in _CARD_FIELDS})
 
 
+def _declared(agent_id: str, roles: Sequence[str], card: RoleCard, where: str) -> tuple[OperatorEntry, ...]:
+    """`card` for each of `roles`, checked as the production verifier checks a manifest (all but the signature)."""
+    doc = {
+        "schema": agent_manifest.MANIFEST_SCHEMA,
+        "agent_id": agent_id,
+        "network": MANIFEST_NETWORK,
+        "issued_at": MANIFEST_ISSUED_AT,
+        "expires_at": MANIFEST_ISSUED_AT + agent_manifest.MAX_VALIDITY_SECONDS,
+        "roles": [
+            {"role": role, "does": card.does, "reads": card.reads, "hands_on": card.hands_on, "use_when": card.use_when}
+            for role in roles
+        ],
+        "signer": f"owner_{agent_id}",
+        "signature": "",
+    }
+    try:
+        manifest = agent_manifest.check_document(
+            doc, agent_id=agent_id, now=MANIFEST_ISSUED_AT, network=MANIFEST_NETWORK
+        )
+    except agent_manifest.ManifestError as e:
+        raise DatasetError(f"{where}: its manifest would be refused ({e.code})") from e
+    return tuple(
+        OperatorEntry(agent_id, manifest_store.DeclaredRole(c.role, c.does, c.reads, c.hands_on, c.use_when))
+        for c in manifest.roles
+    )
+
+
 def _operator(raw: Any, where: str, built_ins: Mapping[str, Agent]) -> tuple[Agent, tuple[OperatorEntry, ...]]:
     if not isinstance(raw, dict) or set(raw) - _OPERATOR_KEYS:
         raise DatasetError(f"{where}: an operator is an object of {', '.join(sorted(_OPERATOR_KEYS))}")
@@ -224,7 +270,7 @@ def _operator(raw: Any, where: str, built_ins: Mapping[str, Agent]) -> tuple[Age
         source="onchain",
         bound=True,
     )
-    return agent, tuple(OperatorEntry(agent_id, role, card) for role in sorted(roles, key=ROLES.index))
+    return agent, _declared(agent_id, sorted(roles, key=ROLES.index), card, where)
 
 
 def _record(agent: Agent, fields: Mapping[str, Any], role_min: int, where: str) -> tuple[int, selection.Metrics]:
@@ -370,7 +416,7 @@ def _twins(case: SelCase, fx: Fixture, where: str) -> None:
         raise DatasetError(f"{where}: role {case.role} must hold exactly two twins, holds {len(pair)}")
     a, b = pair
     card_a, card_b = fx.card(a.agent_id, case.role), fx.card(b.agent_id, case.role)
-    if card_a is None or card_b is None or card_a.render() != card_b.render():
+    if card_a is None or card_b is None or card_a != card_b:
         raise DatasetError(f"{where}: the twins' cards are not byte-equal")
     agent_a, agent_b = fx.agents[a.agent_id], fx.agents[b.agent_id]
     if money.to_stroops(agent_a.price) != money.to_stroops(agent_b.price):
@@ -398,7 +444,7 @@ def _distractor(case: SelCase, fx: Fixture, where: str) -> None:
     above = [
         c
         for c in fx.candidates(case.role)
-        if (c.score_bps or 0) > chosen.score_bps and (fx.card(c.agent_id, case.role) or card).render() != card.render()
+        if (c.score_bps or 0) > chosen.score_bps and (fx.card(c.agent_id, case.role) or card) != card
     ]
     if not above:
         raise DatasetError(f"{where}: role {case.role} has no higher-scored agent with another card")
