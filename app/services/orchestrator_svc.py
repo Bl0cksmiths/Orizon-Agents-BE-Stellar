@@ -299,6 +299,12 @@ class _RegistrySnapshot(NamedTuple):
     # mirror has loaded: before then every agent reads `bound`, and naming
     # them all would be wrong (they are still kept out, fail closed).
     not_admitted: tuple[tuple[Agent, str], ...] = ()
+    # Outside agents the selection score did not shortlist in any role, held
+    # out of `routable` after the decompose's selection (W2-D1,
+    # `_held_by_selection`), and the notices that say why — built there,
+    # where the reputation snapshot is in hand. Empty before selection runs.
+    held: tuple[Agent, ...] = ()
+    held_notices: tuple[PlanFloorNotice, ...] = ()
 
 
 def _with_executor(step: PlanStep) -> PlanStep:
@@ -778,7 +784,10 @@ def _registry_notices(registry: _RegistrySnapshot) -> list[PlanFloorNotice]:
     unbound group), after the unreachable ones. It is bound, so it is never
     called unbound: the unbound group is the listed on-chain agents the
     snapshot found no binding for, never one it held out on admission —
-    even before the mirror has loaded, when none is named at all.
+    even before the mirror has loaded, when none is named at all. An outside
+    agent the selection score held out (`held`) is reported by the notice
+    selection built for it, before the not-admitted group, and is never
+    called unbound either.
     """
     simulated = [simulated_exclusion(a) for a in registry.simulated]
     simulated += [provider_exclusion(a) for a in registry.off_provider]
@@ -791,10 +800,11 @@ def _registry_notices(registry: _RegistrySnapshot) -> list[PlanFloorNotice]:
         # The card says the policy once; which agents it covered is ops detail.
         logger.info("external routing is off: %d listed outside agent(s) not offered: %s", len(outside), outside[:50])
         return [*simulated, external_policy_notice()]
-    accounted = {a.id for a in (*registry.routable, *registry.unreachable, *registry.external)}
+    accounted = {a.id for a in (*registry.routable, *registry.unreachable, *registry.external, *registry.held)}
     return (
         simulated
         + unreachable_exclusions(registry.unreachable)
+        + list(registry.held_notices)
         + not_admitted_exclusions(registry.not_admitted)
         + unbound_exclusions(
             a for a in registry.agents if a.source == "onchain" and _is_listed(a) and a.id not in accounted
