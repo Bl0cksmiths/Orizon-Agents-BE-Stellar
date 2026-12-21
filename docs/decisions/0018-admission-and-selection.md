@@ -465,7 +465,8 @@ external agent takes every role its declared skills match. A skill
 longer than 32 characters (never a registry Symbol) is ignored.
 
 **Gates**, in order; the first that holds is the candidate's exclusion:
-`routing_off` (external while `PLANNER_ROUTE_EXTERNAL` is off), `unpriced`,
+`routing_off` (external while `ROUTING_MODE` is `off`; it replaced
+`PLANNER_ROUTE_EXTERNAL`, ADR 0019), `unpriced`,
 `not_admitted`, `demoted`, `canary_cap` (no canary slot left today, UTC, from
 the decompose's admission read), `unreachable`, `evidence_unavailable`,
 `below_floor`. An excluded candidate is still scored, so the report can show
