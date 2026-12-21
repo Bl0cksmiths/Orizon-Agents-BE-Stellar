@@ -72,10 +72,11 @@ def _rep(agent_id: str, *, lower: int) -> RepInfo:
 
 
 @pytest.fixture
-def claude_on(fake_claude: FakeClaude, fake_jev: FakeJev, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def claude_on(
+    fake_claude: FakeClaude, fake_jev: FakeJev, admitted_routing: None, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
     """The Claude pipeline over the seeded catalog plus two bound outside agents, external routing on."""
     monkeypatch.setattr(settings, "orchestrator_provider", "anthropic")
-    monkeypatch.setattr(settings, "planner_route_external", True)
     saved = dict(state.agents)
     state.agents.clear()
     seed_registry()
