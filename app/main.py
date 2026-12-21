@@ -84,6 +84,7 @@ from .services import (
     registry_sync,
     reputation_svc,
     selection,
+    selection_store,
     snapshots,
     task_persistence,
     task_warmup,
@@ -466,6 +467,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # admission probes that note liveness stopped at the top of the shutdown.
     await drain_outcomes()
     await close_metrics_store()
+    # The selection record store's pool (S2-24); a no-op in memory. Rows a
+    # failed write left queued are counted in the log, not retried here.
+    await selection_store.close_selection_store()
     # The dispute store's pool, on the same terms: also a no-op in-memory, and
     # also the one place its Postgres connections are handed back — a settlement
     # is written on the execution path, so this store is live on any deployment
