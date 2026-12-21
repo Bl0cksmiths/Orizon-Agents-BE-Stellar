@@ -897,9 +897,10 @@ def _shown_roles(lists: Mapping[str, selection.RoleShortlist]) -> dict[str, tupl
 
     Every listed agent is prompt tokens on every planner call, so the union
     keeps `DECOMPOSE_PROMPT_MAX_AGENTS` as its ceiling. Past it, places are
-    filled a rank at a time across the roles — every role's best, then every
-    role's second — so the cut takes the deepest places first and never a
-    whole role. An agent kept is listed under each role it is shortlisted in.
+    filled a rank at a time across the roles, in role order — every role's
+    best, then every role's second — so the cut takes the deepest places
+    first, and a role loses its best only under a cap smaller than the number
+    of roles. An agent kept is listed under each role it is shortlisted in.
     `general` is never shown (OD-23-B).
     """
     cap = max(_MIN_ROUTABLE_AGENTS, settings.decompose_prompt_max_agents)
