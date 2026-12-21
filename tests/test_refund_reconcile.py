@@ -572,6 +572,99 @@ def test_a_transaction_that_is_not_this_dispute_s_refund_is_never_acted_on(
     assert unchanged
 
 
+# ── fee-bumped refunds (S2-22) ─────────────────────────────────────────────
+# With channel accounts on, a refund is a channel's transaction wrapped in a
+# fee bump the settler pays, and the hash on record is the fee bump's. The
+# transfer is read from the inner transaction, but only when the settler paid
+# for it and the operation is the settler's: a fee bump around anyone else's
+# transfer says nothing about this refund.
+
+
+def a_fee_bumped_refund_envelope(
+    *, stroops: int, fee_source: str = SETTLER, op_source: str | None = SETTLER
+) -> tuple[str, str]:
+    """A refund sent the way a channel sends one: the channel is the inner
+    source, the settler the operation's source, the settler pays the bump.
+    Unsigned, like `a_refund_envelope`. Returns (outer hash, envelope XDR)."""
+    inner = (
+        TransactionBuilder(
+            source_account=Account(Keypair.random().public_key, 1),
+            network_passphrase=Network.TESTNET_NETWORK_PASSPHRASE,
+            base_fee=100,
+        )
+        .append_invoke_contract_function_op(
+            contract_id=SAC,
+            function_name="transfer",
+            parameters=[scval.to_address(SETTLER), scval.to_address(PAYER), scval.to_int128(stroops)],
+            source=op_source,
+        )
+        .set_timeout(REFUND_TX_TIMEOUT_SECONDS)
+        .build()
+    )
+    bumped = TransactionBuilder.build_fee_bump_transaction(
+        fee_source=fee_source,
+        base_fee=100,
+        inner_transaction_envelope=inner,
+        network_passphrase=Network.TESTNET_NETWORK_PASSPHRASE,
+    )
+    return bumped.hash_hex(), bumped.to_xdr()
+
+
+@pytest.mark.parametrize(
+    "envelope_for",
+    [
+        lambda: a_refund_envelope(stroops=512_000),
+        lambda: a_fee_bumped_refund_envelope(stroops=512_000),
+        lambda: a_fee_bumped_refund_envelope(stroops=512_000, op_source=None),
+    ],
+    ids=["plain", "fee-bumped", "fee-bumped-without-op-source"],
+)
+def test_a_refund_paid_by_the_settler_is_identified_plain_or_fee_bumped(
+    store: DisputeStore, chain: Chain, envelope_for: Callable[[], tuple[str, str]]
+) -> None:
+    tx_hash, envelope = envelope_for()
+    chain.answers[tx_hash] = an_answer(tx_hash, "SUCCESS", envelope=envelope)
+
+    async def go() -> tuple[Decision, DisputeRecord | None]:
+        parked = await in_flight(store, tx_hash, inflight_usdc=0.0512)
+        decision = await decide(store)
+        return decision, await store.get_dispute(parked.id)
+
+    decision, current = run(store, go())
+
+    assert decision.action == "credited", decision
+    assert current is not None
+    assert (current.status, current.refund_tx, current.credited_usdc) == ("credited", tx_hash, 0.0512)
+
+
+@pytest.mark.parametrize(
+    ("envelope_for", "why"),
+    [
+        (lambda: a_fee_bumped_refund_envelope(stroops=500_000, fee_source=Keypair.random().public_key), "paid by"),
+        (lambda: a_fee_bumped_refund_envelope(stroops=500_000, op_source=Keypair.random().public_key), "operation"),
+    ],
+    ids=["paid-by-another-account", "inner-operation-not-the-settlers"],
+)
+@pytest.mark.parametrize("status", ["SUCCESS", "FAILED"])
+def test_a_fee_bump_that_is_not_the_settlers_refund_is_not_evidence(
+    store: DisputeStore, chain: Chain, envelope_for: Callable[[], tuple[str, str]], why: str, status: str
+) -> None:
+    tx_hash, envelope = envelope_for()
+    chain.answers[tx_hash] = an_answer(tx_hash, status, envelope=envelope)
+
+    async def go() -> tuple[Decision, bool]:
+        parked = await in_flight(store, tx_hash)
+        before = (await store.get_dispute(parked.id), await store.list_refund_claims())
+        decision = await decide(store)
+        return decision, before == (await store.get_dispute(parked.id), await store.list_refund_claims())
+
+    decision, unchanged = run(store, go())
+
+    assert decision.action == "not_this_refund", decision
+    assert why in decision.detail
+    assert unchanged
+
+
 def _tagged(dispute_id: str) -> str:
     """The payer's M address carrying `dispute_id`'s refund id, as a refund pays it."""
     return scval.from_address(sc.muxed_addr(PAYER, refund_svc.refund_muxed_id(dispute_id))).address
