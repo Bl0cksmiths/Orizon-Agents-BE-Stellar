@@ -20,6 +20,7 @@ import itertools
 
 import pytest
 
+from app.agents.roles import BUILT_IN_ROLE
 from app.schemas import PlanStep
 from app.services import orchestrator_svc
 
@@ -31,8 +32,17 @@ REVIEWED = (COPY, GEN, CRITIC, DEPLOY)
 
 
 def _final(ids: tuple[str, ...]) -> tuple[str, ...]:
-    steps = [PlanStep(agent_id=a, rationale=f"step on {a}", est_price_usdc=0.01, est_eta_seconds=1.0) for a in ids]
-    return tuple(s.agent_id for s in orchestrator_svc._compose(steps, INTENT).steps)
+    """The served order of `ids` proposed in this order, each kept in its own role as the clamp keeps it."""
+    kept = [
+        orchestrator_svc._Kept(
+            PlanStep(agent_id=a, rationale=f"step on {a}", est_price_usdc=0.01, est_eta_seconds=1.0),
+            BUILT_IN_ROLE[a],
+            "the best fit listed for this role",
+            False,
+        )
+        for a in ids
+    ]
+    return tuple(s.agent_id for s in orchestrator_svc._compose(kept, INTENT).steps)
 
 
 @pytest.mark.parametrize("proposed", list(itertools.permutations(SITE)), ids="-".join)
