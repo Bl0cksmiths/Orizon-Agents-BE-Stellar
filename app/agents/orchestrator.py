@@ -159,10 +159,10 @@ class PlannedStep(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    role: str = ""
+    role: str
     agent_id: str
     rationale: str
-    reason: str = ""
+    reason: str
     est_eta_seconds: float
     tier: Tier
 
