@@ -154,7 +154,7 @@ def test_a_record_that_does_not_hold_stops_with_exit_10_and_signs_nothing(
 
     assert result.code == EXIT_SELECTION_MISSING, result.out
     assert said in result.out and "nothing was signed" in result.out
-    assert said in result.row("selection_missing")["summary"]
+    assert said in result.row("selection_missing")["detail"]["summary"]
     assert "plan" not in result.events() and "balances_before" not in result.events()
     assert_nothing_signed(world)
 
