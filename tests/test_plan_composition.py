@@ -19,6 +19,7 @@ after it, fails here:
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import Iterator
 from types import SimpleNamespace
 
@@ -29,7 +30,7 @@ from app.agents.orchestrator import ModelPlan
 from app.agents.roles import BUILT_IN_ROLE
 from app.config import settings
 from app.llm.testing import FakeClaude, FakeJev, choice, score
-from app.schemas import DecomposeResponse, Plan, PlanStep
+from app.schemas import Agent, DecomposeResponse, Plan, PlanStep
 from app.seed import seed_registry
 from app.services import orchestrator_svc
 from app.services.prompt_improver import SpecDraft
@@ -316,3 +317,96 @@ def test_composition_only_drops_or_reorders_never_adds(proposed: list[str]) -> N
             assert GEN in ids  # the critic reviews code.gen's build only
         if a == DEPLOY:
             assert all(c < i for c, x in enumerate(ids) if x == CRITIC)
+
+
+# ── outside builds, and one order for any proposal order ────────
+
+OP_BUILD, OP_COPY = "op_site_builder", "op_wordsmith"
+
+
+@pytest.fixture
+def outside_agents() -> Iterator[None]:
+    """Two outside agents in the registry, so a notice about either can name it."""
+    saved = dict(state.agents)
+    state.agents.clear()
+    seed_registry()
+    for agent_id, skills in ((OP_BUILD, ["code", "html"]), (OP_COPY, ["copy"])):
+        state.add_agent(
+            Agent(
+                id=agent_id,
+                name=f"operator {agent_id}",
+                skills=skills,
+                price=0.02,
+                rep=5.0,
+                status="online",
+                runs=0,
+                source="onchain",
+                owner=f"owner-of-{agent_id}",
+            )
+        )
+    yield
+    state.agents.clear()
+    state.agents.update(saved)
+
+
+def _step(agent_id: str) -> PlanStep:
+    return PlanStep(agent_id=agent_id, rationale=f"step on {agent_id}", est_price_usdc=0.01, est_eta_seconds=1.0)
+
+
+def test_an_outside_build_is_sealed_last(outside_agents: None) -> None:
+    composed = orchestrator_svc._compose(
+        [_kept(_step(DEPLOY)), _kept(_step(OP_BUILD), "build_web"), _kept(_step(COPY))], INTENT
+    )
+
+    assert [s.agent_id for s in composed.steps] == [COPY, OP_BUILD, DEPLOY]
+    assert composed.notices == []
+
+
+def test_an_outside_copy_step_is_no_build_to_seal(outside_agents: None) -> None:
+    composed = orchestrator_svc._compose([_kept(_step(OP_COPY), "copy"), _kept(_step(DEPLOY))], INTENT)
+
+    assert [s.agent_id for s in composed.steps] == [OP_COPY]
+    assert [(n.agent_id, n.reason_code) for n in composed.notices] == [(DEPLOY, "no_step_input")]
+
+
+def test_the_review_of_only_an_outside_build_is_dropped(outside_agents: None) -> None:
+    # The critic reviews code.gen's single-file build only, whoever else built.
+    composed = orchestrator_svc._compose(
+        [_kept(_step(OP_BUILD), "build_web"), _kept(_step(CRITIC)), _kept(_step(DEPLOY))], INTENT
+    )
+
+    assert [s.agent_id for s in composed.steps] == [OP_BUILD, DEPLOY]
+    assert [(n.agent_id, n.reason_code) for n in composed.notices] == [(CRITIC, "no_step_input")]
+
+
+def test_an_outside_step_in_no_role_runs_before_any_build(outside_agents: None) -> None:
+    # Only the legacy planner offers an agent in no role; it is content work.
+    composed = orchestrator_svc._compose(
+        [_kept(_step(GEN)), _kept(_step(OP_COPY), "general"), _kept(_step(DEPLOY))], INTENT
+    )
+
+    assert [s.agent_id for s in composed.steps] == [OP_COPY, GEN, DEPLOY]
+
+
+def test_every_proposal_order_is_served_in_one_order() -> None:
+    # F-027: all 24 orders of research, copy, build and seal come back as one
+    # plan, sealed last.
+    steps = [_kept(_step(a)) for a in (RESEARCH, COPY, GEN, DEPLOY)]
+
+    served = {
+        tuple(s.agent_id for s in orchestrator_svc._compose(list(order), INTENT).steps)
+        for order in itertools.permutations(steps)
+    }
+
+    assert served == {(RESEARCH, COPY, GEN, DEPLOY)}
+
+
+def test_two_agents_in_one_role_are_ordered_by_id_and_one_agent_by_the_plan(outside_agents: None) -> None:
+    first, second = PlanStep(**{**_step(COPY).model_dump(), "rationale": "the headline"}), _step(COPY)
+    composed = orchestrator_svc._compose([_kept(_step(OP_COPY), "copy"), _kept(first), _kept(second)], INTENT)
+
+    assert [(s.agent_id, s.rationale) for s in composed.steps] == [
+        (COPY, "the headline"),
+        (COPY, f"step on {COPY}"),
+        (OP_COPY, f"step on {OP_COPY}"),
+    ]
