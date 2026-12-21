@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from stellar_sdk import Account, Keypair, TransactionBuilder
+from stellar_sdk import xdr as stellar_xdr
 from stellar_sdk.fee_bump_transaction_envelope import FeeBumpTransactionEnvelope
 from stellar_sdk.soroban_rpc import SendTransactionStatus
 from stellar_sdk.transaction_envelope import TransactionEnvelope
@@ -63,6 +64,8 @@ QUARANTINE_MARGIN_SECONDS = 15.0
 # How long a channel the network reports occupied is left alone. The other
 # transaction lands within a ledger or two, or expires within its own window.
 OCCUPIED_BACKOFF_SECONDS = 10.0
+# Rebuilds on one channel after the network says its sequence number is stale.
+MAX_SEQ_RETRIES = 2
 # The fee bump's inclusion fee per operation, which the network's base fee is.
 # Fixed: a fee bump at ten times a queued transaction's fee REPLACES it, and
 # the queued one may be another process's settle on the same channel.
@@ -302,37 +305,65 @@ def send_on_channel(
     with sc._rpc_span("submit", label, slow_ms=sc.SLOW_SUBMIT_MS, notable=True) as span:
         span["signer"] = sc._short(signer.public_key)
         span["channel"] = sc._short(ch.keypair.public_key)
-        if ch.next_seq is None:
-            span["stage"] = "load_account"
-            with sc._before_send("load_account"):
-                ch.next_seq = server.load_account(ch.keypair.public_key).sequence + 1
-        span["stage"] = "build"
-        built_at = time.time()
-        with sc._before_send("build"):
-            inner = _build_inner(
-                ch.keypair.public_key, ch.next_seq, contract_id, function_name, args, signer.public_key
-            )
-        span["stage"] = "prepare"
-        inner = sc._prepare_or_contract_error(server, inner)
-        span["stage"] = "sign"
-        with sc._before_send("sign"):
-            envelope = _fee_bumped(inner, ch.keypair, signer, platform)
-            tx_hash = envelope.hash_hex()
-        logger.debug("[stellar.rpc] submit %s · tx=%s inner=%s", label, tx_hash, inner.hash_hex())
+        resyncs_left = MAX_SEQ_RETRIES
+        while True:
+            if ch.next_seq is None:
+                span["stage"] = "load_account"
+                with sc._before_send("load_account"):
+                    ch.next_seq = server.load_account(ch.keypair.public_key).sequence + 1
+            span["stage"] = "build"
+            built_at = time.time()
+            with sc._before_send("build"):
+                inner = _build_inner(
+                    ch.keypair.public_key, ch.next_seq, contract_id, function_name, args, signer.public_key
+                )
+            span["stage"] = "prepare"
+            inner = sc._prepare_or_contract_error(server, inner)
+            span["stage"] = "sign"
+            with sc._before_send("sign"):
+                envelope = _fee_bumped(inner, ch.keypair, signer, platform)
+                tx_hash = envelope.hash_hex()
+            logger.debug("[stellar.rpc] submit %s · tx=%s inner=%s", label, tx_hash, inner.hash_hex())
 
-        span["stage"] = "send"
-        try:
-            sent = server.send_transaction(envelope)
-        except Exception as e:
-            raise sc.InFlightError(f"send failed: {e}", tx_hash) from e
-        if sent.status == SendTransactionStatus.PENDING:
-            ch.next_seq += 1  # consumed once it is included, landed or failed
-            span["stage"] = "pending"
-            span["tx"] = sent.hash
-            return sent.hash, built_at
-        if sent.status not in sc._SEND_REFUSED:
-            raise sc.InFlightError(f"submit failed: {sent.error_result_xdr}", tx_hash)
-        raise sc.NotSubmittedError(f"submit failed: {sent.error_result_xdr}")
+            span["stage"] = "send"
+            try:
+                sent = server.send_transaction(envelope)
+            except Exception as e:
+                raise sc.InFlightError(f"send failed: {e}", tx_hash) from e
+            if sent.status == SendTransactionStatus.PENDING:
+                ch.next_seq += 1  # consumed once it is included, landed or failed
+                span["stage"] = "pending"
+                span["tx"] = sent.hash
+                return sent.hash, built_at
+            if sent.status not in sc._SEND_REFUSED:
+                raise sc.InFlightError(f"submit failed: {sent.error_result_xdr}", tx_hash)
+            # Refused: the network holds nothing of it, so rebuilding is safe.
+            if _refusal(sent.error_result_xdr) == "bad_seq":
+                ch.next_seq = None
+                if resyncs_left:
+                    resyncs_left -= 1
+                    ch.resyncs += 1
+                    span["retry"] = "bad_seq"
+                    continue
+            raise sc.NotSubmittedError(f"submit failed: {sent.error_result_xdr}")
+
+
+def _refusal(result_xdr: str | None) -> Literal["bad_seq", "final"]:
+    """What a refused send's `TransactionResult` says about the channel.
+
+    `bad_seq`: our sequence number is stale and nothing of the channel's is
+    queued, so a resync and a rebuild are safe. A fee bump reports its inner
+    transaction's code under `txFEE_BUMP_INNER_FAILED`, so both are read.
+    `final`: anything else, an unreadable answer included; not retried.
+    """
+    try:
+        result = stellar_xdr.TransactionResult.from_xdr(result_xdr or "").result
+    except Exception:
+        return "final"
+    codes = {result.code}
+    if result.code == stellar_xdr.TransactionResultCode.txFEE_BUMP_INNER_FAILED and result.inner_result_pair:
+        codes.add(result.inner_result_pair.result.result.code)
+    return "bad_seq" if stellar_xdr.TransactionResultCode.txBAD_SEQ in codes else "final"
 
 
 # The pool for the running event loop: built on first use, and again for a new
