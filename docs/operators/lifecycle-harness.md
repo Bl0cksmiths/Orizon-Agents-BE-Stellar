@@ -56,6 +56,8 @@ evidence.
 | `--api URL` | The deployed base, for example `https://orizons.xyz`. `/api` is added, and a trailing `/api` is stripped, as the frontend does. |
 | `--agent ID` | The external agent this run is about. The plan must route to it, or the run stops before anything is signed (exit 4). **Repeatable:** give it once per agent for a multi-agent plan, which must route to every one of them, in any order, or the run stops with exit 4. The first `--agent` names the run, is the one whose reputation is snapshotted, and is disputed when its step delivered; otherwise the next one whose step did. With one `--agent` the harness behaves exactly as it always has. |
 | `--intent TEXT` | What the buyer asks for. Required for a fresh run. Word it towards the agent's skills. |
+| `--expect-selection` | After `decompose`, before anything is signed: every step must carry its selection record (S2-24), naming a role and a reason, with exactly one candidate marked chosen and that one the step's own agent, and `GET /api/plans/{plan_id}/selection` must hold a record for every step. Otherwise the run stops with exit 10. The checked records go in a `selection` evidence row. Off by default: a backend from before selection records runs as it always has. |
+| `--expect-external-chosen N` | With the records checked, at least `N` of them must have chosen an outside agent (`executor` `external`), or exit 10. Implies `--expect-selection`. |
 | `--buyer-secret-env NAME` | See above. A value shaped like a seed is refused, and not echoed. |
 | `--adjudicator-key-env NAME` | See above. Needed only to run through `uphold`, and not for `--dry-run`, which signs nothing. A dry run without it says the real run will need it. |
 | `--evidence-dir DIR` | **One directory per run.** Holds `lifecycle.jsonl`, `lifecycle.md` and `state.json`. |
@@ -71,7 +73,7 @@ evidence.
 | Stage | Calls (as the dApp makes them) | Evidence rows |
 |---|---|---|
 | preflight | `GET /api/health` until it answers (the Render wake-up, as `components/backend-warmup.tsx` does it), `GET /api/stellar/network`, RPC `getNetwork`, `GET /api/agents` (every `--agent` must be listed, external and bound), `GET /readiness` (best effort), escrow `version()` | `preflight`, `reputation_snapshot` (`start`) |
-| decompose | `POST /api/orchestrator/decompose {intent}`, refused (exit 4) unless the plan routes to every `--agent`; then `GET /api/stellar/agent/{id}` per routed agent and SAC `balance` for the buyer and each owner | `plan` (or `plan_missing_agent`), `balances_before` |
+| decompose | `POST /api/orchestrator/decompose {intent}`, refused (exit 4) unless the plan routes to every `--agent`; with `--expect-selection`, `GET /api/plans/{plan_id}/selection` and every step's record checked (exit 10); then `GET /api/stellar/agent/{id}` per routed agent and SAC `balance` for the buyer and each owner | `plan` (or `plan_missing_agent`), `selection` (or `selection_missing`) with the flag, `balances_before` |
 | authorize | `POST /api/stellar/build/authorize {payer, agent_id, max_amount_usdc, ttl_seconds}`; the envelope is decoded and checked to be `PaymentEscrow.authorize` from the buyer for that cap before it is signed; `POST /api/stellar/submit {signed_xdr}` once | `authorize` (tx) |
 | execute | `POST /api/orchestrator/execute {plan_id, auth_id_hex, payer}` once, with the auth id read off the submit's `return_value` exactly as `execution-plan.tsx` reads it | `execute` |
 | poll | `GET /api/tasks/{id}` and `GET /api/trace/{id}` with `X-Task-Token` until the task is terminal; a reputation snapshot each time the trace says the agent was rated; each rating's full hash recovered from the ReputationLedger's `rated` events | `reputation_snapshot` (`after_rating_N`), `task_terminal`, `rating` (tx) per rating, `reputation_snapshot` (`after_ratings`) |
@@ -127,6 +129,7 @@ authorize fee, nothing more).
 | 7 | The chain does not show what the API says happened (or, on v1, there is no settlement). | This is a finding. Record it. |
 | 8 | Waited the whole budget for a task or a credit. | Resume with `--from-task` / `--from-dispute` once it moves. |
 | 9 | The evidence directory already holds a run (or an unconfirmed authorize). | Resume it, or use a new `--evidence-dir`. A fresh run there could authorize a second payment. |
+| 10 | `--expect-selection`: a step's selection record is missing or does not name the step's agent as the one chosen, the backend did not store a record for every step, or fewer than `--expect-external-chosen` steps went to outside agents. Nothing signed. The `selection_missing` row lists each problem. | Check that the deployment records selection (S2-24) and routes to outside agents (`ROUTING_MODE`), then rerun in a new `--evidence-dir`. Never reword the intent to force a pick. |
 
 ---
 
