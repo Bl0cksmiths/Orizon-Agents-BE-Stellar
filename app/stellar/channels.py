@@ -235,7 +235,7 @@ class ChannelPool:
     def _accounts(self) -> list[str]:
         try:
             return [sc._short(ch.public_key) for ch in self.channels]
-        except sc.NotSubmittedError:  # single mode with no usable signing key
+        except Exception:  # single mode with no usable signing key: readiness never fails on it
             return []
 
     def snapshot(self) -> dict[str, Any]:
