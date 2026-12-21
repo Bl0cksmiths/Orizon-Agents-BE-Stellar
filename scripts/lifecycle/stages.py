@@ -366,6 +366,7 @@ class Runner:
         if readiness is not None:
             self.say(f"readiness: {readiness.get('status')} · ratings {readiness.get('ratings')}")
         records = self.agent_records(agents, start)
+        self.check_routing_mode(readiness, start)
 
         if not self.cfg.dry_run:
             self.save()
@@ -411,6 +412,31 @@ class Runner:
                     raise Stop(EXIT_REFUSED, message)
                 self.blockers.append(f"{message}: a real run refuses it before decompose (exit {EXIT_REFUSED})")
         return records
+
+    def check_routing_mode(self, readiness: dict[str, Any] | None, start: str) -> None:
+        """With --expect-external-chosen, the backend must route to outside agents at all.
+
+        `/readiness.selection.routing_mode` (S2-24) names the mode in force. Under
+        `off` no plan can choose an outside agent, so a fresh run stops here with
+        exit 10 instead of after a decompose. Not reported (behind the frontend's
+        proxy, or an older backend): said, and left to the selection check after
+        decompose, which signs nothing either way.
+        """
+        if self.cfg.expect_external_chosen == 0 or start != "decompose":
+            return
+        selection = (readiness or {}).get("selection")
+        mode = selection.get("routing_mode") if isinstance(selection, dict) else None
+        if not isinstance(mode, str):
+            self.say("routing mode: not reported by /readiness; the selection check after decompose decides")
+            return
+        self.say(f"routing mode: {mode}")
+        if mode == "admitted":
+            return
+        message = f"ROUTING_MODE is {mode!r} on this backend, so no plan can choose an outside agent"
+        if self.cfg.dry_run:
+            self.blockers.append(f"{message}: a real run stops before decompose (exit {EXIT_SELECTION_MISSING})")
+            return
+        raise Stop(EXIT_SELECTION_MISSING, f"{message}; nothing was planned or signed.")
 
     def read_escrow_version(self, chain: ChainReader) -> tuple[int, str]:
         """(version, how it was decided) of the escrow this run's money goes through."""
