@@ -2196,6 +2196,17 @@ def _finish_free_form(
                 **_rep_fields(info),
             )
         ]
+        # Recorded in the agent's first role, as a legacy step is.
+        cleaned = [
+            _with_selection(
+                cleaned[0],
+                role=roles_for(fallback)[0],
+                reason=_FALLBACK_REASON,
+                path="fallback",
+                exploration=False,
+                roles=shortlist.roles,
+            )
+        ]
 
     cleaned = _with_inputs([_with_executor(step) for step in cleaned])
     notices = (
