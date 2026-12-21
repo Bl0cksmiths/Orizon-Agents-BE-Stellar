@@ -9,7 +9,7 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any, NamedTuple, Protocol
 
@@ -20,7 +20,7 @@ from ..agents.model_factory import claude_workers
 from ..agents.orchestrator import draft_plan, orchestrator_agent
 from ..agents.registry import get_worker
 from ..agents.role_cards import card_for
-from ..agents.roles import ROLES
+from ..agents.roles import BUILT_IN_ROLE, GENERAL_ROLE, ROLES
 from ..agents.workers.base import ModelWorker
 from ..agents.workers.claude_only import ClaudeOnlyWorker
 from ..agents.workers.context import CODE_GEN as CODE_GEN_ROLE
@@ -710,10 +710,14 @@ class _Shortlist(NamedTuple):
     # admission read; empty while admission is off.
     canary: frozenset[str] = frozenset()
     # The selection score book the shortlist was ranked by, which the fallback
-    # ranks by too, and every role's shortlist (S2-13). Set by the decompose
-    # from its own reads; `roles` is not yet routed on (S2-24 will).
+    # ranks by too, and every role's shortlist as selection made it (S2-13):
+    # what S2-24 records. Set by the decompose from its own reads.
     scores: Mapping[str, int] = MappingProxyType({})
     roles: Mapping[str, selection.RoleShortlist] = MappingProxyType({})
+    # Role -> the ids the planner was offered under that ROLE heading: the
+    # role shortlists the block lists (S2-23). The clamp holds each step to its
+    # role's set, as it holds the plan to `offered`.
+    offered_by_role: Mapping[str, frozenset[str]] = MappingProxyType({})
 
 
 def _registry_notices(registry: _RegistrySnapshot) -> list[PlanFloorNotice]:
@@ -885,6 +889,93 @@ def _routable_registry(
 
     return _Shortlist(
         render_agents_block(routable, reps), notices, frozenset(offered), scores=MappingProxyType(dict(book))
+    )
+
+
+def _shown_roles(lists: Mapping[str, selection.RoleShortlist]) -> dict[str, tuple[selection.Candidate, ...]]:
+    """Each role's shortlisted candidates, with the union held to the prompt cap.
+
+    Every listed agent is prompt tokens on every planner call, so the union
+    keeps `DECOMPOSE_PROMPT_MAX_AGENTS` as its ceiling. Past it, places are
+    filled a rank at a time across the roles — every role's best, then every
+    role's second — so the cut takes the deepest places first and never a
+    whole role. An agent kept is listed under each role it is shortlisted in.
+    `general` is never shown (OD-23-B).
+    """
+    cap = max(_MIN_ROUTABLE_AGENTS, settings.decompose_prompt_max_agents)
+    ranked = [lists[role].shortlisted for role in ROLES if role in lists]
+    kept: set[str] = set()
+    for place in range(max((len(cands) for cands in ranked), default=0)):
+        for cands in ranked:
+            if place < len(cands) and (len(kept) < cap or cands[place].agent_id in kept):
+                kept.add(cands[place].agent_id)
+    total = len({c.agent_id for cands in ranked for c in cands})
+    if len(kept) < total:
+        logger.info("%d agents were shortlisted across the roles; listing %d to the planner", total, len(kept))
+    shown = {role: tuple(c for c in lists[role].shortlisted if c.agent_id in kept) for role in ROLES if role in lists}
+    return {role: cands for role, cands in shown.items() if cands}
+
+
+def _offer_role_shortlists(
+    base: _Shortlist,
+    lists: Mapping[str, selection.RoleShortlist],
+    registry: _RegistrySnapshot,
+    reps: dict[str, reputation_svc.RepInfo],
+) -> _Shortlist:
+    """The Claude planner's shortlist: selection's role shortlists, topped up with built-ins (W2-D1).
+
+    One rule decides who is offered: selection's, which floors and ranks on
+    one statistic (CANON §8) and judges a degraded read on the last verdict
+    rather than the prior. The old floor (`base`, `_routable_registry`) stays
+    only as the starvation backstop, and that backstop may add BUILT-INS only:
+    with fewer than `_MIN_ROUTABLE_AGENTS` offered, the best built-ins not
+    offered are added — the ones that cleared the old floor first, then the
+    rest by `_backstop_rank`, exactly the old rule. An outside agent never
+    enters without passing selection.
+
+    A built-in the backstop adds is listed under its own role with its real
+    score, and the floor notices are recomputed against what is offered, so
+    it carries `floor_relaxed` when it is below the floor and no offered agent
+    carries `below_floor`.
+    """
+    shown = _shown_roles(lists)
+    offered = {c.agent_id for cands in shown.values() for c in cands}
+    agents = _scored(list(registry.routable), reps)
+    deficit = _MIN_ROUTABLE_AGENTS - len(offered)
+    if deficit > 0:
+        spare = sorted(
+            (a for a in agents if a.id not in offered and a.id in BUILT_IN_ROLE),
+            key=lambda a: (a.id not in base.offered, _backstop_rank(a, reps, base.scores)),
+        )
+        for agent in spare:
+            if deficit <= 0:
+                break
+            role = BUILT_IN_ROLE[agent.id]
+            listed = lists.get(role)
+            pool = (*listed.shortlisted, *listed.excluded) if listed is not None else ()
+            candidate = next((c for c in pool if c.agent_id == agent.id), None)
+            if candidate is None:
+                continue
+            shown[role] = (*shown.get(role, ()), candidate)
+            offered.add(agent.id)
+            deficit -= 1
+        logger.warning(
+            "selection offered too few agents; the backstop topped the planner's list up to %d", len(offered)
+        )
+    unplaced = len(lists[GENERAL_ROLE].shortlisted) if GENERAL_ROLE in lists else 0
+    if unplaced:
+        logger.info("%d outside agent(s) declare no role and were not offered", unplaced)
+    by_role = {role: frozenset(c.agent_id for c in cands) for role, cands in shown.items()}
+    block = render_role_block(
+        {role: replace(lists[role], shortlisted=cands) for role, cands in shown.items()},
+        {a.id: a for a in registry.agents},
+    )
+    return base._replace(
+        block=block,
+        notices=_floor_notices(agents, offered, reps) + _registry_notices(registry),
+        offered=frozenset(offered),
+        roles=lists,
+        offered_by_role=MappingProxyType(by_role),
     )
 
 
@@ -2036,10 +2127,11 @@ async def _screen_and_plan(
         assert tier is not None
         reps = await reading
         selected = await _select(registry, reps, metering, admitting)
-        shortlist = _routable_registry(reps, registry, scores=selected.scores)
+        floor = _routable_registry(reps, registry, scores=selected.scores)
+        shortlist = _offer_role_shortlists(floor, selected.roles, registry, reps)
         if not shortlist.offered:
             raise NoRoutableAgentsError(_NO_ROUTABLE_AGENTS)
-        shortlist = _with_canary(shortlist, await admitting)._replace(roles=selected.roles)
+        shortlist = _with_canary(shortlist, await admitting)
         request: str | Spec = screening.spec if screening.spec is not None else intent
         try:
             result = await draft_plan(request, tier=tier, agents_block=shortlist.block)
