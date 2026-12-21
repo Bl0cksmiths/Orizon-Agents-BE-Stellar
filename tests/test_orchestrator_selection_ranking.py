@@ -20,8 +20,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from planned import planned
 
-from app.agents.orchestrator import ModelPlan, PlannedStep
+from app.agents.orchestrator import ModelPlan
 from app.config import settings
 from app.llm.testing import FakeClaude, FakeJev, choice, score
 from app.schemas import Agent, Plan, PlanStep
@@ -305,12 +306,7 @@ def _claude_answers(fake_claude: FakeClaude, fake_jev: FakeJev, *agent_ids: str)
     )
     fake_jev.answer({"injection": 0.02, "harmful": 0.01, "severity": score(0)}, purpose="guard.spec")
     fake_jev.answer({"same_request": 0.92}, purpose="guard.spec.same")
-    plan = ModelPlan(
-        steps=[
-            PlannedStep(agent_id=a, rationale=f"part {i}", est_eta_seconds=1.0, tier="moderate")
-            for i, a in enumerate(agent_ids)
-        ]
-    )
+    plan = ModelPlan(steps=[planned(a, f"part {i}") for i, a in enumerate(agent_ids)])
     fake_claude.reply(plan, purpose="planner")
 
 
