@@ -49,13 +49,13 @@ class RoleCard:
 ROLE_CARDS: dict[str, RoleCard] = {
     "agt_09l5": RoleCard(
         does="researches the subject: findings with confidence, and sources",
-        reads="the request, plus any image_text, contract_audit or translate output",
+        reads="the request, plus any image_text or contract_audit output",
         hands_on="findings that brand_brief, copy, design, the build roles and ads build on",
         use_when="the work needs facts, a feature brief, competitors, an audience or a report",
     ),
     "agt_05x7": RoleCard(
         does="writes the brand and search brief: name, tagline, keywords, audiences",
-        reads="research findings, image_text output, translations",
+        reads="research findings, image_text output",
         hands_on="brand, tagline and keywords for copy, design and ads",
         use_when="a site, page, product, campaign or content that people should find or recognise",
     ),
@@ -99,7 +99,7 @@ ROLE_CARDS: dict[str, RoleCard] = {
     ),
     "agt_04m1": RoleCard(
         does="audits a Solidity smart contract for security flaws, rated by severity",
-        reads="the contract in the request, image_text output, research findings",
+        reads="the contract in the request, image_text output",
         hands_on="findings that copy can explain in plain language or translate can translate",
         use_when="a smart contract is to be audited, reviewed or secured",
     ),
