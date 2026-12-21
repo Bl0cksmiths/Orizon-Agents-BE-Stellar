@@ -117,17 +117,17 @@ def test_a_mixed_claude_plan_names_each_built_in_steps_model_and_no_external_one
     plan = ModelPlan(
         steps=[
             planned("agt_09l5", "research", tier="low"),
+            planned("agt_11c0", "polish it", tier="moderate"),
             # The external lists `code` and `html`: selection places it in build_web.
             planned(EXTERNAL, "build it", role="build_web", tier="complex"),
-            planned("agt_11c0", "polish it", tier="moderate"),
         ]
     )
     _screened(fake_claude, fake_jev, plan)
 
     assert _stamps(_decompose()) == [
         ("agt_09l5", "built_in", "claude-haiku-4-5"),
-        (EXTERNAL, "external", None),
         ("agt_11c0", "built_in", "claude-sonnet-5-5"),
+        (EXTERNAL, "external", None),
     ]
 
 
