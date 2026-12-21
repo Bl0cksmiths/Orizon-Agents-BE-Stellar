@@ -278,14 +278,16 @@ class _RegistrySnapshot(NamedTuple):
     routable: tuple[Agent, ...]
     unreachable: tuple[Agent, ...] = ()
     # Listed and dispatchable, but held out by routing policy before anything
-    # else judged them (`_plannable`): built-in agents whose worker only
-    # simulates its output, and — while `PLANNER_ROUTE_EXTERNAL` is off —
-    # external operator agents. No backstop re-admits either: relaxing the
-    # floor cannot make a simulation real or reverse the owner's policy.
+    # else judged them (`plannable`): built-in agents whose worker only
+    # simulates its output, and external operator agents that
+    # `ROUTING_MODE` does not let in — every one while it is `off`, and
+    # those whose admission state is not canary or admitted while it is
+    # `admitted`. No backstop re-admits either: relaxing the floor cannot
+    # make a simulation real, reverse the owner's policy or admit an agent.
     simulated: tuple[Agent, ...] = ()
     external: tuple[Agent, ...] = ()
-    # `PLANNER_ROUTE_EXTERNAL` as this snapshot applied it, so the notices
-    # describe the same policy the routable set was cut with.
+    # Whether `ROUTING_MODE` let outside agents in as this snapshot applied
+    # it, so the notices describe the same policy the routable set was cut with.
     route_external: bool = False
     # Built-in agents that run on Claude only, held out while the workers are
     # not on Claude (`_needs_absent_provider`).
@@ -431,7 +433,7 @@ def _snapshot_registry() -> _RegistrySnapshot:
         tuple(a for a in eligible if reachability.is_failing(a.id)),
         tuple(a for a in dispatchable if _is_simulated(a.id)),
         tuple(a for a in dispatchable if _is_external(a.id) and not plannable(a)),
-        settings.planner_route_external,
+        settings.routing_mode == "admitted",
         tuple(a for a in dispatchable if not _is_simulated(a.id) and _needs_absent_provider(a.id)),
     )
 
