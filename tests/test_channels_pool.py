@@ -9,6 +9,7 @@ Pure asyncio: nothing here builds, signs or sends a transaction.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from typing import Any
 
@@ -375,10 +376,17 @@ def test_one_pool_per_event_loop(monkeypatch: pytest.MonkeyPatch, platform: Keyp
 class _Ledger:
     """The read server's `load_account`: accounts that exist, are missing, or fail."""
 
-    def __init__(self, *, missing: set[str] = frozenset(), failing: set[str] = frozenset(), slow: float = 0.0):
+    def __init__(
+        self,
+        *,
+        missing: set[str] = frozenset(),
+        failing: set[str] = frozenset(),
+        hung: threading.Event | None = None,
+    ):
         self.missing = missing
         self.failing = failing
-        self.slow = slow
+        # Set: every read hangs until the event is released.
+        self.hung = hung
         self.read: list[str] = []
 
     def load_account(self, account_id: str) -> Any:
@@ -386,7 +394,8 @@ class _Ledger:
         from stellar_sdk.exceptions import AccountNotFoundException
 
         self.read.append(account_id)
-        time.sleep(self.slow)
+        if self.hung is not None:
+            self.hung.wait(timeout=10)
         if account_id in self.missing:
             raise AccountNotFoundException(account_id)
         if account_id in self.failing:
@@ -438,14 +447,25 @@ def test_boot_check_leaves_an_unreadable_channel_in_the_pool(
 
 
 def test_boot_check_is_bounded_per_channel(monkeypatch: pytest.MonkeyPatch, platform: Keypair) -> None:
-    monkeypatch.setattr(channels, "VERIFY_TIMEOUT_SECONDS", 0.02)
+    """A read that never answers costs its channel the timeout, no more: the
+    check moves on with the read still hanging, and leaves the channel in."""
+    monkeypatch.setattr(channels, "VERIFY_TIMEOUT_SECONDS", 0.01)
     _pool(monkeypatch, 2)
-    started = time.monotonic()
+    hung = threading.Event()
+    ledger = _Ledger(hung=hung)
+    monkeypatch.setattr(sc, "_server", lambda *, submit=False: ledger)
 
-    pool = _boot_check(monkeypatch, _Ledger(slow=0.2))
+    async def go() -> tuple[list[str], list[str]]:
+        await channels.verify_on_ledger()
+        # Both reads were started and neither has answered, yet the check is done.
+        read, states = list(ledger.read), [ch.state for ch in channels.get_pool().channels]
+        hung.set()
+        return read, states
 
-    assert time.monotonic() - started < 0.35
-    assert [ch.state for ch in pool.channels] == ["free", "free"]
+    read, states = asyncio.run(go())
+
+    assert read == [kp.public_key for kp in CHANNEL_KEYS[:2]]
+    assert states == ["free", "free"]
 
 
 def test_boot_check_reads_nothing_in_single_mode(monkeypatch: pytest.MonkeyPatch, platform: Keypair) -> None:
