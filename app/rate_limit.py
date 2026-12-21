@@ -202,6 +202,9 @@ POLICIES: tuple[RoutePolicy, ...] = (
     _policy("manifest", {"PUT"}, r"/api/agents/[^/]+/manifest", per_client=6, ceiling=60),
     _policy("manifest_read", {"GET"}, r"/api/agents/[^/]+/manifest", per_client=30, ceiling=600),
     _policy("endpoint_check", {"GET"}, r"/api/agents/bind/endpoint-check", per_client=30, ceiling=300),
+    # The selection reads (S2-24) take any id from anyone, and an uncached one
+    # is a Postgres read; the admission status read's allowance.
+    _policy("selection_read", {"GET"}, r"/api/(agents|plans)/[^/]+/selection", per_client=30, ceiling=600),
 )
 
 
