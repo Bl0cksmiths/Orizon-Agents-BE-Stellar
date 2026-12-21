@@ -355,9 +355,12 @@ def plannable(agent: Agent, *, on_claude: bool | None = None) -> bool:
         planned — a buyer must never be charged for simulated work;
       * a built-in agent that runs on Claude only is not planned while the
         workers are off Claude — its step could not run;
-      * an external operator agent is planned only while
-        `PLANNER_ROUTE_EXTERNAL` is on (owner decision: plans use the
-        platform's own agents).
+      * an external operator agent is planned only under
+        `ROUTING_MODE=admitted`, and then only while its admission state is
+        canary or admitted (S2-24, CANON §5). The state is read from the
+        admission mirror in memory, never from Postgres, because the clamp
+        and the kit's point-of-use check ask this again after the planning
+        call. A demoted agent leaves plans with no owner action.
 
     Public so the evals harness offers the planner exactly the set decompose
     would; `on_claude` lets it ask as the Claude pipeline would, whatever
@@ -365,7 +368,9 @@ def plannable(agent: Agent, *, on_claude: bool | None = None) -> bool:
     """
     if _is_simulated(agent.id) or _needs_absent_provider(agent.id, on_claude):
         return False
-    return not _is_external(agent.id) or settings.planner_route_external
+    if not _is_external(agent.id):
+        return True
+    return settings.routing_mode == "admitted" and admission.routable_state(agent.id)
 
 
 def _role(agent_id: str) -> str:
