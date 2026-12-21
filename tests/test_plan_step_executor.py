@@ -17,8 +17,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from planned import planned
 
-from app.agents.orchestrator import ModelPlan, PlannedStep
+from app.agents.orchestrator import ModelPlan
 from app.config import settings
 from app.llm.testing import FakeClaude, FakeJev, choice, score
 from app.schemas import Agent, DecomposeResponse, Plan, PlanStep
@@ -115,9 +116,10 @@ def test_a_mixed_claude_plan_names_each_built_in_steps_model_and_no_external_one
     monkeypatch.setattr(settings, "orchestrator_provider", "anthropic")
     plan = ModelPlan(
         steps=[
-            PlannedStep(agent_id="agt_09l5", rationale="research", est_eta_seconds=1.0, tier="low"),
-            PlannedStep(agent_id=EXTERNAL, rationale="build it", est_eta_seconds=1.0, tier="complex"),
-            PlannedStep(agent_id="agt_11c0", rationale="polish it", est_eta_seconds=1.0, tier="moderate"),
+            planned("agt_09l5", "research", tier="low"),
+            # The external lists `code` and `html`: selection places it in build_web.
+            planned(EXTERNAL, "build it", role="build_web", tier="complex"),
+            planned("agt_11c0", "polish it", tier="moderate"),
         ]
     )
     _screened(fake_claude, fake_jev, plan)
@@ -135,7 +137,7 @@ def test_a_built_in_steps_model_follows_its_capped_tier(
     # The model is read off the tier AFTER the cap, so a step the planner
     # asked Opus for on a low request is named — and runs — on Haiku.
     monkeypatch.setattr(settings, "orchestrator_provider", "anthropic")
-    plan = ModelPlan(steps=[PlannedStep(agent_id="agt_11c0", rationale="build", est_eta_seconds=1.0, tier="complex")])
+    plan = ModelPlan(steps=[planned("agt_11c0", "build", tier="complex")])
     _screened(fake_claude, fake_jev, plan, tier="low")
 
     assert _stamps(_decompose()) == [("agt_11c0", "built_in", "claude-haiku-4-5")]
@@ -145,7 +147,7 @@ def test_the_claude_fallback_step_is_stamped_too(
     registry: None, fake_claude: FakeClaude, fake_jev: FakeJev, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(settings, "orchestrator_provider", "anthropic")
-    plan = ModelPlan(steps=[PlannedStep(agent_id="agt_99zz", rationale="x", est_eta_seconds=1.0, tier="low")])
+    plan = ModelPlan(steps=[planned("agt_99zz", "x", role="copy", tier="low")])
     _screened(fake_claude, fake_jev, plan, tier="moderate")
 
     resp = _decompose()
