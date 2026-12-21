@@ -196,6 +196,11 @@ POLICIES: tuple[RoutePolicy, ...] = (
     # memory, so it gets the readiness read's allowance.
     _policy("admission", {"POST"}, r"/api/agents/[^/]+/admission/(probe|challenge)", per_client=6, ceiling=60),
     _policy("admission_read", {"GET"}, r"/api/agents/[^/]+/admission", per_client=30, ceiling=600),
+    # A manifest upload costs an `owner_of` read on chain per call, like a bind,
+    # and an owner-signed caller needs no key; an owner republishes rarely. The
+    # read is one store lookup and public, so the status read's allowance.
+    _policy("manifest", {"PUT"}, r"/api/agents/[^/]+/manifest", per_client=6, ceiling=60),
+    _policy("manifest_read", {"GET"}, r"/api/agents/[^/]+/manifest", per_client=30, ceiling=600),
     _policy("endpoint_check", {"GET"}, r"/api/agents/bind/endpoint-check", per_client=30, ceiling=300),
 )
 

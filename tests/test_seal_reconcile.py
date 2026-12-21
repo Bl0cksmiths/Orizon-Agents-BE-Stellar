@@ -22,6 +22,7 @@ time does.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Any
@@ -32,10 +33,13 @@ from test_settle_v2 import SEAL_TX, _auth, _Chain, _install, _Ok, _plan, _run, _
 
 from app.services import dispute_store, execution_svc
 from app.state import state
+from app.stellar import channels
 from app.stellar import client as sc
 
 H1 = "a1" * 32
 H2 = "b2" * 32
+# The real rounds, read before the autouse fixture below zeroes them.
+RECONCILE_DELAYS = execution_svc.SEAL_RECONCILE_DELAYS
 
 
 @pytest.fixture(autouse=True)
@@ -304,12 +308,120 @@ def test_the_seal_names_the_job_the_settle_paid(monkeypatch: pytest.MonkeyPatch,
 
 
 def test_the_validity_window_reasoned_about_is_the_one_the_client_builds() -> None:
-    """`SEAL_TX_TIMEOUT_SECONDS` is the seal's last valid moment only while the
-    client builds server-signed transactions with that very timeout."""
+    """`SEAL_TX_TIMEOUT_SECONDS` is the seal's last valid moment only while
+    server-signed transactions are built with that very timeout: on a channel
+    inside a fee bump (pool mode), or from the platform account (single mode)."""
     import inspect
 
+    assert channels.INNER_TIMEOUT_SECONDS == execution_svc.SEAL_TX_TIMEOUT_SECONDS
+    assert ".set_timeout(INNER_TIMEOUT_SECONDS)" in inspect.getsource(channels._build_inner)
     source = inspect.getsource(sc._send_server_signed)
     assert f".set_timeout({execution_svc.SEAL_TX_TIMEOUT_SECONDS})" in source
+
+
+# ── a seal built late: dated from when the submit answered (S2-22) ──────
+# A submit may wait up to LEASE_WAIT_SECONDS for a channel, and rebuild after
+# a stale sequence or an occupied channel, before the seal is built; its
+# validity window starts at that build, which is never later than the moment
+# the submit answered.
+
+LEASE_WAIT = 100.0  # a long wait for a channel, then the build, the send and a lost poll
+WINDOW = execution_svc.SEAL_TX_TIMEOUT_SECONDS + execution_svc.SEAL_EXPIRY_MARGIN_SECONDS
+
+
+class _Clock:
+    """`time` as execution_svc reads it, with a wall clock moved by hand."""
+
+    monotonic = staticmethod(time.monotonic)
+    gmtime = staticmethod(time.gmtime)
+    strftime = staticmethod(time.strftime)
+
+    def __init__(self) -> None:
+        self.now = 1_800_000_000.0
+
+    def time(self) -> float:
+        return self.now
+
+
+class _LateSealChain(_SealChain):
+    """The first seal waits LEASE_WAIT for its channel, then loses track of
+    its transaction; any later seal confirms."""
+
+    def __init__(self, clock: _Clock, *, lookups: dict[str, list[Any]]) -> None:
+        super().__init__([sc.InFlightError("poll failed: rpc gone", H1), {"hash": H2, "status": "SUCCESS"}])
+        self.lookups = lookups
+        self.clock = clock
+
+    async def invoke(self, contract_id: str, function_name: str, args: list[Any]) -> dict[str, Any]:
+        if function_name == "seal" and len(self.named("seal")) == 0:
+            self.clock.now += LEASE_WAIT
+        return await super().invoke(contract_id, function_name, args)
+
+
+def test_a_seal_built_after_a_long_lease_wait_is_not_called_absent_early(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(execution_svc, "time", clock)
+    submitted_at = clock.now
+    answered_at = submitted_at + LEASE_WAIT
+    chain = _install_seal(
+        monkeypatch,
+        _LateSealChain(
+            clock,
+            lookups={
+                H1: [
+                    # Past a window dated from before the wait, inside the real one.
+                    _found(H1, "NOT_FOUND", latest_close=submitted_at + WINDOW + 10),
+                    _found(H1, "NOT_FOUND", latest_close=answered_at + WINDOW - 1),
+                    # Past the real one: it can no longer land.
+                    _found(H1, "NOT_FOUND", latest_close=answered_at + WINDOW + 1),
+                ]
+            },
+        ),
+    )
+
+    _, submission = asyncio.run(execution_svc._submit_seal([]))
+
+    assert submission is not None
+    assert (submission.tx_hash, submission.outcome) == (H1, "unconfirmed")
+    assert (submission.submitted_at, submission.answered_at) == (submitted_at, answered_at)
+    verdicts = [asyncio.run(execution_svc._seal_verdict(submission)) for _ in range(3)]
+    assert verdicts == ["unknown", "unknown", "absent"]
+    assert chain.looked_up == [H1, H1, H1]
+
+
+def test_a_lost_seal_is_still_resubmitted_inside_the_reconcile_rounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The rounds start when the submit answered, so their ~110 s of checks
+    still reach past the window dated from that answer, however long the
+    lease wait was: a lost seal is proven absent in the last round at the
+    latest, and re-sent there."""
+    assert sum(RECONCILE_DELAYS) > WINDOW
+    clock = _Clock()
+    monkeypatch.setattr(execution_svc, "time", clock)
+    answered_at = clock.now + LEASE_WAIT
+    elapsed = [sum(RECONCILE_DELAYS[: n + 1]) for n in range(len(RECONCILE_DELAYS))]
+    chain = _install_seal(
+        monkeypatch,
+        _LateSealChain(
+            clock,
+            lookups={H1: [_found(H1, "NOT_FOUND", latest_close=answered_at + after) for after in elapsed]},
+        ),
+    )
+
+    async def rounds() -> list[str]:
+        _, first = await execution_svc._submit_seal([])
+        assert first is not None
+        pending = execution_svc._PendingSeal(
+            job_id=b"\x01" * 16, args=[], agents=2, total_usdc=0.03, kind="paid", submissions=[first]
+        )
+        verdicts: list[str] = []
+        for _ in RECONCILE_DELAYS:
+            verdicts.append(await execution_svc._reconcile_round("tsk_v2_seal_late", 0.0, pending, "CREG"))
+            if verdicts[-1] != "open":
+                break
+        return verdicts
+
+    assert asyncio.run(rounds()) == ["open", "open", "open", "sealed"]
+    assert len(chain.named("seal")) == 2
 
 
 # ── the receipt the console reads (`GET /api/tasks/{id}/disputes`) ──────

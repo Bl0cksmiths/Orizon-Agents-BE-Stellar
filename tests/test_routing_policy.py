@@ -24,9 +24,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from planned import planned
 
 from app.agents import registry as worker_registry
-from app.agents.orchestrator import ModelPlan, PlannedStep
+from app.agents.orchestrator import ModelPlan
 from app.agents.workers.claude_only import ClaudeOnlyWorker
 from app.agents.workers.mock import MockWorker
 from app.config import settings
@@ -156,12 +157,13 @@ def _screened(fake_claude: FakeClaude, fake_jev: FakeJev, planner: Any) -> None:
         fake_claude.reply(planner, purpose="planner")
 
 
+# The roles the planner names for the agents that are not built in: the
+# external is listed under build_web (and design), the simulated agent under copy.
+_ROLES = {EXTERNAL: "build_web", UNBOUND: "build_web", SIMULATED: "copy"}
+
+
 def _plan(*agent_ids: str) -> ModelPlan:
-    return ModelPlan(
-        steps=[
-            PlannedStep(agent_id=a, rationale=f"step for {a}", est_eta_seconds=1.0, tier="moderate") for a in agent_ids
-        ]
-    )
+    return ModelPlan(steps=[planned(a, f"step for {a}", role=_ROLES.get(a)) for a in agent_ids])
 
 
 def _decompose(intent: str = INTENT) -> DecomposeResponse:
@@ -347,15 +349,15 @@ def test_with_the_switch_on_an_external_agent_competes_on_merit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(settings, "planner_route_external", True)
-    _screened(fake_claude, fake_jev, _plan(EXTERNAL, "agt_01h8"))
+    _screened(fake_claude, fake_jev, _plan("agt_01h8", EXTERNAL))
 
     resp = _decompose()
 
     (call,) = fake_claude.calls_for("planner")
     assert f"id={EXTERNAL} " in call.system
     assert f"id={UNBOUND} " not in call.system
-    assert [s.agent_id for s in resp.steps] == [EXTERNAL, "agt_01h8"]
-    assert resp.steps[0].executor == "external"
+    assert [s.agent_id for s in resp.steps] == ["agt_01h8", EXTERNAL]
+    assert resp.steps[1].executor == "external"
     codes = _codes(resp)
     assert EXTERNAL not in codes
     assert codes[UNBOUND] == "unbound_endpoint"

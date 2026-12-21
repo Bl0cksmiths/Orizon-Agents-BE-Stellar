@@ -17,8 +17,9 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from planned import planned
 
-from app.agents.orchestrator import ModelPlan, PlannedStep
+from app.agents.orchestrator import ModelPlan
 from app.config import settings
 from app.demo_kits import detect_kit
 from app.llm.errors import LLMUnavailable, SpendCapReached
@@ -44,9 +45,7 @@ SPEC_DRAFT = SpecDraft(
 
 
 def _plan(*steps: tuple[str, str]) -> ModelPlan:
-    return ModelPlan(
-        steps=[PlannedStep(agent_id=a, rationale=f"does {a}", est_eta_seconds=1.0, tier=t) for a, t in steps]  # type: ignore[arg-type]
-    )
+    return ModelPlan(steps=[planned(a, f"does {a}", tier=t) for a, t in steps])  # type: ignore[arg-type]
 
 
 @pytest.fixture
@@ -153,11 +152,11 @@ def test_a_step_tier_is_capped_at_the_requests_tier(
 
 
 def test_a_step_keeps_a_tier_below_the_requests(claude_on: None, fake_claude: FakeClaude, fake_jev: FakeJev) -> None:
-    _happy(fake_claude, fake_jev, plan=_plan(("agt_11c0", "moderate"), ("agt_01h8", "low")), tier="complex")
+    _happy(fake_claude, fake_jev, plan=_plan(("agt_01h8", "low"), ("agt_11c0", "moderate")), tier="complex")
 
     resp = _decompose()
 
-    assert [s.tier for s in resp.steps] == ["moderate", "low"]
+    assert [(s.agent_id, s.tier) for s in resp.steps] == [("agt_01h8", "low"), ("agt_11c0", "moderate")]
     assert fake_claude.calls_for("planner")[0].effort == "high"
 
 

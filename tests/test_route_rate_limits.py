@@ -195,6 +195,15 @@ def test_the_admission_status_read_has_its_own_budget() -> None:
     assert (policy.name, policy.per_client, policy.ceiling) == ("admission_read", 30, 600)
 
 
+def test_the_manifest_routes_have_their_own_budgets() -> None:
+    write = rate_limit.policy_for("PUT", concrete("/api/agents/{agent_id}/manifest"))
+    read = rate_limit.policy_for("GET", concrete("/api/agents/{agent_id}/manifest"))
+
+    assert write is not None and read is not None
+    assert (write.name, write.per_client, write.ceiling) == ("manifest", 6, 60)
+    assert (read.name, read.per_client, read.ceiling) == ("manifest_read", 30, 600)
+
+
 def test_a_new_unbudgeted_route_is_caught() -> None:
     from fastapi import APIRouter, FastAPI
 

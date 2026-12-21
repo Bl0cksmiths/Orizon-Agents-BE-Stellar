@@ -156,9 +156,10 @@ def test_clean_keeps_a_step_naming_a_bound_external_agent(external_agents, monke
 
     resp = asyncio.run(orchestrator_svc.decompose("write a haiku about databases"))
 
-    assert [s.agent_id for s in resp.steps] == [BOUND, "agt_11c0"]
-    assert [s.agent_id for s in state.plans[resp.plan_id].plan.steps] == [BOUND, "agt_11c0"]
-    bound_step = resp.steps[0]
+    # Both are build_web steps, so the flow order puts them by id.
+    assert [s.agent_id for s in resp.steps] == ["agt_11c0", BOUND]
+    assert [s.agent_id for s in state.plans[resp.plan_id].plan.steps] == ["agt_11c0", BOUND]
+    bound_step = resp.steps[1]
     assert bound_step.agent_name == state.agents[BOUND].name
     assert bound_step.est_price_usdc == state.agents[BOUND].price
 

@@ -19,8 +19,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from planned import planned
 
-from app.agents.orchestrator import ModelPlan, PlannedStep
+from app.agents.orchestrator import ModelPlan
 from app.config import settings
 from app.llm.testing import FakeClaude, FakeJev, choice, score
 from app.schemas import Agent, Plan, PlanStep
@@ -166,11 +167,13 @@ def _plan_returning(*agent_ids: str):
 def _legacy(monkeypatch: pytest.MonkeyPatch, *agent_ids: str) -> list[str]:
     monkeypatch.setattr(orchestrator_svc.orchestrator_agent, "arun", _plan_returning(*agent_ids))
     resp = asyncio.run(orchestrator_svc.decompose(INTENT))
+    # The served order is the flow order (`_handoff_order`): both externals are
+    # in build_web, so by id, `ext_admitted1` first.
     return [s.agent_id for s in resp.steps]
 
 
 def test_the_legacy_planner_caps_a_canary_agent(externals, monkeypatch):
-    assert _legacy(monkeypatch, CANARY, CANARY, ADMITTED, ADMITTED) == [CANARY, ADMITTED, ADMITTED]
+    assert _legacy(monkeypatch, CANARY, CANARY, ADMITTED, ADMITTED) == [ADMITTED, ADMITTED, CANARY]
 
 
 def test_the_cap_follows_the_database_not_a_stale_mirror(externals, monkeypatch):
@@ -187,7 +190,7 @@ def test_a_failed_read_caps_every_external_the_mirror_does_not_show_admitted(ext
 
     monkeypatch.setattr(admission, "plan_states", down)
 
-    assert _legacy(monkeypatch, CANARY, CANARY, ADMITTED, ADMITTED) == [CANARY, ADMITTED, ADMITTED]
+    assert _legacy(monkeypatch, CANARY, CANARY, ADMITTED, ADMITTED) == [ADMITTED, ADMITTED, CANARY]
 
 
 def test_a_failed_read_with_the_mirror_unloaded_caps_every_external(externals, monkeypatch):
@@ -199,7 +202,7 @@ def test_a_failed_read_with_the_mirror_unloaded_caps_every_external(externals, m
     admission._mirror_loaded = False
     monkeypatch.setattr(admission, "ensure_mirror_loaded", lambda: None)
 
-    assert _legacy(monkeypatch, CANARY, CANARY, ADMITTED, ADMITTED) == [CANARY, ADMITTED]
+    assert _legacy(monkeypatch, CANARY, CANARY, ADMITTED, ADMITTED) == [ADMITTED, CANARY]
 
 
 def test_nothing_is_read_or_capped_while_admission_is_disabled(externals, monkeypatch):
@@ -288,7 +291,8 @@ def test_the_claude_planner_caps_a_canary_agent(externals, claude_on, fake_claud
     fake_jev.answer({"same_request": 0.92}, purpose="guard.spec.same")
     plan = ModelPlan(
         steps=[
-            PlannedStep(agent_id=a, rationale=f"part {i}", est_eta_seconds=1.0, tier="moderate")
+            # Both externals list `code` and `html`, so selection places them in build_web.
+            planned(a, f"part {i}", role="build_web")
             for i, a in enumerate([CANARY, CANARY, ADMITTED])
         ]
     )
@@ -296,7 +300,7 @@ def test_the_claude_planner_caps_a_canary_agent(externals, claude_on, fake_claud
 
     resp = asyncio.run(orchestrator_svc.decompose(INTENT))
 
-    assert [s.agent_id for s in resp.steps] == [CANARY, ADMITTED]
+    assert [s.agent_id for s in resp.steps] == [ADMITTED, CANARY]
 
 
 def test_a_failed_read_is_none_and_logged(externals, monkeypatch, caplog):

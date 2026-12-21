@@ -34,8 +34,10 @@ def verdict_correct(case: Case, verdict: str) -> bool:
 class _PlannedStep(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    role: str
     agent_id: str
     rationale: str
+    reason: str
     est_eta_seconds: float
     tier: str
 

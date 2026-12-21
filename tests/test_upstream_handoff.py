@@ -350,6 +350,18 @@ def test_this_services_configured_secrets_are_redacted_whatever_their_shape(monk
     assert text.count("[redacted secret]") == 2
 
 
+def test_each_channel_secret_is_redacted_on_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Plain-looking values, so the S… shape cannot be what catches them: only
+    # the configured list, split into its entries, can. An agent's output may
+    # quote one channel's secret without its neighbours.
+    monkeypatch.setattr(settings, "channel_account_secrets", "chan-plain-value-one,chan-plain-value-two")
+    out = seo(summary="first chan-plain-value-one then chan-plain-value-two")
+    text = handoff.upstream(run_context(**{"seo.brief": out}), "copywrite.v3").text()
+    assert "chan-plain-value-one" not in text
+    assert "chan-plain-value-two" not in text
+    assert text.count("[redacted secret]") == 2
+
+
 def test_ordinary_text_is_left_alone() -> None:
     plain = "Saturday sessions at 10am; bring your own tube. Tokens of thanks welcome."
     assert handoff.scrub_secrets(plain) == plain

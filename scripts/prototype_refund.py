@@ -9,6 +9,10 @@ Expert for the D3 evidence bundle. This is the acceptance criterion "a real
 refund has landed on testnet", which CI cannot run because it needs a signed
 settler transaction. The mechanism itself is unit-tested in
 ``tests/test_refund_svc.py``.
+
+Run it with ``CHANNEL_ACCOUNT_SECRETS`` unset (S2-22), as
+``scripts/uphold_dispute.py`` explains: it then sends from the platform account,
+which a deployment in pool mode never uses as a transaction source.
 """
 
 from __future__ import annotations

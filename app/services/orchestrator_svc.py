@@ -9,9 +9,9 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Any, NamedTuple, Protocol
+from typing import Any, Literal, NamedTuple, Protocol
 
 from pydantic import ValidationError
 
@@ -20,6 +20,7 @@ from ..agents.model_factory import claude_workers
 from ..agents.orchestrator import draft_plan, orchestrator_agent
 from ..agents.registry import get_worker
 from ..agents.role_cards import card_for
+from ..agents.roles import BUILD_ROLES, BUILT_IN_ROLE, GENERAL_ROLE, ROLES, roles_for
 from ..agents.workers.base import ModelWorker
 from ..agents.workers.claude_only import ClaudeOnlyWorker
 from ..agents.workers.context import CODE_GEN as CODE_GEN_ROLE
@@ -28,7 +29,7 @@ from ..agents.workers.context import CODE_ROLES, CONSUMES, EXTERNAL_PREFIX
 from ..agents.workers.context import DEPLOY as DEPLOY_ROLE
 from ..agents.workers.context import RESEARCH as RESEARCH_ROLE
 from ..agents.workers.context import SEO as SEO_ROLE
-from ..agents.workers.prompt_safety import fence_user_input, sanitize_untrusted
+from ..agents.workers.prompt_safety import fence_untrusted, fence_user_input, sanitize_untrusted
 from ..agents.workers.vision_input import has_image_input
 from ..config import settings
 from ..demo_kits import DemoKit, detect_kit
@@ -50,7 +51,7 @@ from ..schemas import (
 )
 from ..security import redact_secrets
 from ..state import state
-from . import admission, intent_screening, reachability, reputation_svc, selection
+from . import admission, agent_manifest, intent_screening, manifest_store, reachability, reputation_svc, selection
 from .agent_metrics import AgentMetrics
 from .binding_registry import is_dispatchable
 from .plan_notices import (
@@ -709,10 +710,17 @@ class _Shortlist(NamedTuple):
     # admission read; empty while admission is off.
     canary: frozenset[str] = frozenset()
     # The selection score book the shortlist was ranked by, which the fallback
-    # ranks by too, and every role's shortlist (S2-13). Set by the decompose
-    # from its own reads; `roles` is not yet routed on (S2-24 will).
+    # ranks by too, and every role's shortlist as selection made it (S2-13):
+    # what S2-24 records. Set by the decompose from its own reads.
     scores: Mapping[str, int] = MappingProxyType({})
     roles: Mapping[str, selection.RoleShortlist] = MappingProxyType({})
+    # Role -> the ids the planner was offered under that ROLE heading: the
+    # role shortlists the block lists (S2-23). The clamp holds each step to its
+    # role's set, as it holds the plan to `offered`.
+    offered_by_role: Mapping[str, frozenset[str]] = MappingProxyType({})
+    # The fenced OPERATOR_CARDS block for the planner's user turn: the cards
+    # verified manifests declare for the outside agents offered (S2-23).
+    operator_cards: str = ""
 
 
 def _registry_notices(registry: _RegistrySnapshot) -> list[PlanFloorNotice]:
@@ -854,16 +862,7 @@ def _routable_registry(
     # verdict the floor reached against an agent the buyer could otherwise have
     # been routed to, and story 3.02 forbids a floor verdict going unsaid. A
     # cap would silence exactly the agents past the cut.
-    notices = [
-        below_floor_exclusion(a, reps.get(a.id))
-        for a in agents
-        if a.id not in offered and not reputation_svc.passes_floor(reps.get(a.id))
-    ]
-    notices += [
-        relaxation(a, reps.get(a.id), min_routable=_MIN_ROUTABLE_AGENTS)
-        for a in routable
-        if not reputation_svc.passes_floor(reps.get(a.id))
-    ]
+    notices = _floor_notices(agents, offered, reps)
     # Unbound on-chain agents, which `_registry_notices` selects the same way
     # for both paths, come last.
     #
@@ -894,6 +893,115 @@ def _routable_registry(
     return _Shortlist(
         render_agents_block(routable, reps), notices, frozenset(offered), scores=MappingProxyType(dict(book))
     )
+
+
+def _shown_roles(lists: Mapping[str, selection.RoleShortlist]) -> dict[str, tuple[selection.Candidate, ...]]:
+    """Each role's shortlisted candidates, with the union held to the prompt cap.
+
+    Every listed agent is prompt tokens on every planner call, so the union
+    keeps `DECOMPOSE_PROMPT_MAX_AGENTS` as its ceiling. Past it, places are
+    filled a rank at a time across the roles, in role order — every role's
+    best, then every role's second — so the cut takes the deepest places
+    first, and a role loses its best only under a cap smaller than the number
+    of roles. An agent kept is listed under each role it is shortlisted in.
+    `general` is never shown (OD-23-B).
+    """
+    cap = max(_MIN_ROUTABLE_AGENTS, settings.decompose_prompt_max_agents)
+    ranked = [lists[role].shortlisted for role in ROLES if role in lists]
+    kept: set[str] = set()
+    for place in range(max((len(cands) for cands in ranked), default=0)):
+        for cands in ranked:
+            if place < len(cands) and (len(kept) < cap or cands[place].agent_id in kept):
+                kept.add(cands[place].agent_id)
+    total = len({c.agent_id for cands in ranked for c in cands})
+    if len(kept) < total:
+        logger.info("%d agents were shortlisted across the roles; listing %d to the planner", total, len(kept))
+    shown = {role: tuple(c for c in lists[role].shortlisted if c.agent_id in kept) for role in ROLES if role in lists}
+    return {role: cands for role, cands in shown.items() if cands}
+
+
+def _offer_role_shortlists(
+    base: _Shortlist,
+    lists: Mapping[str, selection.RoleShortlist],
+    registry: _RegistrySnapshot,
+    reps: dict[str, reputation_svc.RepInfo],
+) -> _Shortlist:
+    """The Claude planner's shortlist: selection's role shortlists, topped up with built-ins (W2-D1).
+
+    One rule decides who is offered: selection's, which floors and ranks on
+    one statistic (CANON §8) and judges a degraded read on the last verdict
+    rather than the prior. The old floor (`base`, `_routable_registry`) stays
+    only as the starvation backstop, and that backstop may add BUILT-INS only:
+    with fewer than `_MIN_ROUTABLE_AGENTS` offered, the best built-ins not
+    offered are added — the ones that cleared the old floor first, then the
+    rest by `_backstop_rank`, exactly the old rule. An outside agent never
+    enters without passing selection.
+
+    A built-in the backstop adds is listed under its own role with its real
+    score, and the floor notices are recomputed against what is offered, so
+    it carries `floor_relaxed` when it is below the floor and no offered agent
+    carries `below_floor`.
+    """
+    shown = _shown_roles(lists)
+    offered = {c.agent_id for cands in shown.values() for c in cands}
+    agents = _scored(list(registry.routable), reps)
+    deficit = _MIN_ROUTABLE_AGENTS - len(offered)
+    if deficit > 0:
+        spare = sorted(
+            (a for a in agents if a.id not in offered and a.id in BUILT_IN_ROLE),
+            key=lambda a: (a.id not in base.offered, _backstop_rank(a, reps, base.scores)),
+        )
+        for agent in spare:
+            if deficit <= 0:
+                break
+            role = BUILT_IN_ROLE[agent.id]
+            listed = lists.get(role)
+            pool = (*listed.shortlisted, *listed.excluded) if listed is not None else ()
+            candidate = next((c for c in pool if c.agent_id == agent.id), None)
+            if candidate is None:
+                continue
+            shown[role] = (*shown.get(role, ()), candidate)
+            offered.add(agent.id)
+            deficit -= 1
+        logger.warning(
+            "selection offered too few agents; the backstop topped the planner's list up to %d", len(offered)
+        )
+    unplaced = len(lists[GENERAL_ROLE].shortlisted) if GENERAL_ROLE in lists else 0
+    if unplaced:
+        logger.info("%d outside agent(s) declare no role and were not offered", unplaced)
+    by_role = {role: frozenset(c.agent_id for c in cands) for role, cands in shown.items()}
+    by_id = {a.id: a for a in registry.agents}
+    block = render_role_block({role: replace(lists[role], shortlisted=cands) for role, cands in shown.items()}, by_id)
+    return base._replace(
+        block=block,
+        notices=_floor_notices(agents, offered, reps) + _registry_notices(registry),
+        offered=frozenset(offered),
+        roles=lists,
+        offered_by_role=MappingProxyType(by_role),
+        operator_cards=render_operator_cards(_operator_card_entries(shown, by_id)),
+    )
+
+
+def _floor_notices(
+    agents: Sequence[Agent], offered: set[str] | frozenset[str], reps: dict[str, reputation_svc.RepInfo]
+) -> list[PlanFloorNotice]:
+    """The floor's verdicts on `agents`, in their order: each one left out below it, then each one let in below it.
+
+    Computed against the set actually OFFERED, so no agent is both offered and
+    excluded: a sub-floor agent that is offered can only be a starvation
+    backstop's, and it is told as a `floor_relaxed`, never a `below_floor`.
+    """
+    notices = [
+        below_floor_exclusion(a, reps.get(a.id))
+        for a in agents
+        if a.id not in offered and not reputation_svc.passes_floor(reps.get(a.id))
+    ]
+    notices += [
+        relaxation(a, reps.get(a.id), min_routable=_MIN_ROUTABLE_AGENTS)
+        for a in agents
+        if a.id in offered and not reputation_svc.passes_floor(reps.get(a.id))
+    ]
+    return notices
 
 
 def _prompt_price(price: float) -> str:
@@ -952,6 +1060,176 @@ def render_agents_block(agents: Sequence[Agent], reps: dict[str, reputation_svc.
         if card is not None and not _is_external(a.id):
             lines.append(f"  {card.render()}")
     return "\n".join(lines)
+
+
+# ── The role block: what the Claude planner chooses from (S2-23) ──────────
+#
+# The block is the tail of the planner's cached prompt prefix, so every number
+# in it is BUCKETED: the bytes change only when a measurement crosses a bucket,
+# never on every settle. No timestamp, no exact count past ten, and no
+# operator-written text beyond the sanitized name: an operator's card goes in
+# the fenced user turn (`render_operator_cards`), never here.
+
+# The legend for the measured fields, written once above the roles.
+_METRIC_LEGEND = (
+    "(score = measured record 0-100; delivered = share of counted steps delivered; p90 = 90th-percentile "
+    "delivery time; disputes = upper bound on upheld disputes; n = settled jobs; new = a newcomer on trial, "
+    "not scored yet; - = nothing measured yet)"
+)
+
+# p90 is shown in half-second buckets up to this, and as `100s+` past it: the
+# speed term's own reference deadline (`selection.SPEED_REFERENCE_MS`).
+_P90_BUCKET_MS = 500
+_P90_CAP_MS = selection.SPEED_REFERENCE_MS
+
+
+def _canonical(c: selection.Candidate) -> tuple[str, str]:
+    """The order agents are listed in within a role: by id, never by rank or registry order.
+
+    A position is not a recommendation: listing the best-scored first would
+    tell the planner to prefer it on top of the score it already reads, and
+    registry order would move with every registration.
+    """
+    return (c.agent_id.casefold(), c.agent_id)
+
+
+def _is_newcomer(c: selection.Candidate) -> bool:
+    """Whether `c` is shown as `score=new`: on trial, not yet judged on its record (OD-C4, OD-C14).
+
+    The exploration slot, a candidate with no usable quality verdict, and any
+    canary agent below S2-11's evidence threshold (`DEMOTE_MIN_DISPATCHES`
+    counted dispatches, the test `selection` explores on) — even one holding a
+    measured place, whose score is still mostly the prior.
+    """
+    if c.exploration or c.score_bps is None:
+        return True
+    return c.admission == "canary" and c.counted_dispatches < admission.DEMOTE_MIN_DISPATCHES
+
+
+def _jobs_bucket(n: int) -> str:
+    """Settled jobs: exact to 9, then tens (`40+`), then `100+`."""
+    if n < 10:
+        return str(n)
+    if n < 100:
+        return f"{n // 10 * 10}+"
+    return "100+"
+
+
+def _metric_fields(c: selection.Candidate) -> str:
+    """One candidate's measured record as the block shows it, every number bucketed.
+
+    `-` where nothing is measured yet, so a prior is never shown as a
+    measurement: no counted dispatch, no delivered share; no p90, no speed;
+    no settled job, no dispute bound (the bound with no jobs is the prior's
+    ~17 %).
+    """
+    m = c.metrics
+    score = "new" if c.score_bps is None or _is_newcomer(c) else str((c.score_bps + 50) // 100)
+    counted = m.delivered + m.counted_failures
+    delivered = "-" if counted == 0 or m.delivered_bps is None else f"{m.delivered_bps // 100}%"
+    if m.p90_ms is None:
+        p90 = "-"
+    elif m.p90_ms > _P90_CAP_MS:
+        p90 = f"{_P90_CAP_MS // 1000}s+"
+    else:
+        p90 = f"{-(-m.p90_ms // _P90_BUCKET_MS) * _P90_BUCKET_MS / 1000:.1f}s"
+    # An upper bound reads as one: `disputes<=3%`, and `disputes=-` with no settled job.
+    disputes = "disputes=-" if m.settled_jobs == 0 else f"disputes<={-(-m.dispute_ub_bps // 100)}%"
+    return f"score={score} delivered={delivered} p90={p90} {disputes} n={_jobs_bucket(m.settled_jobs)}"
+
+
+def render_role_block(
+    shortlists: Mapping[str, selection.RoleShortlist],
+    agents: Mapping[str, Agent],
+    *,
+    order: Callable[[selection.Candidate], Any] = _canonical,
+) -> str:
+    """The Claude planner's AVAILABLE_AGENTS: each role's shortlist under its ROLE heading.
+
+    Roles in `ROLES` order, and only those: an agent in no role
+    (`general`) has no fit text to be judged by and is never offered
+    (OD-23-B). Within a role, `order` (by id unless an eval permutes it). An
+    agent shortlisted in two roles is listed under both. Each entry is one
+    `- id=…` line with its price and measured record, then, for a platform
+    agent, its role card on an indented line.
+
+    `agents` must hold every shortlisted agent: the shortlists are scored from
+    the same registry snapshot. Public so the evals harness renders exactly
+    what decompose would. The legacy planner keeps `render_agents_block`.
+    """
+    lines = [
+        "AVAILABLE_AGENTS:",
+        f"(price = what one step costs the buyer, exactly, in {money.asset_code()})",
+        _METRIC_LEGEND,
+    ]
+    for role in ROLES:
+        listed = shortlists.get(role)
+        if listed is None or not listed.shortlisted:
+            continue
+        lines.append(f"ROLE {role}:")
+        for candidate in sorted(listed.shortlisted, key=order):
+            agent = agents[candidate.agent_id]
+            by = "operator" if _is_external(agent.id) else "platform"
+            # Only `name` is operator text, and `_prompt_name` keeps it inside
+            # one quoted field on this one line; see `render_agents_block` for
+            # why the id and the skills are safe as they are.
+            lines.append(
+                f"- id={agent.id} name={_prompt_name(agent.name)} by={by} price={_prompt_price(agent.price)} "
+                f"{_metric_fields(candidate)} skills={','.join(agent.skills)}"
+            )
+            card = card_for(agent.id)
+            if card is not None and by == "platform":
+                lines.append(f"  {card.render()}")
+    return "\n".join(lines)
+
+
+# The OPERATOR_CARDS block's ceiling: past it the fence truncates, so a
+# registry of carded agents never grows the user turn without bound.
+_OPERATOR_CARDS_MAX_CHARS = 6_000
+
+
+def _card_field(text: str) -> str:
+    """One card field as a quoted, one-line value: sanitized, on top of the fence."""
+    safe = sanitize_untrusted(text, max_chars=agent_manifest.MAX_FIELD_CHARS)
+    return '"' + _LINE_BREAKS.sub(" ", safe).replace('"', "'") + '"'
+
+
+def render_operator_cards(entries: Sequence[tuple[str, manifest_store.DeclaredRole]]) -> str:
+    """The OPERATOR_CARDS block: each offered outside agent's card for each role it is listed under.
+
+    `entries` are (agent_id, declared role) in the order to show them. The
+    cards are their operators' claims, so the block is fenced as untrusted
+    input for the user turn (`planner_user`), never put in the trusted block,
+    and each field is quoted on one line besides. "" when there are none.
+    """
+    if not entries:
+        return ""
+    rows = [
+        f"{agent_id} ({d.role}): does: {_card_field(d.does)}; reads: {_card_field(d.reads)}; "
+        f"hands on: {_card_field(d.hands_on)}; use when: {_card_field(d.use_when)}"
+        for agent_id, d in entries
+    ]
+    return fence_untrusted("\n".join(rows), label="OPERATOR_CARDS", max_chars=_OPERATOR_CARDS_MAX_CHARS)
+
+
+def _operator_card_entries(
+    shown: Mapping[str, Sequence[selection.Candidate]], agents: Mapping[str, Agent]
+) -> list[tuple[str, manifest_store.DeclaredRole]]:
+    """The cards to show for the outside agents in `shown`, in the block's order.
+
+    Only a manifest that counts now: unexpired, signed by the owner the
+    registry names now, and declaring the role the agent is listed under. An
+    agent listed there by its skills alone has no card.
+    """
+    entries: list[tuple[str, manifest_store.DeclaredRole]] = []
+    for role in ROLES:
+        for candidate in sorted(shown.get(role, ()), key=_canonical):
+            agent = agents.get(candidate.agent_id)
+            if agent is None or not _is_external(agent.id):
+                continue
+            declared = manifest_store.declared_roles(agent.id, agent.owner)
+            entries += [(agent.id, d) for d in declared if d.role == role]
+    return entries
 
 
 def _registry_prompt_fragment(reps: dict[str, reputation_svc.RepInfo]) -> str:
@@ -1392,10 +1670,61 @@ def _canary_room(agent_id: str, canary_used: dict[str, int], shortlist: _Shortli
     return True
 
 
+# The reason a legacy (OpenAI) step carries: that planner's output has no
+# reason field, and its path stays as it was (D-14).
+LEGACY_REASON = "legacy planner: no reason recorded"
+
+
+class _Kept(NamedTuple):
+    """A step the clamp kept, with the choice behind it: what S2-24 records."""
+
+    step: PlanStep
+    role: str
+    reason: str
+    # Whether the agent held its role's exploration slot.
+    exploration: bool
+
+
+# Why the clamp dropped a step. Logged, never stored. The per-plan canary cap
+# is not here: it is S2-11's drop, logged where it is made (`_canary_room`).
+RejectionCode = Literal["off_shortlist", "off_role", "no_reason", "not_routable", "unreachable", "duplicate"]
+
+
+class _Rejected(NamedTuple):
+    agent_id: str
+    role: str
+    why: RejectionCode
+
+
 class _Clamped(NamedTuple):
     steps: list[PlanStep]
     # Offered agents whose endpoint was found dead WHILE the planner ran.
     went_unreachable: dict[str, Agent]
+    # The same steps as `steps`, in order, with their role, reason and slot.
+    kept: tuple[_Kept, ...] = ()
+    rejected: tuple[_Rejected, ...] = ()
+
+
+def _sole_plan_role(agent_id: str, shortlist: _Shortlist) -> str:
+    """The one role `agent_id` was offered under; "" when it was offered under none or several."""
+    offered_in = [role for role, ids in shortlist.offered_by_role.items() if agent_id in ids]
+    return offered_in[0] if len(offered_in) == 1 else ""
+
+
+def _step_role(step: _ProposedStep, shortlist: _Shortlist) -> str:
+    """The role a proposed step is in: the one it names, else the only one its agent was offered under.
+
+    A legacy step names none (its schema has no role); a Claude step must, and
+    a blank one is read as its agent's only offered role rather than guessed
+    between several.
+    """
+    named = str(getattr(step, "role", "") or "").strip()
+    return named or _sole_plan_role(step.agent_id, shortlist)
+
+
+def _explores(agent_id: str, role: str, shortlist: _Shortlist) -> bool:
+    listed = shortlist.roles.get(role)
+    return listed is not None and any(c.agent_id == agent_id and c.exploration for c in listed.shortlisted)
 
 
 def _clamp(
@@ -1411,7 +1740,22 @@ def _clamp(
     empty-plan fallback by the same road as a plan the clamp emptied. Every
     planner goes through here — the legacy one and Claude — so the floor, the
     allowlist and the dead-endpoint check cannot differ between them.
+
+    A shortlist offered by role (the Claude planner's, S2-23) also holds each
+    step to the role it names: its agent must be listed under that role, and
+    the step must give a reason. The legacy shortlist is one flat list, so its
+    steps are held to it alone and carry `LEGACY_REASON`. Every drop is logged
+    once as `selection_rejected`, with the role and agent but never the
+    reason, which can echo the request.
     """
+    by_role = bool(shortlist.offered_by_role)
+    kept: list[_Kept] = []
+    rejected: list[_Rejected] = []
+
+    def reject(agent_id: str, role: str, why: RejectionCode) -> None:
+        rejected.append(_Rejected(agent_id, role, why))
+        logger.info("selection_rejected plan_role=%s agent=%s why=%s", role or "-", agent_id, why)
+
     cleaned: list[PlanStep] = []
     # (agent, rationale) pairs already kept. A repeated pair is the same paid
     # work bought twice — whitespace and case are the model's, not the task's.
@@ -1427,6 +1771,7 @@ def _clamp(
             # Capped on the steps KEPT, so an invented id the clamp drops
             # never costs the plan a legitimate step.
             break
+        role = _step_role(step, shortlist)
         if step.agent_id not in shortlist.offered:
             # The planner may only route to what it was OFFERED. The block is
             # what it was SHOWN and this is what it RETURNED, and the two are
@@ -1439,7 +1784,22 @@ def _clamp(
             # makes the floor a gate rather than a suggestion, and it is also
             # why no step can ever share an agent with an exclusion notice:
             # every excluded agent is, by construction, not offered.
+            reject(step.agent_id, role, "off_shortlist")
             continue
+        if by_role and step.agent_id not in shortlist.offered_by_role.get(role, frozenset()):
+            # Offered, but not for this work: a copywriter named for the build.
+            # The role is what the step hands on and what the agent is judged
+            # in, so an agent may take only a role it was listed under.
+            reject(step.agent_id, role, "off_role")
+            continue
+        reason = str(getattr(step, "reason", "") or "").strip()
+        if not reason:
+            if by_role:
+                # The planner must say why this agent, on the evidence it was
+                # shown: a pick with no reason is one nobody can audit.
+                reject(step.agent_id, role, "no_reason")
+                continue
+            reason = LEGACY_REASON
         agent = state.agents.get(step.agent_id)
         if not agent or not _is_listed(agent) or not is_dispatchable(agent.id) or not plannable(agent):
             # Offered, but no longer routable at the point of use. The
@@ -1451,12 +1811,15 @@ def _clamp(
             # again here rather than trusted from the snapshot: a delisted
             # agent reaching /execute is the whole bug, and a step with nothing
             # to execute it would only reach /execute's unknown-agent skip.
+            reject(step.agent_id, role, "not_routable")
             continue
         if reachability.is_failing(agent.id):
             went_unreachable[agent.id] = agent
+            reject(agent.id, role, "unreachable")
             continue
         rationale = step.rationale.strip()
         if (agent.id, rationale.casefold()) in seen:
+            reject(agent.id, role, "duplicate")
             continue
         if not _canary_room(agent.id, canary_used, shortlist):
             # After the dedupe, so a repeated pair never uses the room. The
@@ -1470,28 +1833,30 @@ def _clamp(
             continue
         seen.add((agent.id, rationale.casefold()))
         info = reps.get(agent.id)
-        cleaned.append(
-            PlanStep(
-                agent_id=agent.id,
-                agent_name=agent.name,
-                rationale=rationale,
-                price_stroops=money.to_stroops(agent.price),
-                est_eta_seconds=max(0.3, min(step.est_eta_seconds, 3.0)),
-                # The model's own tier, never above the plan's: a step cannot be
-                # harder than the request it is part of, and the cap is what keeps
-                # an over-eager plan off the most expensive model.
-                tier=_capped_tier(step.tier, plan_tier),
-                # An OFFERED agent below the floor can only be one the
-                # starvation backstop re-admitted, which already carries a
-                # `floor_relaxed` notice — so the inline flag and the notice
-                # agree, as they do on the kit path. Recomputed from the same
-                # snapshot rather than trusted from the model's output, whose
-                # copy of this field is whatever it chose to write.
-                degraded=not reputation_svc.passes_floor(info),
-                **_rep_fields(info),
-            )
+        planned_step = PlanStep(
+            agent_id=agent.id,
+            agent_name=agent.name,
+            rationale=rationale,
+            price_stroops=money.to_stroops(agent.price),
+            est_eta_seconds=max(0.3, min(step.est_eta_seconds, 3.0)),
+            # The model's own tier, never above the plan's: a step cannot be
+            # harder than the request it is part of, and the cap is what keeps
+            # an over-eager plan off the most expensive model.
+            tier=_capped_tier(step.tier, plan_tier),
+            # An OFFERED agent below the floor can only be one the
+            # starvation backstop re-admitted, which already carries a
+            # `floor_relaxed` notice — so the inline flag and the notice
+            # agree, as they do on the kit path. Recomputed from the same
+            # snapshot rather than trusted from the model's output, whose
+            # copy of this field is whatever it chose to write.
+            degraded=not reputation_svc.passes_floor(info),
+            **_rep_fields(info),
         )
-    return _Clamped(cleaned, went_unreachable)
+        cleaned.append(planned_step)
+        # A legacy step names no role: it is recorded in its agent's first.
+        role = role if by_role else roles_for(agent)[0]
+        kept.append(_Kept(planned_step, role, reason, _explores(agent.id, role, shortlist)))
+    return _Clamped(cleaned, went_unreachable, tuple(kept), tuple(rejected))
 
 
 # ── Plan composition: the handoffs a step depends on must exist ───────────
@@ -1510,55 +1875,94 @@ _DEPLOY_ID = "agt_08j2"
 _OCR_ID = "agt_06q4"
 _TRANSLATE_ID = "agt_10b6"
 
-# A step dropped unless the plan holds at least one of these, with what the
-# buyer is told it lacked. code.critic reviews code.gen's single-file HTML
-# only: it declines a code.next project (`code_critic_worker.UNSUPPORTED_ARTIFACT`),
-# so code.next alone gives it nothing to review. deploy.v0 seals either build.
-_NEEDS_ONE_OF: dict[str, tuple[frozenset[str], str]] = {
-    _CRITIC_ID: (frozenset({"agt_11c0"}), "there is no code.gen build to review (it does not review code.next)"),
-    _DEPLOY_ID: (_CODE_BUILDER_IDS, "there is no build to seal"),
-}
+# The critic is dropped unless the plan holds code.gen, and the buyer told why:
+# it reviews code.gen's single-file HTML only, and declines a code.next project
+# (`code_critic_worker.UNSUPPORTED_ARTIFACT`), so code.next alone gives it
+# nothing to review. The seal needs a build of any kind (`_is_build`).
+_CRITIC_NEEDS = "agt_11c0"
+_NO_CRITIC_INPUT = "there is no code.gen build to review (it does not review code.next)"
+_NO_DEPLOY_INPUT = "there is no build to seal"
 
-# A step moved after every one of these the plan holds: the critic after the
-# draft it reviews, the seal after the build it seals and the review of it.
-_RUNS_AFTER: dict[str, frozenset[str]] = {
-    _CRITIC_ID: _CODE_BUILDER_IDS,
-    _DEPLOY_ID: _CODE_BUILDER_IDS | {_CRITIC_ID},
-}
+# The order work flows in, by role: what a step reads comes from roles before
+# it. Images and contracts are read first; findings feed the brief, the brief
+# the copy, the copy the design, ads and translations; all of it feeds a build,
+# which is reviewed and then sealed. An outside agent in no role (only the
+# legacy planner offers one) sits with the content work, before any build.
+_FLOW: tuple[str, ...] = (
+    "image_text",
+    "contract_audit",
+    "research",
+    "brand_brief",
+    "copy",
+    "design",
+    "ads",
+    "translate",
+    GENERAL_ROLE,
+    "build_web",
+    "build_react",
+    "code_review",
+    "deploy",
+)
+_FLOW_RANK: dict[str, int] = {role: i for i, role in enumerate(_FLOW)}
 
 
-def _handoff_order(steps: list[PlanStep]) -> list[PlanStep]:
-    """`steps` reordered so each runs after what `_RUNS_AFTER` says it reads.
+def _is_build(agent_id: str, role: str) -> bool:
+    """Whether a step builds something deploy can seal: a built-in builder's,
+    or an outside agent's under a build role (`_with_inputs` hands deploy the
+    latest build of either)."""
+    return agent_id in _CODE_BUILDER_IDS or (role in BUILD_ROLES and _is_external(agent_id))
 
-    A stable topological sort: at every position, the earliest step (in the
-    model's order) whose producers are all placed goes next, so a plan that
-    already flows forward comes back unchanged and any other moves only the
-    steps it must. Always total: the edges only point from builders to the
-    critic and from both to the seal, so there is no cycle to stall on.
+
+def _reads(reader: _Kept, producer: _Kept) -> bool:
+    """Whether `reader` must run after `producer`: the critic after the
+    builders, the seal after every build and the review of it."""
+    if reader.step.agent_id == _CRITIC_ID:
+        return producer.step.agent_id in _CODE_BUILDER_IDS
+    if reader.step.agent_id == _DEPLOY_ID:
+        return producer.step.agent_id == _CRITIC_ID or _is_build(producer.step.agent_id, producer.role)
+    return False
+
+
+def _handoff_order(kept: list[_Kept]) -> list[_Kept]:
+    """`kept` in one order, whatever order the planner proposed it in (OD-C12, F-027).
+
+    A topological sort: at every position, of the steps whose producers
+    (`_reads`) are all placed, the one earliest in the flow goes next — by
+    role (`_FLOW`), then agent id, then the planner's own order, which only
+    ever separates two steps by the same agent in the same role. Every edge
+    points down the flow, so the sort is total and never stalls; it keeps
+    the edges anyway, so the handoffs hold whatever the flow says.
     """
-    waiting = list(range(len(steps)))
-    after = [
-        {j for j in waiting if steps[j].agent_id in _RUNS_AFTER.get(steps[i].agent_id, frozenset())} for i in waiting
-    ]
+    waiting = list(range(len(kept)))
+    after = [{j for j in waiting if j != i and _reads(kept[i], kept[j])} for i in waiting]
     placed: set[int] = set()
-    order: list[PlanStep] = []
+    order: list[_Kept] = []
     while waiting:
-        nxt = next(i for i in waiting if after[i] <= placed)
+        nxt = min(
+            (i for i in waiting if after[i] <= placed),
+            key=lambda i: (_FLOW_RANK.get(kept[i].role, _FLOW_RANK[GENERAL_ROLE]), kept[i].step.agent_id, i),
+        )
         waiting.remove(nxt)
         placed.add(nxt)
-        order.append(steps[nxt])
+        order.append(kept[nxt])
     return order
 
 
 class _Composed(NamedTuple):
-    steps: list[PlanStep]
+    # The kept steps, held to their handoffs and in flow order, with the
+    # role and reason each was kept with.
+    kept: list[_Kept]
     # One notice per agent whose proposed steps were dropped for want of their
     # input (`no_image_input`, `no_step_input`), in id order — the buyer is
     # told, as for an agent found unreachable mid-plan.
     notices: list[PlanFloorNotice]
 
+    @property
+    def steps(self) -> list[PlanStep]:
+        return [k.step for k in self.kept]
 
-def _missing_input(agent_id: str, present: set[str], intent: str) -> str | None:
+
+def _missing_input(agent_id: str, present: set[str], intent: str, *, build_present: bool) -> str | None:
     """What a proposed step on `agent_id` would lack — None when it has its input.
 
     Every check is one the run loop would otherwise make at dispatch, failing
@@ -1566,10 +1970,12 @@ def _missing_input(agent_id: str, present: set[str], intent: str) -> str | None:
     pure: `has_image_input` judges an image link without fetching it (and with
     no upload context, since decompose takes none), and the translation check
     is `request_signals.has_translation_target`, which only says no when sure.
+    `build_present` is whether the plan holds a build of any kind (`_is_build`).
     """
-    needs = _NEEDS_ONE_OF.get(agent_id)
-    if needs is not None and not needs[0] & present:
-        return needs[1]
+    if agent_id == _CRITIC_ID and _CRITIC_NEEDS not in present:
+        return _NO_CRITIC_INPUT
+    if agent_id == _DEPLOY_ID and not build_present:
+        return _NO_DEPLOY_INPUT
     if agent_id == _OCR_ID and not has_image_input(intent, None):
         return _NO_IMAGE
     if agent_id == _TRANSLATE_ID and not has_translation_target(intent):
@@ -1580,19 +1986,20 @@ def _missing_input(agent_id: str, present: set[str], intent: str) -> str | None:
 _NO_IMAGE = "no image"
 
 
-def _compose(steps: list[PlanStep], intent: str) -> _Composed:
+def _compose(steps: Sequence[_Kept], intent: str) -> _Composed:
     """The clamped plan held to its handoffs: steps with nothing to work on are
     dropped (and the buyer told), and steps that read another step's output
     run after it."""
-    present = {s.agent_id for s in steps}
-    kept: list[PlanStep] = []
+    present = {k.step.agent_id for k in steps}
+    build_present = any(_is_build(k.step.agent_id, k.role) for k in steps)
+    kept: list[_Kept] = []
     dropped: dict[str, str] = {}
-    for step in steps:
-        missing = _missing_input(step.agent_id, present, intent)
+    for k in steps:
+        missing = _missing_input(k.step.agent_id, present, intent, build_present=build_present)
         if missing is None:
-            kept.append(step)
+            kept.append(k)
         else:
-            dropped[step.agent_id] = missing
+            dropped[k.step.agent_id] = missing
     notices = []
     for agent_id, missing in sorted(dropped.items()):
         agent = state.agents.get(agent_id)
@@ -1618,7 +2025,7 @@ def _finish_free_form(
     request check, the understood request, the models, the stage lines); the
     legacy planner passes none and its answer is exactly what it always was.
     """
-    composed = _compose(clamped.steps, intent)
+    composed = _compose(clamped.kept, intent)
     cleaned = composed.steps
     # Whatever left `cleaned` empty — a planner that failed, or one whose every
     # step the clamp or the composition rules discarded — the steps served
@@ -1901,13 +2308,16 @@ async def _screen_and_plan(
         assert tier is not None
         reps = await reading
         selected = await _select(registry, reps, metering, admitting)
-        shortlist = _routable_registry(reps, registry, scores=selected.scores)
+        floor = _routable_registry(reps, registry, scores=selected.scores)
+        shortlist = _offer_role_shortlists(floor, selected.roles, registry, reps)
         if not shortlist.offered:
             raise NoRoutableAgentsError(_NO_ROUTABLE_AGENTS)
-        shortlist = _with_canary(shortlist, await admitting)._replace(roles=selected.roles)
+        shortlist = _with_canary(shortlist, await admitting)
         request: str | Spec = screening.spec if screening.spec is not None else intent
         try:
-            result = await draft_plan(request, tier=tier, agents_block=shortlist.block)
+            result = await draft_plan(
+                request, tier=tier, agents_block=shortlist.block, operator_cards=shortlist.operator_cards
+            )
         except SpendCapReached as err:
             raise intent_screening.paused(err) from err
         except LLMRefused as err:

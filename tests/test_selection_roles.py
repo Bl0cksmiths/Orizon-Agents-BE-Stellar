@@ -14,6 +14,7 @@ import pytest
 from app.agents import roles
 from app.schemas import Agent
 from app.seed import _SEED
+from app.services import manifest_store
 
 S2_23_ROLES = (
     "research",
@@ -135,3 +136,57 @@ def test_a_name_that_looks_like_a_worker_does_not_make_a_built_in() -> None:
     impostor = _agent("ext_impostor", ["ads"], name="research.pro")
 
     assert roles.roles_for(impostor) == ("ads",)
+
+
+# ── a signed manifest comes first (S2-23) ──────────────────────
+
+OWNER = "G" + "A" * 55
+
+
+def _declare(agent_id: str, *declared: str, signer: str = OWNER, expires_at: int = 4_000_000_000) -> None:
+    """A verified manifest for `agent_id` in the store's mirror, as the upload route leaves it."""
+    cards = [{"role": r, "does": "d", "reads": "r", "hands_on": "h", "use_when": "u"} for r in declared]
+    manifest_store._remember(
+        manifest_store.StoredManifest(
+            agent_id=agent_id,
+            document={"roles": cards},
+            signer=signer,
+            issued_at=1_766_400_000,
+            expires_at=expires_at,
+            source="upload",
+            sha256="0" * 64,
+            verified_at=1_766_400_000.0,
+        )
+    )
+
+
+def test_manifest_roles_come_before_skills() -> None:
+    _declare("ext_declared", "translate", "copy")
+
+    # In vocabulary order, and the `code` skill no longer places it in build_web.
+    assert roles.roles_for(_agent("ext_declared", ["code"])) == ("copy", "translate")
+
+
+def test_a_manifest_places_an_agent_its_skills_would_leave_in_general() -> None:
+    _declare("ext_misc", "research")
+
+    assert roles.roles_for(_agent("ext_misc", ["haiku"])) == ("research",)
+
+
+def test_an_expired_manifest_falls_back_to_skills() -> None:
+    _declare("ext_expired", "translate", expires_at=1)
+
+    assert roles.roles_for(_agent("ext_expired", ["code"])) == ("build_web",)
+
+
+def test_an_agent_that_changed_hands_falls_back_to_skills() -> None:
+    # Signed by its previous owner: the registry now names `OWNER`.
+    _declare("ext_sold", "translate", signer="G" + "B" * 55)
+
+    assert roles.roles_for(_agent("ext_sold", ["code"])) == ("build_web",)
+
+
+def test_a_manifest_never_moves_a_built_in() -> None:
+    _declare("agt_01h8", "build_web")
+
+    assert roles.roles_for(_agent("agt_01h8", ["copy"])) == ("copy",)
