@@ -98,9 +98,9 @@ worded in a different order gets the same agents.
 How to compose the pipeline:
 - Use every listed role whose work makes this deliverable better, and no other. Most requests need 3 to 6 \
 steps; one short deliverable (a tagline, a caption, one translation, a quick list) may need only 1 or 2.
-- Order the steps so each one's output flows into the steps after it: research and brand_brief first, then \
-copy, then design, then the build, then code_review, then deploy. A step can only use what an earlier step \
-produced.
+- The plan runs in this role order, whatever order you list its steps in: image_text, contract_audit, \
+research, brand_brief, copy, design, ads, translate, then the build, then code_review, then deploy. A step can \
+only use what a step before it in that order produced.
 - Never add a step that contributes nothing to this request, and never buy the same work twice: every step \
 is paid for.
 - Some roles need another step's output or the buyer's input, and are wasted without it: code_review only \
@@ -108,19 +108,19 @@ after a build_web step, and only for the build its card says it reviews; deploy 
 last step; image_text only when the request includes an image or an https image link.
 - Use one build role, never both: build_react when the buyer asks for React, Next.js or TypeScript, otherwise \
 build_web (a single-file HTML, CSS and JavaScript build).
-- Use translate when the deliverable must be in a language other than English, or in several languages; place \
-it after the steps whose text it translates.
+- Use translate when the deliverable must be in a language other than English, or in several languages. It \
+runs after the steps whose text it translates and before any build, so the build carries the translations.
 
 Pipelines that work well, by role. Use the roles AVAILABLE_AGENTS lists; skip any it does not, and add or \
 drop a step when the request calls for it:
 - Website or landing page: research, brand_brief, copy, design, build_web, code_review; then deploy when it \
-should go live, and translate when other languages are asked for.
+should go live. Add translate when other languages are asked for.
 - Web app, tool or game: design, build_web, code_review, deploy - or, when the buyer asks for React, Next.js \
 or TypeScript, design, build_react, deploy; research first when the rules or the domain need working out.
 - Marketing or ads: research, brand_brief, copy, ads; then translate for other languages.
 - Research or report: research, copy; then translate for other languages.
 - Smart contract: contract_audit; research for context and copy for a plain-language summary when useful.
-- Text in an image: image_text, then translate, copy or research.
+- Text in an image: image_text, then research, copy or translate.
 - Short copy (a tagline, caption, email or name ideas): copy, with brand_brief first when the words must be \
 found in search or carry a new brand.
 
