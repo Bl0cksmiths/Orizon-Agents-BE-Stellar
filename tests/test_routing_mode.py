@@ -205,3 +205,12 @@ def test_the_routing_mode_never_changes_the_agent_listing(outside: None, monkeyp
     assert after.content == before.content
     assert after.headers["X-Registry-Count"] == before.headers["X-Registry-Count"]
     assert {a["id"] for a in after.json()} >= {*STATES, UNBOUND}
+
+
+def test_readiness_names_the_mode_in_force(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = TestClient(app)
+    off = client.get("/readiness").json()["selection"]["routing_mode"]
+    monkeypatch.setattr(settings, "routing_mode", "admitted")
+    admitted = client.get("/readiness").json()["selection"]["routing_mode"]
+
+    assert (off, admitted) == ("off", "admitted")
