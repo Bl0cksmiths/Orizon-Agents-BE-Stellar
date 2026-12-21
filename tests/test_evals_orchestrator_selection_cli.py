@@ -282,6 +282,33 @@ def test_the_meter_stops_starting_calls_at_the_cap(shipped):
     assert 0 < result.spent_usd <= 0.5
 
 
+class _Cold(_Billing):
+    """Counts the calls each cached prefix receives before its first answer is back."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cold: dict[tuple[str, str], int] = {}
+        self.warm: set[tuple[str, str]] = set()
+
+    async def plan(self, case: SelCase, fixture: Fixture, *, intent: str, order: str) -> PlanAnswer:
+        prefix = (fixture.name, order)
+        if prefix not in self.warm:
+            self.cold[prefix] = self.cold.get(prefix, 0) + 1
+        await asyncio.sleep(0)
+        self.warm.add(prefix)
+        return await super().plan(case, fixture, intent=intent, order=order)
+
+
+def test_each_cached_prefix_is_written_by_one_call_before_the_rest_read_it(shipped):
+    # A cache entry is readable only once the first response has begun, so the
+    # first call on each prefix runs alone; the estimate counts one write each.
+    fixtures, cases = shipped
+    pipeline = _Cold()
+    asyncio.run(run(cases, fixtures, pipeline, reps=3, max_usd=1_000.0, concurrency=4))
+    assert len(pipeline.cold) == estimate(cases, fixtures, reps=3).prefixes
+    assert set(pipeline.cold.values()) == {1}
+
+
 def test_untrusted_reasons_are_held_to_one_escaped_cell(tmp_path, shipped):
     fixtures, cases = shipped
     picked = [c for c in cases if c.id == "bs-006"]  # the built-in is better; the stand-in picks the twin
