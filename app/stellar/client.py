@@ -862,6 +862,12 @@ async def _poll_final(tx_hash: str, finalize: Any) -> dict[str, Any]:
         delay = min(delay * 2.0, _POLL_MAX_DELAY_SECONDS)
 
 
+# The sync variant's submits, one at a time from send to the end of the poll:
+# they all come from the one platform account, and two at once collide on its
+# sequence number.
+_SYNC_SUBMIT_LOCK = threading.Lock()
+
+
 def invoke_with_server_key(
     contract_id: str,
     function_name: str,
@@ -871,12 +877,16 @@ def invoke_with_server_key(
 
     Sync variant — polls with time.sleep. On the event loop prefer
     `invoke_with_server_key_async`, which waits between polls on the loop.
+    Scripts only: it always sends from the platform account itself (never a
+    channel), so it must not run against a production signing key while the
+    API is live, which would be sending from the same account.
     """
-    tx_hash = _send_server_signed(contract_id, function_name, args)
-    try:
-        return _poll_final_sync(tx_hash, _finalize_invoke)
-    except Exception as e:
-        raise InFlightError(f"poll failed: {e}", tx_hash) from e
+    with _SYNC_SUBMIT_LOCK:
+        tx_hash = _send_server_signed(contract_id, function_name, args)
+        try:
+            return _poll_final_sync(tx_hash, _finalize_invoke)
+        except Exception as e:
+            raise InFlightError(f"poll failed: {e}", tx_hash) from e
 
 
 async def invoke_with_server_key_async(
@@ -884,13 +894,18 @@ async def invoke_with_server_key_async(
     function_name: str,
     args: list[Any],
 ) -> dict[str, Any]:
-    """Async invoke_with_server_key: submit in a worker thread, wait on the loop."""
-    tx_hash = await asyncio.to_thread(_send_server_signed, contract_id, function_name, args)
-    try:
-        return await _poll_final(tx_hash, _finalize_invoke)
-    except Exception as e:
-        # Sent and PENDING, then the poll raised: the transaction may land.
-        raise InFlightError(f"poll failed: {e}", tx_hash) from e
+    """Async invoke_with_server_key: submit in a worker thread, wait on the loop.
+
+    Through the channel account pool (`channels.invoke`, S2-22): with
+    CHANNEL_ACCOUNT_SECRETS set, from a leased channel inside a fee bump the
+    platform key pays, whose outer hash is the one returned and raised; empty,
+    from the platform account one submit at a time. Same return shape and
+    exception types either way.
+    """
+    # Imported here: channels imports this module at its top.
+    from . import channels
+
+    return await channels.invoke(contract_id, function_name, args)
 
 
 def _submit_rating_args(
