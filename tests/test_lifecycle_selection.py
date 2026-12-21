@@ -23,6 +23,8 @@ from typing import Any
 import pytest
 from stellar_sdk import Keypair
 
+from app.routers.selection import PlanSelection
+from app.schemas import SelectionCandidate, StepSelection
 from scripts.lifecycle.cli import main
 from scripts.lifecycle.config import EXIT_OK, EXIT_SELECTION_MISSING, Budgets
 from scripts.lifecycle.fakes import AGENT, AGENT_2, API, SEEDED, FakeWorld
@@ -174,3 +176,39 @@ def test_the_dry_run_names_the_selection_check(buyer: Keypair, tmp_path: Path) -
     assert result.code == EXIT_OK, result.out
     assert "GET /api/plans/{plan_id}/selection" in result.out and f"exit {EXIT_SELECTION_MISSING}" in result.out
     assert_nothing_signed(world)
+
+
+# ── the fakes hold to the backend's own schema ──────────────────────────────
+# The harness may not import `app`; its tests may. So the records the fakes
+# serve are held here to S2-24's models, and a field S2-24 adds, renames or
+# drops turns this red before a testnet run finds out.
+
+
+def _served(world: FakeWorld) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The fake decompose's plan, and the fake GET /api/plans/{id}/selection for it."""
+    plan = world.decompose({"intent": "build and review a page"}).json()
+    return plan, world.plan_selection(plan["plan_id"]).json()
+
+
+def test_every_fake_step_record_is_a_step_selection_with_exactly_the_api_fields(buyer: Keypair) -> None:
+    plan, _ = _served(FakeWorld(buyer=buyer.public_key, second_agent=True))
+    assert len(plan["steps"]) == 3
+    for step in plan["steps"]:
+        record = StepSelection.model_validate(step["selection"])
+        assert set(step["selection"]) == set(StepSelection.model_fields)
+        assert all(set(c) == set(SelectionCandidate.model_fields) for c in step["selection"]["candidates"])
+        assert "owner" not in SelectionCandidate.model_fields
+        assert step["role"] == record.role
+
+
+def test_the_fake_plan_selection_route_answers_in_the_routes_own_shape(buyer: Keypair) -> None:
+    plan, stored = _served(FakeWorld(buyer=buyer.public_key, second_agent=True))
+    answer = PlanSelection.model_validate(stored)
+    assert answer.plan_id == plan["plan_id"]
+    assert [(s.step_index, s.agent_id) for s in answer.steps] == list(enumerate(s["agent_id"] for s in plan["steps"]))
+
+
+def test_the_fake_route_404s_with_the_routes_own_code(buyer: Keypair) -> None:
+    world = FakeWorld(buyer=buyer.public_key, selection_mode="not_found")
+    plan = world.decompose({"intent": "build a page"}).json()
+    assert world.plan_selection(plan["plan_id"]).json()["error"]["code"] == "plan_selection_not_found"
