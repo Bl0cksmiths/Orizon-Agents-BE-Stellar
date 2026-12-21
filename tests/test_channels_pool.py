@@ -464,3 +464,55 @@ def test_single_mode_with_a_signing_key_that_does_not_parse_lists_no_account(mon
     monkeypatch.setattr(sc, "signer_public_key", does_not_parse)
 
     assert channels.ChannelPool.from_settings().snapshot()["accounts"] == []
+
+
+# ── /readiness ──────────────────────────────────────────────────
+
+
+def test_readiness_shows_the_pool_from_memory(monkeypatch: pytest.MonkeyPatch, platform: Keypair, client) -> None:
+    """Pool mode before any submit: every channel free, keys shortened, and no
+    ledger or database read on the probe's path (the boot check is a
+    background task and the hermetic suite's RPC refuses it)."""
+    _pool(monkeypatch, 4)
+    import asyncpg
+
+    def no_database(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("/readiness touched the database")
+
+    monkeypatch.setattr(asyncpg, "connect", no_database)
+    monkeypatch.setattr(asyncpg, "create_pool", no_database)
+
+    body = client.get("/readiness").json()
+
+    assert body["channels"] == {
+        "mode": "pool",
+        "size": 4,
+        "free": 4,
+        "busy": 0,
+        "quarantined": 0,
+        "resyncs_total": 0,
+        "switches_total": 0,
+        "accounts": [_short(kp.public_key) for kp in CHANNEL_KEYS],
+    }
+    assert all(kp.secret not in str(body) for kp in CHANNEL_KEYS)
+
+
+def test_boot_starts_the_channel_check_only_with_channels(monkeypatch: pytest.MonkeyPatch, platform: Keypair) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    checked: list[str] = []
+
+    async def check() -> None:
+        checked.append("checked")
+
+    monkeypatch.setattr(channels, "verify_on_ledger", check)
+    with TestClient(app):
+        pass
+    assert checked == []
+
+    _pool(monkeypatch, 2)
+    with TestClient(app):
+        pass
+    assert checked == ["checked"]
