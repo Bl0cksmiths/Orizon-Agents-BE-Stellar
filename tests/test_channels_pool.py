@@ -455,3 +455,12 @@ def test_boot_check_reads_nothing_in_single_mode(monkeypatch: pytest.MonkeyPatch
 
     assert pool.mode == "single"
     assert ledger.read == []
+
+
+def test_single_mode_with_a_signing_key_that_does_not_parse_lists_no_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    def does_not_parse() -> str:
+        raise RuntimeError("STELLAR_SIGNING_KEY must be an S… secret")
+
+    monkeypatch.setattr(sc, "signer_public_key", does_not_parse)
+
+    assert channels.ChannelPool.from_settings().snapshot()["accounts"] == []
