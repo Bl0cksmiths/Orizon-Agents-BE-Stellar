@@ -633,6 +633,10 @@ async def _attempt(pipeline: SelectionPipeline, job: Job, fixture: Fixture) -> S
         answer = await pipeline.plan(job.case, fixture, intent=job.intent, order=job.order)
     except PipelineUnavailable as e:
         return fail(e.failure_class, tuple(e.calls))
+    except SpendCapReached:
+        raise
+    except Exception as e:  # one broken call must not cost the run every answer already paid for
+        return fail(f"harness_error:{type(e).__name__}", ())
     if answer.refused is not None:
         return fail(f"refused:{answer.refused}", answer.calls)
     if answer.truncated:
