@@ -703,3 +703,96 @@ def test_a_cancelled_poll_quarantines_the_channel(monkeypatch, pool) -> None:
 
     assert ch.state == "quarantined"
     assert ch.next_seq is None
+
+
+# ── an occupied channel: back it off and lease another ──────────
+#
+# stellar-core queues one transaction per inner source account. A channel that
+# another process has a transaction pending on answers TRY_AGAIN_LATER, or
+# txINSUFFICIENT_FEE when the rebuild reuses the queued sequence number (a
+# replace-by-fee attempt short of the 10x fee). Neither holds anything of ours.
+
+OCCUPIED = [
+    (SendTransactionStatus.TRY_AGAIN_LATER, None),
+    (SendTransactionStatus.ERROR, _result(Code.txINSUFFICIENT_FEE)),
+    (SendTransactionStatus.ERROR, _result(Code.txFEE_BUMP_INNER_FAILED, inner=Code.txINSUFFICIENT_FEE)),
+]
+OCCUPIED_IDS = ["try_again_later", "insufficient_fee", "inner_insufficient_fee"]
+
+
+@pytest.fixture
+def quick_back_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(channels, "OCCUPIED_BACKOFF_SECONDS", 0.01)
+
+
+def _inner_source(envelope: FeeBumpTransactionEnvelope) -> str:
+    return envelope.transaction.inner_transaction_envelope.transaction.source.account_id
+
+
+@pytest.mark.parametrize("occupied", OCCUPIED, ids=OCCUPIED_IDS)
+def test_an_occupied_channel_is_backed_off_and_another_is_leased(monkeypatch, pool, occupied, caplog) -> None:
+    rpc = _rpc(monkeypatch, FakeRpc([occupied, PENDING]))
+    _poll(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger="app.stellar"):
+        result, used = _invoke()
+
+    first, second = rpc.sent
+    assert _inner_source(first) == CHANNEL_KEYS[0].public_key
+    assert _inner_source(second) == CHANNEL_KEYS[1].public_key
+    assert result["hash"] == second.hash_hex()
+    occupied_channel = used.channels[0]
+    assert occupied_channel.state == "quarantined"
+    assert occupied_channel.next_seq is None
+    assert occupied_channel.resyncs == 0
+    assert used.switches == 1
+    [rebuilt] = [r.getMessage() for r in caplog.records if "stage=pending" in r.getMessage()]
+    assert "retry=occupied" in rebuilt
+
+
+def test_fee_bump_base_fee_is_never_raised(monkeypatch, pool, quick_back_off) -> None:
+    """Raising it to 10x the queued fee would REPLACE the queued transaction,
+    which may be another process's settle on the same channel."""
+    rpc = _rpc(monkeypatch, FakeRpc([OCCUPIED[1], OCCUPIED[0], PENDING]))
+    _poll(monkeypatch)
+
+    _invoke()
+
+    assert [e.transaction.fee for e in rpc.sent] == [channels.FEE_BUMP_BASE_FEE * 2 + RESOURCE_FEE] * 3
+
+
+def test_every_channel_occupied_waits_then_succeeds(monkeypatch, platform, quick_back_off) -> None:
+    monkeypatch.setattr(settings, "channel_account_secrets", CHANNEL_KEYS[0].secret)
+    rpc = _rpc(monkeypatch, FakeRpc([OCCUPIED[0], PENDING]))
+    _poll(monkeypatch)
+
+    result, used = _invoke()
+
+    assert result["status"] == "SUCCESS"
+    assert [_inner_source(e) for e in rpc.sent] == [CHANNEL_KEYS[0].public_key] * 2
+    assert used.channels[0].state == "free"
+
+
+def test_switches_are_bounded_and_end_not_submitted(monkeypatch, pool, quick_back_off) -> None:
+    rpc = _rpc(monkeypatch, FakeRpc([OCCUPIED[0]] * 20))
+    polled = _poll(monkeypatch)
+
+    result, used = _invoke()
+
+    # The refusal a caller has always seen, and nothing in flight.
+    assert type(result) is sc.NotSubmittedError
+    assert str(result).startswith("submit failed")
+    assert len(rpc.sent) == len(CHANNEL_KEYS) + 2  # the first send, then pool size + 1 switches
+    assert used.switches == len(CHANNEL_KEYS) + 1
+    assert polled == []
+
+
+def test_a_lease_deadline_bounds_the_switches_too(monkeypatch, pool) -> None:
+    # Every channel backed off for longer than the wait: refused at the deadline.
+    monkeypatch.setattr(channels, "LEASE_WAIT_SECONDS", 0.2)
+    _rpc(monkeypatch, FakeRpc([OCCUPIED[0]] * 20))
+    _poll(monkeypatch)
+
+    result, _ = _invoke()
+
+    assert isinstance(result, channels.ChannelBusyError)
