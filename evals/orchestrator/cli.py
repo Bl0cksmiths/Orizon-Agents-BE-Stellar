@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import shlex
+import subprocess
 import sys
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -24,6 +26,9 @@ EXIT_STOPPED = 4  # the run stopped starting cases at a spend cap; resumable
 
 DEFAULT_FLOW = Path(__file__).with_name("runs")
 KEY_ENV = ("ANTHROPIC_API_KEY", "TYPESAFE_API_KEY")
+# The selection eval's pair metrics are noise on fewer reps: no single-rep
+# number is ever reported.
+MIN_SELECTION_REPS = 3
 
 
 def _select(cases: list[Case], args: argparse.Namespace) -> list[Case]:
@@ -114,7 +119,35 @@ def _parser() -> argparse.ArgumentParser:
 
     fx = sub.add_parser("fetch-external", help="download pinned public benchmarks into the git-ignored cache")
     fx.add_argument("keys", nargs="+", choices=sorted(external.BENCHMARKS))
+
+    sel = sub.add_parser("select", help="the selection eval: order-invariance, better-scored, fit (fake unless --live)")
+    sel.add_argument("--pipeline", choices=("oracle", "null", "app"), default="app")
+    sel.add_argument("--live", action="store_true", help="call the real planner model (costs money)")
+    sel.add_argument("--max-usd", type=float, help="hard spend cap for a live run (required with --live)")
+    sel.add_argument("--reps", type=_selection_reps, default=MIN_SELECTION_REPS, help="at least 3")
+    sel.add_argument(
+        "--out",
+        type=Path,
+        help="report folder (default: reports/selection/<ISO week> for a live run, runs/selection/<ISO week> else)",
+    )
+    sel.add_argument(
+        "--production",
+        type=Path,
+        help="the week's counts from the owner's selection_records query: JSON of steps, rows, external_steps, "
+        "external_agents",
+    )
+    sel.add_argument("--concurrency", type=int, default=4)
     return ap
+
+
+def _selection_reps(text: str) -> int:
+    try:
+        reps = int(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from e
+    if reps < MIN_SELECTION_REPS:
+        raise argparse.ArgumentTypeError(f"at least {MIN_SELECTION_REPS} reps: a pair metric on fewer is noise")
+    return reps
 
 
 def _composition(cases: list[Case]) -> str:
@@ -317,6 +350,102 @@ def _fetch_external(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _git(rev: str) -> str:
+    """`rev`'s short commit in this checkout, or "unknown" where git cannot say."""
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "--short", rev],
+            cwd=Path(__file__).parent,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return done.stdout.strip() or "unknown"
+
+
+def _select_eval(args: argparse.Namespace) -> int:
+    from . import selection_dataset, selection_eval, selection_weekly  # needs app/ for S2-13's types
+
+    fixtures = selection_dataset.load_fixtures()
+    cases = selection_dataset.load(fixtures=fixtures)
+    try:
+        production = selection_weekly.Production.read(args.production) if args.production else None
+    except ValueError as e:
+        print(f"--production: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    est = selection_eval.estimate(cases, fixtures, reps=args.reps)
+    print(f"[{'LIVE' if args.live else 'fake (no paid calls)'}] estimate: {est.describe()}")
+    if args.live:
+        if args.pipeline != "app":
+            print("refused: --live only applies to --pipeline app", file=sys.stderr)
+            return EXIT_REFUSED
+        if args.max_usd is None:
+            print("refused: --live needs --max-usd N", file=sys.stderr)
+            return EXIT_REFUSED
+        if est.expected_usd > args.max_usd:
+            print(
+                f"refused: expected spend {cost.usd(est.expected_usd)} is over --max-usd {cost.usd(args.max_usd)}",
+                file=sys.stderr,
+            )
+            return EXIT_REFUSED
+        if "ANTHROPIC_API_KEY" in _keys_present():
+            print("refused: ANTHROPIC_API_KEY not set", file=sys.stderr)
+            return EXIT_REFUSED
+        print(f"spend cap: {cost.usd(args.max_usd)} measured (ceiling for this run {cost.usd(est.ceiling_usd)})")
+    if args.pipeline not in selection_eval.PIPELINES:
+        print(
+            "the app pipeline cannot run here: it plans through S2-23's planner interface (the role-grouped "
+            "AVAILABLE_AGENTS block, operator cards, a role and a reason on every step), which this branch does "
+            "not have yet. --pipeline oracle|null run without it",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    pipeline = selection_eval.PIPELINES[args.pipeline]()
+    run_at = selection_weekly.utc_now()
+    out = args.out or selection_weekly.default_out(run_at.date(), live=pipeline.live)
+    result = asyncio.run(
+        selection_eval.run(
+            cases, fixtures, pipeline, reps=args.reps, max_usd=args.max_usd, concurrency=args.concurrency
+        )
+    )
+    graded = selection_eval.grade(cases, result.observations)
+    command = ["python", "-m", "evals.orchestrator", "select", "--pipeline", args.pipeline]
+    if pipeline.live:
+        command += ["--live", "--max-usd", f"{args.max_usd:g}"]
+    command += ["--reps", str(args.reps), "--out", str(out)]
+    meta = selection_weekly.RunMeta(
+        run_at=run_at,
+        pipeline=args.pipeline,
+        planner=pipeline.label,
+        live=pipeline.live,
+        reps=args.reps,
+        spend_usd=result.spent_usd,
+        cap_usd=args.max_usd if pipeline.live else None,
+        harness=_git("HEAD"),
+        main=_git("origin/main"),
+        command=shlex.join(command),
+        production=production,
+        not_started=result.not_started,
+        stopped=result.stopped,
+    )
+    report = selection_weekly.write(out, cases, graded, meta)
+    r = graded.rates
+    print(
+        f"order-invariance {r['order_invariance'].fmt()}; better-scored {r['better_scored'].fmt()}; "
+        f"fit {r['fit'].fmt()}; candidate order {r['candidate_order'].fmt()}; "
+        f"{len(graded.errors)} error rows; "
+        + (f"measured spend {cost.usd(result.spent_usd)}" if pipeline.live else "nothing billed")
+    )
+    print(f"report: {report}")
+    if result.stopped:
+        print(f"stopped early: {result.stopped}", file=sys.stderr)
+        return EXIT_STOPPED
+    return EXIT_OK
+
+
 _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "validate": _validate,
     "estimate": _estimate,
@@ -328,6 +457,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "recheck": _recheck,
     "workers": _workers,
     "fetch-external": _fetch_external,
+    "select": _select_eval,
 }
 
 
