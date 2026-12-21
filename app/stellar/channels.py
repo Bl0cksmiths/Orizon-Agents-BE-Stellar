@@ -6,6 +6,16 @@ once read the same number and the network refused one of them. With
 CHANNEL_ACCOUNT_SECRETS set, each transaction instead leases a channel account
 of its own for its sequence number, from the build until its poll ends.
 
+The shape of one transaction: the channel is the inner transaction's source
+(it supplies the sequence number); the invoke operation's source stays the
+platform key (or `auth_signer`), so a contract's `require_auth` on it is met by
+source-account credentials and no auth entry is signed; both keys sign the
+inner envelope, and the platform key wraps it in a fee bump it pays and signs.
+The canonical hash is the OUTER fee bump's: it is what `sendTransaction`
+returns, what `getTransaction` and Stellar Expert resolve, and what every
+receipt, `InFlightError` and reconciler carries. The inner hash is logged at
+DEBUG only.
+
 Leases live in this process's memory (OD-S22-1). Nothing is written to
 Postgres per transaction; a second process that shares a channel is met by the
 network's own queue rule, which the submit path treats as "occupied" and
@@ -30,7 +40,10 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from stellar_sdk import Keypair
+from stellar_sdk import Account, Keypair, TransactionBuilder
+from stellar_sdk.fee_bump_transaction_envelope import FeeBumpTransactionEnvelope
+from stellar_sdk.soroban_rpc import SendTransactionStatus
+from stellar_sdk.transaction_envelope import TransactionEnvelope
 
 from ..config import settings
 from . import client as sc
@@ -50,6 +63,10 @@ QUARANTINE_MARGIN_SECONDS = 15.0
 # How long a channel the network reports occupied is left alone. The other
 # transaction lands within a ledger or two, or expires within its own window.
 OCCUPIED_BACKOFF_SECONDS = 10.0
+# The fee bump's inclusion fee per operation, which the network's base fee is.
+# Fixed: a fee bump at ten times a queued transaction's fee REPLACES it, and
+# the queued one may be another process's settle on the same channel.
+FEE_BUMP_BASE_FEE = 100
 
 ChannelState = Literal["free", "busy", "quarantined", "disabled"]
 
@@ -213,6 +230,109 @@ class ChannelPool:
             "switches_total": self.switches,
             "accounts": self._accounts(),
         }
+
+
+def _build_inner(
+    channel: str, sequence: int, contract_id: str, function_name: str, args: list[Any], op_source: str
+) -> TransactionEnvelope:
+    """The unprepared inner transaction: `channel` at `sequence`, invoking as `op_source`.
+
+    The operation's source is always set. Left unset it would default to the
+    channel, and every `require_auth` on the platform key would then need a
+    signed address-credential auth entry instead (and about 75 times the
+    resource fee).
+    """
+    return (
+        TransactionBuilder(
+            source_account=Account(channel, sequence - 1),  # the builder takes the next number
+            network_passphrase=sc.network_passphrase(),
+            base_fee=100,
+        )
+        .append_invoke_contract_function_op(
+            contract_id=contract_id,
+            function_name=function_name,
+            parameters=args,
+            source=op_source,
+        )
+        .set_timeout(INNER_TIMEOUT_SECONDS)
+        .build()
+    )
+
+
+def _fee_bumped(
+    inner: TransactionEnvelope, channel: Keypair, signer: Keypair, platform: Keypair
+) -> FeeBumpTransactionEnvelope:
+    """`inner` signed by its channel and its operation's source, inside a fee bump the platform pays and signs."""
+    inner.sign(channel)
+    inner.sign(signer)
+    envelope = TransactionBuilder.build_fee_bump_transaction(
+        fee_source=platform.public_key,
+        base_fee=FEE_BUMP_BASE_FEE,
+        inner_transaction_envelope=inner,
+        network_passphrase=sc.network_passphrase(),
+    )
+    envelope.sign(platform)
+    return envelope
+
+
+def send_on_channel(
+    ch: Channel,
+    contract_id: str,
+    function_name: str,
+    args: list[Any],
+    *,
+    op_signer: Keypair | None = None,
+) -> tuple[str, float]:
+    """Build, prepare, sign, fee-bump and send one call on the leased channel `ch`.
+
+    Blocking; runs in a worker thread while the caller holds the lease.
+    Returns (the outer hash, when the inner transaction was built). Raises as
+    `client._send_server_signed` does, with the same meaning:
+    `NotSubmittedError` (a `ContractError` included) when nothing reached the
+    network, `InFlightError` carrying the outer hash when it may have.
+    `op_signer` is the operation's source and second inner signer; None is
+    the platform key.
+    """
+    assert ch.keypair is not None, "single mode sends through client._send_server_signed"
+    platform = sc._signer_keypair()
+    signer = op_signer or platform
+    server = sc._server(submit=True)
+    label = f"{sc._contract_label(contract_id)}.{function_name}"
+
+    with sc._rpc_span("submit", label, slow_ms=sc.SLOW_SUBMIT_MS, notable=True) as span:
+        span["signer"] = sc._short(signer.public_key)
+        span["channel"] = sc._short(ch.keypair.public_key)
+        if ch.next_seq is None:
+            span["stage"] = "load_account"
+            with sc._before_send("load_account"):
+                ch.next_seq = server.load_account(ch.keypair.public_key).sequence + 1
+        span["stage"] = "build"
+        built_at = time.time()
+        with sc._before_send("build"):
+            inner = _build_inner(
+                ch.keypair.public_key, ch.next_seq, contract_id, function_name, args, signer.public_key
+            )
+        span["stage"] = "prepare"
+        inner = sc._prepare_or_contract_error(server, inner)
+        span["stage"] = "sign"
+        with sc._before_send("sign"):
+            envelope = _fee_bumped(inner, ch.keypair, signer, platform)
+            tx_hash = envelope.hash_hex()
+        logger.debug("[stellar.rpc] submit %s · tx=%s inner=%s", label, tx_hash, inner.hash_hex())
+
+        span["stage"] = "send"
+        try:
+            sent = server.send_transaction(envelope)
+        except Exception as e:
+            raise sc.InFlightError(f"send failed: {e}", tx_hash) from e
+        if sent.status == SendTransactionStatus.PENDING:
+            ch.next_seq += 1  # consumed once it is included, landed or failed
+            span["stage"] = "pending"
+            span["tx"] = sent.hash
+            return sent.hash, built_at
+        if sent.status not in sc._SEND_REFUSED:
+            raise sc.InFlightError(f"submit failed: {sent.error_result_xdr}", tx_hash)
+        raise sc.NotSubmittedError(f"submit failed: {sent.error_result_xdr}")
 
 
 # The pool for the running event loop: built on first use, and again for a new
