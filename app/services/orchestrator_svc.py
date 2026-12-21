@@ -1532,6 +1532,7 @@ async def _build_kit_plan(
         stages=pipeline.stages_with(False) if pipeline else [],
     )
     state.add_plan(stored)
+    _record_selection(stored, lists)
 
     return DecomposeResponse(
         plan_id=plan_id,
