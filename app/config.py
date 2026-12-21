@@ -334,9 +334,9 @@ class Settings(BaseSettings):
     # ── Admission gate (S2-10, ADR 0018) ──────────────────────
     # Off (the default): no probe runs, the admission routes answer 503
     # `admission_disabled`, bind and unbind touch no admission table, and
-    # nothing reads Postgres for admission at boot. Routing is unaffected
-    # either way this week — PLANNER_ROUTE_EXTERNAL still decides whether any
-    # external agent is planned; S2-24 replaces it with per-agent admission.
+    # nothing reads Postgres for admission at boot. On its own it routes
+    # nobody: ROUTING_MODE decides whether admitted outside agents are planned,
+    # and `admitted` refuses to boot without this gate (S2-24).
     # Set in the Render dashboard only, never in render.yaml.
     admission_enabled: bool = False
 
