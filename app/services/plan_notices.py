@@ -242,7 +242,7 @@ EXTERNAL_POLICY_ID = "*external"
 def external_policy_notice() -> PlanFloorNotice:
     """ONE notice that outside operators' agents are not routed, naming none of them.
 
-    The owner's routing policy (`PLANNER_ROUTE_EXTERNAL` off). The external set
+    The owner's routing policy (`ROUTING_MODE=off`). The external set
     is the permissionless registry — potentially thousands of agents — so a
     notice per agent would bury the plan card in names the buyer never asked
     about, and would publish operators' ids on every plan. The card says the
