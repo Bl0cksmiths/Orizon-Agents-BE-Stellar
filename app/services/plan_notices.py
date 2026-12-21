@@ -85,6 +85,11 @@ _NOT_ADMITTED_REASON = (
     "its admission state is {state}, not canary or admitted, so plans do not route to it yet (an operator agent "
     "becomes routable once it passes the admission probe)"
 )
+# The decompose's admission read failed or was late: outside agents fail
+# closed for this plan, whatever state they are really in.
+_ADMISSION_UNREAD_REASON = (
+    "its admission state could not be read just now, so it was held out of this plan rather than routed unchecked"
+)
 
 
 # The selection score's verdict on an outside agent whose reputation read
@@ -286,14 +291,15 @@ def not_admitted_exclusion(agent: Agent, state: str) -> PlanFloorNotice:
 
     `state` is the admission state the routing read (`registered`, `bound`,
     `probing` or `demoted`), named in the sentence so the operator knows the
-    next step. Not a reputation verdict, so `lower_bound_bps` stays None, as
-    on the endpoint notices.
+    next step; `unknown` (selection's label for a failed admission read) says
+    the read failed instead. Not a reputation verdict, so `lower_bound_bps`
+    stays None, as on the endpoint notices.
     """
     return PlanFloorNotice(
         kind="excluded",
         agent_id=agent.id,
         agent_name=agent.name,
-        reason=_NOT_ADMITTED_REASON.format(state=state),
+        reason=_ADMISSION_UNREAD_REASON if state == "unknown" else _NOT_ADMITTED_REASON.format(state=state),
         reason_code="not_admitted",
         lower_bound_bps=None,
         floor_bps=settings.reputation_floor_bps,
