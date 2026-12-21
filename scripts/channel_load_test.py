@@ -3,11 +3,19 @@
 
 Sends concurrent backend-signed transactions the way the backend sends them,
 and reports, as one JSON document on stdout, how many landed and how many
-refusals reached a caller. Without `--send` it prints its plan and sends
+refusals reached a caller, with each transaction's outer hash, status,
+latency, ledger, and the channel and inner sequence number read back from the
+ledger after the run. Without `--send` it prints its plan and sends
 nothing. Every run that sends is a To Push item: the owner approves it first,
 and it runs in the owner's terminal, never on Render.
 
 Runs (S2-22 review D-13; team wallets only):
+
+    # the spike, first: one 1-stroop transfer through the pool, to see a fee
+    # bump land before anything concurrent is sent.
+    python scripts/channel_load_test.py --stage a --n 1 \\
+        --keys-from-stellar-cli orizon-chan-1,orizon-chan-2,orizon-chan-3,orizon-chan-4 \\
+        --fee-source-from-stellar-cli orizon-testnet-settler --send > load-spike.json
 
     # "before": 8 concurrent transfers from ONE team account (orizon-chan-4),
     # the way every backend-signed call went before channel accounts; shows the
@@ -74,7 +82,7 @@ from typing import Any
 # repo root on sys.path so the `app` package resolves without PYTHONPATH.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from stellar_sdk import Asset, Keypair, Network, scval  # noqa: E402
+from stellar_sdk import Asset, FeeBumpTransactionEnvelope, Keypair, Network, TransactionBuilder, scval  # noqa: E402
 from stellar_sdk import xdr as stellar_xdr  # noqa: E402
 
 from app.config import settings  # noqa: E402
@@ -247,6 +255,11 @@ class Outcome:
     hash: str | None = None
     code: str | None = None  # the refusal's result code, when it raised
     error: str | None = None
+    ledger: int | None = None
+    # Read back from the ledger after the run: the account that supplied the
+    # sequence number (a channel inside a fee bump) and that number.
+    channel: str | None = None
+    inner_seq: int | None = None
 
 
 def refusal_code(message: str) -> str:
@@ -284,7 +297,44 @@ async def timed(index: int, call: Callable[[], Awaitable[dict[str, Any]]]) -> Ou
         return Outcome(
             index, "refused", round(time.monotonic() - started, 3), code=refusal_code(str(e)), error=f"{e}"[:200]
         )
-    return Outcome(index, str(answer.get("status")), round(time.monotonic() - started, 3), hash=answer.get("hash"))
+    return Outcome(
+        index,
+        str(answer.get("status")),
+        round(time.monotonic() - started, 3),
+        hash=answer.get("hash"),
+        ledger=answer.get("ledger"),
+    )
+
+
+def _sequence_source(envelope_xdr: str) -> tuple[str, int]:
+    """(source, sequence) of the transaction that supplied the sequence number:
+    a fee bump's inner transaction, or the transaction itself."""
+    envelope = TransactionBuilder.from_xdr(envelope_xdr, sc.network_passphrase())
+    if isinstance(envelope, FeeBumpTransactionEnvelope):
+        inner = envelope.transaction.inner_transaction_envelope.transaction
+        return inner.source.account_id, inner.sequence
+    return envelope.transaction.source.account_id, envelope.transaction.sequence
+
+
+async def describe(outcomes: Sequence[Outcome]) -> None:
+    """Fill each landed transaction's channel and inner sequence from the ledger.
+
+    One read-only `getTransaction` per hash, after the run, so the reads never
+    compete with the sends. A transaction the ledger cannot describe keeps
+    its row without them.
+    """
+
+    async def one(outcome: Outcome) -> None:
+        if outcome.hash is None or outcome.status not in ("SUCCESS", "FAILED"):
+            return
+        try:
+            found = await asyncio.to_thread(sc.get_transaction, outcome.hash)
+            if found.envelope_xdr:
+                outcome.channel, outcome.inner_seq = _sequence_source(found.envelope_xdr)
+        except Exception as e:
+            print(f"could not read back {outcome.hash}: {type(e).__name__}", file=sys.stderr)
+
+    await asyncio.gather(*(one(o) for o in outcomes))
 
 
 def summarize(outcomes: Sequence[Outcome]) -> dict[str, Any]:
@@ -325,6 +375,7 @@ async def run_legacy(source: Keypair, sink: str, n: int, amount: int, start_at: 
 
     await wait_until(start_at)
     outcomes = await asyncio.gather(*(timed(i, one) for i in range(n)))
+    await describe(outcomes)
     return {
         "mode": "legacy",
         "source": source.public_key,
@@ -345,6 +396,7 @@ async def run_stage_a(platform: str, sink: str, n: int, amount: int, start_at: f
     outcomes = await asyncio.gather(
         *(timed(i, lambda: sc.invoke_with_server_key_async(sac, "transfer", args)) for i in range(n))
     )
+    await describe(outcomes)
     return {
         "stage": "a",
         "platform": platform,
@@ -373,6 +425,7 @@ async def run_stage_b(platform: str, payer: Keypair, escrow: str, agent_id: str,
         return lambda: sc.invoke_with_server_key_async(escrow, "settle", args)
 
     settled = await asyncio.gather(*(timed(i, settle(auth_id)) for i, auth_id in auth_ids.items()))
+    await describe([*authorized, *settled])
     holds = [v3_hold_id(auth_ids[o.index], 0).hex() for o in settled if o.status == "SUCCESS"]
     return {
         "stage": "b",
@@ -461,6 +514,7 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--start-at", type=float, help=argparse.SUPPRESS)
     p.add_argument("--lead-seconds", type=float, default=15.0, help="stage C: time for the processes to start")
     p.add_argument("--send", action="store_true", help="send for real; without it, print the plan only")
+    p.add_argument("--json", action="store_true", help="accepted for the runbook's commands; the report is always JSON")
     args = p.parse_args(argv)
     if args.n < 1 or args.processes < 1:
         p.error("--n and --processes must be at least 1")
