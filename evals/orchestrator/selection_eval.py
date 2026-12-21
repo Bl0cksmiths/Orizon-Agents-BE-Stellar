@@ -55,7 +55,7 @@ from app.services import manifest_store, orchestrator_svc
 from app.services.selection import Candidate
 
 from . import cost
-from .contract import PipelineUnavailable, StageCall
+from .contract import PipelineUnavailable, SpendCapReached, StageCall
 from .metrics import Rate
 from .runner import RunRefused, _Meter
 from .selection_dataset import Fixture, SelCase
@@ -304,7 +304,8 @@ class SelectionPipeline(Protocol):
 
     async def plan(self, case: SelCase, fixture: Fixture, *, intent: str, order: Order) -> PlanAnswer:
         """Plan `intent` on `fixture` with its candidates listed in `order`. Raises
-        `PipelineUnavailable` instead of returning a plan it could not get."""
+        `PipelineUnavailable` instead of returning a plan it could not get, and
+        `SpendCapReached` when the app's own daily cap refuses the call."""
         ...
 
 
@@ -552,6 +553,11 @@ async def run(
             obs: SelectionObs | None = None
             try:
                 obs = await _attempt(pipeline, job, fixture)
+            except SpendCapReached as e:
+                # The app refuses before it calls, so nothing was billed; no
+                # later call would get past the same cap either.
+                result.stopped = result.stopped or f"the app's daily spend cap stopped planning ({e})"
+                result.not_started += 1
             finally:
                 meter.settle(ceiling, obs.cost_usd if obs is not None else 0.0)
             return obs
