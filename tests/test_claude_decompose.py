@@ -17,8 +17,9 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from planned import planned
 
-from app.agents.orchestrator import ModelPlan, PlannedStep
+from app.agents.orchestrator import ModelPlan
 from app.config import settings
 from app.demo_kits import detect_kit
 from app.llm.errors import LLMUnavailable, SpendCapReached
@@ -44,9 +45,7 @@ SPEC_DRAFT = SpecDraft(
 
 
 def _plan(*steps: tuple[str, str]) -> ModelPlan:
-    return ModelPlan(
-        steps=[PlannedStep(agent_id=a, rationale=f"does {a}", est_eta_seconds=1.0, tier=t) for a, t in steps]  # type: ignore[arg-type]
-    )
+    return ModelPlan(steps=[planned(a, f"does {a}", tier=t) for a, t in steps])  # type: ignore[arg-type]
 
 
 @pytest.fixture
