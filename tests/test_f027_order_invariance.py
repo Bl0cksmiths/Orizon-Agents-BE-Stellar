@@ -7,11 +7,11 @@ eval's order-invariance rate, measured every week. Its code side is here: once
 the planner has picked, composing the plan must keep every step and every
 handoff whatever order the steps were proposed in.
 
-That holds today for what composition guarantees: every proposal order keeps
-every step, and the critic and the seal land after what they read. The final
-order beyond those handoffs still follows the proposal, though, so copy can
-land after the seal. OD-C12 (approved) has S2-23 break those ties in
-`roles.ROLES` order; the strict xfail flips when it lands.
+Every proposal order keeps every step, and the critic and the seal land after
+what they read. Beyond those handoffs, S2-23's composer breaks every tie in
+flow order (`orchestrator_svc._FLOW`, OD-C12), so the served order no longer
+depends on the proposal at all: all 24 orders of each shape below come back
+as one plan, sealed last.
 """
 
 from __future__ import annotations
@@ -64,6 +64,6 @@ def test_the_f027_two_step_shape_keeps_both_steps_in_either_order(proposed: tupl
     assert sorted(_final(proposed)) == sorted(proposed)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S2-23 role-order tie-break (OD-C12)")
-def test_every_proposal_order_composes_to_one_final_order_in_role_order() -> None:
-    assert {_final(p) for p in itertools.permutations(SITE)} == {SITE}
+@pytest.mark.parametrize("shape", [SITE, REVIEWED], ids=["site", "reviewed"])
+def test_every_proposal_order_composes_to_one_final_order_in_flow_order(shape: tuple[str, ...]) -> None:
+    assert {_final(p) for p in itertools.permutations(shape)} == {shape}
