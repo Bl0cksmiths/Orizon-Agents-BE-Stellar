@@ -534,7 +534,9 @@ registered agent. `tests/test_selection_listing_neutral.py` holds
   still judges a degraded read on the prior, while the score uses the cached
   verdict. A degraded external with no cached verdict has no score and ranks
   as 0. Ties fall to the degraded smoothed value. This needs the owner's
-  review before S2-24 routes on shortlists.
+  review before S2-24 routes on shortlists. Ruled in Week 2 (W2-D1, ADR
+  0019): the score decides for outside agents at every site, and the floor
+  keeps deciding for built-ins.
 - **Speed is one reference for every role.** A slow role, such as a build,
   is held to the same 100 s as a fast one. The term is 0.10 of the score and
   shrinks to 0 without evidence.
