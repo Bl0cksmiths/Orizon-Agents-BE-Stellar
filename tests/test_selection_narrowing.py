@@ -17,17 +17,23 @@ are the prior's. Built-ins on the same failed read keep the prior and stay.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from planned import planned
 
+from app.agents.orchestrator import ModelPlan
+from app.agents.roles import roles_for
 from app.config import settings
+from app.llm.testing import FakeClaude, FakeJev, choice, score
 from app.schemas import Agent, DecomposeResponse, Plan, PlanStep
 from app.seed import seed_registry
 from app.services import binding_registry, orchestrator_svc, reputation_svc, selection
+from app.services.prompt_improver import SpecDraft
 from app.services.reputation_svc import RepInfo
 from app.state import state
 
@@ -230,3 +236,54 @@ def test_with_routing_off_nothing_is_held_and_one_policy_notice_stands(registry,
     assert FRESH not in prompt
     assert _held_notices(resp) == []
     assert [n.reason_code for n in resp.notices].count("external_not_routed") == 1
+
+
+# ── the Claude planner ─────────────────────────────────────────
+
+
+@pytest.fixture
+def claude_on(fake_claude: FakeClaude, fake_jev: FakeJev, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "orchestrator_provider", "anthropic")
+
+
+def _answers(fake_claude: FakeClaude, fake_jev: FakeJev, plan: ModelPlan) -> None:
+    fake_jev.answer(
+        {
+            "injection": 0.02,
+            "harmful": 0.01,
+            "severity": score(0),
+            "real_request": 0.96,
+            "complexity": choice("complex", confidence=0.9),
+        },
+        purpose="guard.intent",
+    )
+    fake_claude.reply(
+        SpecDraft(
+            goal="A landing page for a bakery",
+            deliverable="a page",
+            constraints=[],
+            done_criteria=["it is delivered"],
+            summary="You want a landing page for your bakery.",
+        ),
+        purpose="improve.spec",
+    )
+    fake_jev.answer({"injection": 0.02, "harmful": 0.01, "severity": score(0)}, purpose="guard.spec")
+    fake_jev.answer({"same_request": 0.92}, purpose="guard.spec.same")
+    fake_claude.reply(plan, purpose="planner")
+
+
+def test_the_claude_planner_names_each_held_agent_once_and_never_offers_it(registry, claude_on, fake_claude, fake_jev):
+    role = roles_for(state.agents[FRESH])[0]
+    _answers(fake_claude, fake_jev, ModelPlan(steps=[planned(FRESH, "build the page", role=role)]))
+
+    resp = asyncio.run(orchestrator_svc.decompose(INTENT))
+
+    (call,) = fake_claude.calls_for("planner")
+    offered = set(re.findall(r"^- id=(\S+) ", call.system, re.MULTILINE))
+    assert FRESH in offered
+    assert not offered & {HELD, NEVER_READ}
+    assert [s.agent_id for s in resp.steps] == [FRESH]
+    assert _held_notices(resp) == [
+        (HELD, "excluded", "reputation_unavailable", None),
+        (NEVER_READ, "excluded", "reputation_unavailable", None),
+    ]
