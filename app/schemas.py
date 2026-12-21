@@ -342,6 +342,9 @@ class StoredPlan(BaseModel):
 # with no build, a translation with no target language) — dropped before the
 # buyer authorizes its price. `provider_unavailable` is a built-in agent that
 # runs on Claude only, left out while the workers are not on Claude.
+# `not_admitted` (S2-24) is a bound outside agent left out under
+# `ROUTING_MODE=admitted` because its admission state is neither canary nor
+# admitted: not a reputation verdict, so its `lower_bound_bps` is null.
 ExclusionReason = Literal[
     "below_floor",
     "unbound_endpoint",
@@ -352,6 +355,7 @@ ExclusionReason = Literal[
     "no_image_input",
     "no_step_input",
     "provider_unavailable",
+    "not_admitted",
 ]
 
 
