@@ -73,6 +73,7 @@ def test_every_route_the_harness_reads_exists() -> None:
         ("/api/tasks/{task_id}/disputes", "get"),
         ("/api/disputes/{dispute_id}", "get"),
         ("/api/disputes/{dispute_id}/uphold", "post"),
+        ("/api/plans/{plan_id}/selection", "get"),
         ("/readiness", "get"),
     ]:
         assert method in paths[path], path
