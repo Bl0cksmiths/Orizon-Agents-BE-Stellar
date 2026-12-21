@@ -395,15 +395,11 @@ def _select_eval(args: argparse.Namespace) -> int:
             print("refused: ANTHROPIC_API_KEY not set", file=sys.stderr)
             return EXIT_REFUSED
         print(f"spend cap: {cost.usd(args.max_usd)} measured (ceiling for this run {cost.usd(est.ceiling_usd)})")
-    if args.pipeline not in selection_eval.PIPELINES:
-        print(
-            "the app pipeline cannot run here: it plans through S2-23's planner interface (the role-grouped "
-            "AVAILABLE_AGENTS block, operator cards, a role and a reason on every step), which this branch does "
-            "not have yet. --pipeline oracle|null run without it",
-            file=sys.stderr,
-        )
-        return EXIT_USAGE
-    pipeline = selection_eval.PIPELINES[args.pipeline]()
+    pipeline: selection_eval.SelectionPipeline = (
+        selection_eval.PlannerPipeline(live=args.live)
+        if args.pipeline == "app"
+        else selection_eval.PIPELINES[args.pipeline]()
+    )
     run_at = selection_weekly.utc_now()
     out = args.out or selection_weekly.default_out(run_at.date(), live=pipeline.live)
     result = asyncio.run(
