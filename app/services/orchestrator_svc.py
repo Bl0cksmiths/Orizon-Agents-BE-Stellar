@@ -29,7 +29,7 @@ from ..agents.workers.context import CODE_ROLES, CONSUMES, EXTERNAL_PREFIX
 from ..agents.workers.context import DEPLOY as DEPLOY_ROLE
 from ..agents.workers.context import RESEARCH as RESEARCH_ROLE
 from ..agents.workers.context import SEO as SEO_ROLE
-from ..agents.workers.prompt_safety import fence_user_input, sanitize_untrusted
+from ..agents.workers.prompt_safety import fence_untrusted, fence_user_input, sanitize_untrusted
 from ..agents.workers.vision_input import has_image_input
 from ..config import settings
 from ..demo_kits import DemoKit, detect_kit
@@ -51,7 +51,7 @@ from ..schemas import (
 )
 from ..security import redact_secrets
 from ..state import state
-from . import admission, intent_screening, reachability, reputation_svc, selection
+from . import admission, agent_manifest, intent_screening, manifest_store, reachability, reputation_svc, selection
 from .agent_metrics import AgentMetrics
 from .binding_registry import is_dispatchable
 from .plan_notices import (
@@ -718,6 +718,9 @@ class _Shortlist(NamedTuple):
     # role shortlists the block lists (S2-23). The clamp holds each step to its
     # role's set, as it holds the plan to `offered`.
     offered_by_role: Mapping[str, frozenset[str]] = MappingProxyType({})
+    # The fenced OPERATOR_CARDS block for the planner's user turn: the cards
+    # verified manifests declare for the outside agents offered (S2-23).
+    operator_cards: str = ""
 
 
 def _registry_notices(registry: _RegistrySnapshot) -> list[PlanFloorNotice]:
@@ -967,16 +970,15 @@ def _offer_role_shortlists(
     if unplaced:
         logger.info("%d outside agent(s) declare no role and were not offered", unplaced)
     by_role = {role: frozenset(c.agent_id for c in cands) for role, cands in shown.items()}
-    block = render_role_block(
-        {role: replace(lists[role], shortlisted=cands) for role, cands in shown.items()},
-        {a.id: a for a in registry.agents},
-    )
+    by_id = {a.id: a for a in registry.agents}
+    block = render_role_block({role: replace(lists[role], shortlisted=cands) for role, cands in shown.items()}, by_id)
     return base._replace(
         block=block,
         notices=_floor_notices(agents, offered, reps) + _registry_notices(registry),
         offered=frozenset(offered),
         roles=lists,
         offered_by_role=MappingProxyType(by_role),
+        operator_cards=render_operator_cards(_operator_card_entries(shown, by_id)),
     )
 
 
@@ -1179,6 +1181,55 @@ def render_role_block(
             if card is not None and by == "platform":
                 lines.append(f"  {card.render()}")
     return "\n".join(lines)
+
+
+# The OPERATOR_CARDS block's ceiling: past it the fence truncates, so a
+# registry of carded agents never grows the user turn without bound.
+_OPERATOR_CARDS_MAX_CHARS = 6_000
+
+
+def _card_field(text: str) -> str:
+    """One card field as a quoted, one-line value: sanitized, on top of the fence."""
+    safe = sanitize_untrusted(text, max_chars=agent_manifest.MAX_FIELD_CHARS)
+    return '"' + _LINE_BREAKS.sub(" ", safe).replace('"', "'") + '"'
+
+
+def render_operator_cards(entries: Sequence[tuple[str, manifest_store.DeclaredRole]]) -> str:
+    """The OPERATOR_CARDS block: each offered outside agent's card for each role it is listed under.
+
+    `entries` are (agent_id, declared role) in the order to show them. The
+    cards are their operators' claims, so the block is fenced as untrusted
+    input for the user turn (`planner_user`), never put in the trusted block,
+    and each field is quoted on one line besides. "" when there are none.
+    """
+    if not entries:
+        return ""
+    rows = [
+        f"{agent_id} ({d.role}): does: {_card_field(d.does)}; reads: {_card_field(d.reads)}; "
+        f"hands on: {_card_field(d.hands_on)}; use when: {_card_field(d.use_when)}"
+        for agent_id, d in entries
+    ]
+    return fence_untrusted("\n".join(rows), label="OPERATOR_CARDS", max_chars=_OPERATOR_CARDS_MAX_CHARS)
+
+
+def _operator_card_entries(
+    shown: Mapping[str, Sequence[selection.Candidate]], agents: Mapping[str, Agent]
+) -> list[tuple[str, manifest_store.DeclaredRole]]:
+    """The cards to show for the outside agents in `shown`, in the block's order.
+
+    Only a manifest that counts now: unexpired, signed by the owner the
+    registry names now, and declaring the role the agent is listed under. An
+    agent listed there by its skills alone has no card.
+    """
+    entries: list[tuple[str, manifest_store.DeclaredRole]] = []
+    for role in ROLES:
+        for candidate in sorted(shown.get(role, ()), key=_canonical):
+            agent = agents.get(candidate.agent_id)
+            if agent is None or not _is_external(agent.id):
+                continue
+            declared = manifest_store.declared_roles(agent.id, agent.owner)
+            entries += [(agent.id, d) for d in declared if d.role == role]
+    return entries
 
 
 def _registry_prompt_fragment(reps: dict[str, reputation_svc.RepInfo]) -> str:
@@ -2264,7 +2315,9 @@ async def _screen_and_plan(
         shortlist = _with_canary(shortlist, await admitting)
         request: str | Spec = screening.spec if screening.spec is not None else intent
         try:
-            result = await draft_plan(request, tier=tier, agents_block=shortlist.block)
+            result = await draft_plan(
+                request, tier=tier, agents_block=shortlist.block, operator_cards=shortlist.operator_cards
+            )
         except SpendCapReached as err:
             raise intent_screening.paused(err) from err
         except LLMRefused as err:
