@@ -2391,7 +2391,7 @@ async def _decompose_claude(intent: str, user_spec: UnderstoodSpec | None) -> De
             pipeline = _PipelineFacts(screening=screening, plan_stage=f"Curated demo plan: {kit.brand.name}")
             reps = await reading
             selected = await _select(registry, reps, metering, admitting)
-            return await _build_kit_plan(intent, kit, reps, registry, pipeline, scores=selected.scores)
+            return await _build_kit_plan(intent, kit, reps, selected.registry, pipeline, scores=selected.scores)
         return await asyncio.wait_for(
             _screen_and_plan(intent, user_spec, registry, reading, admitting, metering),
             timeout=settings.decompose_timeout_seconds,
@@ -2419,8 +2419,8 @@ async def _screen_and_plan(
         assert tier is not None
         reps = await reading
         selected = await _select(registry, reps, metering, admitting)
-        floor = _routable_registry(reps, registry, scores=selected.scores)
-        shortlist = _offer_role_shortlists(floor, selected.roles, registry, reps)
+        floor = _routable_registry(reps, selected.registry, scores=selected.scores)
+        shortlist = _offer_role_shortlists(floor, selected.roles, selected.registry, reps)
         if not shortlist.offered:
             raise NoRoutableAgentsError(_NO_ROUTABLE_AGENTS)
         shortlist = _with_canary(shortlist, await admitting)
@@ -2506,10 +2506,10 @@ async def _plan_legacy(
     # deterministic 6-step pipeline. Reliable for live demos; no LLM cost.
     kit = detect_kit(intent)
     if kit is not None:
-        return await _build_kit_plan(intent, kit, reps, registry, scores=selected.scores)
+        return await _build_kit_plan(intent, kit, reps, selected.registry, scores=selected.scores)
 
     # ── Free-form path: LLM orchestrator decides the plan ──────────────────
-    shortlist = _routable_registry(reps, registry, scores=selected.scores)
+    shortlist = _routable_registry(reps, selected.registry, scores=selected.scores)
     if not shortlist.offered:
         # Checked before the gate, not after the call: an empty AVAILABLE_AGENTS
         # block can only produce steps the clamp discards, so the LLM call would
