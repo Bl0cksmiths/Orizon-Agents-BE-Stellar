@@ -172,6 +172,82 @@ class CodeArtifact(BaseModel):
 
 
 # ───── Plans ───────────────────────────────────────────────
+# How a step's agent was picked (S2-24): by the planner from the role
+# shortlists (or the legacy planner from its offered list), as a curated kit's
+# designated agent or its floor substitute, or as the fallback for a plan the
+# planner left empty.
+SelectionPath = Literal["planner", "kit", "fallback", "legacy"]
+
+
+class SelectionMetrics(BaseModel):
+    """The measured record behind a candidate's score: `selection.Metrics`, as `Candidate.to_record()` writes it.
+
+    `verdict` says which reading the quality term stood on (`fresh`, `stale`,
+    `cached`, `prior`, `superseded` or `unavailable`), so a card never shows a
+    cached or prior score as a fresh one. `settled_stroops` is a decimal
+    string: settled money outgrows a JSON number's exact range.
+    """
+
+    dispatches: int
+    delivered: int
+    counted_failures: int
+    delivered_bps: int | None
+    p90_ms: int | None
+    upheld_disputes: int
+    settled_jobs: int
+    settled_stroops: str = Field(pattern=r"^[0-9]+$")
+    dispute_ub_bps: int
+    quality_lb_bps: int | None
+    reliability_lb_bps: int
+    speed_bps: int
+    value_bps: int
+    verdict: str
+
+
+class SelectionCandidate(BaseModel):
+    """One agent selection weighed for a step: S2-13's `Candidate.to_record()`, less `owner`, plus four facts.
+
+    `owner` (an operator's wallet) is left out: nothing on the card needs it,
+    and the stored record keeps it. Added: `shortlisted` (on its role's
+    shortlist, so offered — not the same as `eligible`, which a candidate past
+    the cut still is), `chosen` (it got this step), `executor` and
+    `agent_name`. `admission`, `exclusion` and `metrics.verdict` are open
+    strings, so a plan stored before a new code still validates.
+    """
+
+    agent_id: str
+    agent_name: str
+    role: str
+    admission: str
+    score: int | None
+    lower_bound: int | None
+    metrics: SelectionMetrics
+    eligible: bool
+    exclusion: str | None
+    exploration: bool
+    rank: int | None
+    shortlisted: bool
+    chosen: bool
+    executor: Literal["built_in", "external"]
+
+
+class StepSelection(BaseModel):
+    """Why a step went to its agent: the role, the reason, the path, and who else was weighed (S2-24, CANON §4).
+
+    `candidates` are the role's shortlisted agents in selection's order, the
+    chosen one (always present, exactly once), then the excluded ones in the
+    order selection gave them, capped; `excluded_more` counts the excluded
+    ones the cap left out.
+    """
+
+    role: str
+    reason: str
+    path: SelectionPath
+    exploration: bool
+    candidates: list[SelectionCandidate]
+    excluded_more: int = Field(ge=0)
+
+
 class PlanStep(BaseModel):
     agent_id: str = Field(..., description="Must match a registered agent id")
     agent_name: str | None = None  # backfilled server-side
@@ -233,6 +309,12 @@ class PlanStep(BaseModel):
     # name a step's real sources. [] when it reads none; None on a plan stored
     # before this existed. Additive.
     inputs_from: list[int] | None = None
+    # The role this step fills (`app/agents/roles.py`) and the record of how
+    # its agent was selected for it (S2-24), stamped in code after the clamp,
+    # never taken from a model's output. None on a plan stored before these
+    # existed. Additive.
+    role: str | None = None
+    selection: StepSelection | None = None
 
     @model_validator(mode="after")
     def _price_in_stroops(self) -> PlanStep:
