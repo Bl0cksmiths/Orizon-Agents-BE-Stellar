@@ -209,6 +209,20 @@ def fresh_admission():
 
 
 @pytest.fixture(autouse=True)
+def fresh_manifests():
+    """Every test starts with no manifest store and an empty mirror (S2-23).
+
+    Both are module-global, so a manifest one test stored would otherwise
+    place the next test's outside agent in its declared roles.
+    """
+    from app.services import manifest_store
+
+    manifest_store.reset_all()
+    yield
+    manifest_store.reset_all()
+
+
+@pytest.fixture(autouse=True)
 def fresh_selection():
     """Every test starts with no cached quality verdict and no coverage reading (S2-13).
 
