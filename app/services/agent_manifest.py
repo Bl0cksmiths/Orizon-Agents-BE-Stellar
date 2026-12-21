@@ -203,15 +203,25 @@ def _check_cards(m: Manifest) -> None:
                 raise ManifestError("manifest_field_shape")
 
 
-def check_document(doc: Mapping[str, Any], *, agent_id: str, now: float | None = None) -> Manifest:
-    """Everything about a manifest that needs no chain read, in the order the codes are listed above."""
+def check_document(
+    doc: Mapping[str, Any], *, agent_id: str, now: float | None = None, network: str | None = None
+) -> Manifest:
+    """Everything about a manifest that needs no chain read, in the order the codes are listed above.
+
+    `network` is the name the manifest must carry; None means this
+    deployment's (`_check_network`). The signing script passes the one the
+    operator is signing for, which need not be the machine's own.
+    """
     try:
         m = Manifest.model_validate(doc)
     except ValidationError as exc:
         raise ManifestError("manifest_malformed") from exc
     if m.agent_id != agent_id:
         raise ManifestError("manifest_wrong_agent")
-    _check_network(m.network)
+    if network is None:
+        _check_network(m.network)
+    elif m.network != network:
+        raise ManifestError("manifest_wrong_network")
     _check_times(m, time.time() if now is None else now)
     _check_cards(m)
     return m
