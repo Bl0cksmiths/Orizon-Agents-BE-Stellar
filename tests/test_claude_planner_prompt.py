@@ -141,7 +141,7 @@ def test_the_instructions_compose_pipelines_by_role() -> None:
     assert "single-step plan" not in text
     assert "prefer it" not in text
     assert "Use every listed role whose work makes this deliverable better, and no other" in text
-    assert "Order the steps so each one's output flows into the steps after it" in text
+    assert "The plan runs in this role order, whatever order you list its steps in" in text
     assert "Never add a step that contributes nothing to this request" in text
     # The handoffs the plan is also held to in code (orchestrator_svc._compose), in role terms.
     assert (
@@ -155,16 +155,31 @@ def test_the_instructions_compose_pipelines_by_role() -> None:
     assert "what it hands to the next step" in text
 
 
+def test_the_order_the_instructions_state_is_the_order_the_plan_runs_in() -> None:
+    # The planner is told the order `_handoff_order` serves every plan in, so
+    # what it plans and what runs cannot disagree (OD-C12).
+    from app.agents.roles import GENERAL_ROLE
+    from app.services.orchestrator_svc import _FLOW
+
+    stated = re.search(r"The plan runs in this role order, whatever order you list its steps in: ([^.]+)\.", _text())
+    assert stated is not None
+    named = [w for w in re.findall(r"[a-z_]+", stated.group(1)) if w not in {"then", "the", "build"}]
+    builds = [r for r in _FLOW if r in ("build_web", "build_react")]
+    flow = [r for r in _FLOW if r not in (GENERAL_ROLE, *builds)]
+
+    assert named == flow
+
+
 # The recipes, verbatim: every one names roles, and none names an agent.
 RECIPES = (
     "Website or landing page: research, brand_brief, copy, design, build_web, code_review; then deploy when it "
-    "should go live, and translate when other languages are asked for.",
+    "should go live. Add translate when other languages are asked for.",
     "Web app, tool or game: design, build_web, code_review, deploy - or, when the buyer asks for React, Next.js "
     "or TypeScript, design, build_react, deploy; research first when the rules or the domain need working out.",
     "Marketing or ads: research, brand_brief, copy, ads; then translate for other languages.",
     "Research or report: research, copy; then translate for other languages.",
     "Smart contract: contract_audit; research for context and copy for a plain-language summary when useful.",
-    "Text in an image: image_text, then translate, copy or research.",
+    "Text in an image: image_text, then research, copy or translate.",
     "Short copy (a tagline, caption, email or name ideas): copy, with brand_brief first when the words must be "
     "found in search or carry a new brand.",
 )
