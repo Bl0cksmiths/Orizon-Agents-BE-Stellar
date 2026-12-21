@@ -60,11 +60,15 @@ SPEC_TOKENS = 400  # the Spec as re-checked and as handed to the planner
 # AVAILABLE_AGENTS block with a role card under each of the 12 built-in agents.
 PLANNER_SYSTEM = 1_600
 AGENT_BLOCK = 1_600
-# Plan + thinking. Measured 2026-10-06 (88 plans, mostly one or two steps): max
-# 148 / 239 / 509 output tokens at effort low / medium / high. Plans are now
-# 3-6 step pipelines with 30-word rationales, so these allow about three times
-# the old maxima until a live run measures them again.
-PLANNER_OUTPUT_BY_EFFORT = {"low": 500, "medium": 800, "high": 1_400}
+# Plan + thinking, at the 90th percentile measured for 3-6 step pipelines with
+# a rationale per step: reports/2026-10-06-pipelines (47 live plans at
+# b10f746) read p50 198 / 403 / 829, p90 293 / 658 / 919 and max 433 / 778 /
+# 919 output tokens at effort low / medium / high.
+PLANNER_OUTPUT_BY_EFFORT = {"low": 300, "medium": 700, "high": 950}
+# Since S2-23 every step also names its role and the buyer's reason for the
+# pick (at most 25 words): about 40 tokens a step on up to six steps. Not yet
+# measured live; the first weekly selection eval's usage replaces it.
+PLANNER_REASON_OUTPUT = 250
 # Cache writes bill at 1.25x input; both system prompts are written once per
 # run (per rep: a cache entry outlives one case, not a long gap) and read at
 # the cache-read rate after that — measured on the 2026-10-06 run, where the
@@ -163,7 +167,7 @@ def case_estimate(
         by_stage["plan"] = call_cost(
             PLANNER_MODEL,
             SPEC_TOKENS + intent,
-            PLANNER_OUTPUT_BY_EFFORT[effort],
+            PLANNER_OUTPUT_BY_EFFORT[effort] + PLANNER_REASON_OUTPUT,
             table,
             cached_tokens=PLANNER_SYSTEM + AGENT_BLOCK,
         )
