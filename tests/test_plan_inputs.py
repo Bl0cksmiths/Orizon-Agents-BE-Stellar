@@ -10,8 +10,9 @@ import asyncio
 from collections.abc import Iterator
 
 import pytest
+from planned import planned
 
-from app.agents.orchestrator import ModelPlan, PlannedStep
+from app.agents.orchestrator import ModelPlan
 from app.config import settings
 from app.llm.testing import FakeClaude, FakeJev, choice, score
 from app.schemas import Agent, PlanStep
@@ -101,12 +102,7 @@ def test_a_free_form_plan_carries_inputs_for_its_final_composed_order(
     fake_jev.answer({"same_request": 0.92}, purpose="guard.spec.same")
     # Out of order on purpose: composition moves the review after the build.
     fake_claude.reply(
-        ModelPlan(
-            steps=[
-                PlannedStep(agent_id=a, rationale=f"step {a}", est_eta_seconds=1.0, tier="moderate")
-                for a in (CRITIC, COPY, GEN)
-            ]
-        ),
+        ModelPlan(steps=[planned(a, f"step {a}") for a in (CRITIC, COPY, GEN)]),
         purpose="planner",
     )
 

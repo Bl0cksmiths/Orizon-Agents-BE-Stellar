@@ -149,6 +149,14 @@ DISPUTE_READ_SUBJECT = DISPUTE_READ_MESSAGE_PREFIX
 ADMISSION_MESSAGE_PREFIX = "orizon-admission:v1"
 ADMISSION_SUBJECT = ADMISSION_MESSAGE_PREFIX
 
+# The domain for an owner's signed role-card manifest (S2-23). Not a challenge:
+# no nonce and no row in the challenge table, because the manifest carries its
+# own validity window and a replay of an older one is refused by its store.
+# Its own prefix for the same reason as the others: a manifest signature can
+# never bind, unbind, dispute or start a probe, and none of theirs can ever
+# vouch for a manifest.
+MANIFEST_MESSAGE_PREFIX = "orizon-manifest:v1"
+
 # Retention budget for outstanding challenges, PER PURPOSE. The three public
 # mint routes share one table but not one allowance, because a shared allowance
 # is a shared weapon: any caller who could fill the table displaced whatever was
@@ -573,7 +581,7 @@ async def resolve_owner(agent_id: str) -> str | None:
     return result if isinstance(result, str) else None
 
 
-def _signature_matches(owner: str, message: str, signature_b64: str) -> bool:
+def signature_matches(owner: str, message: str, signature_b64: str) -> bool:
     """True if `signature_b64` is `owner`'s ed25519 signature over `message` in
     EITHER of the two encodings real wallets produce.
 
@@ -612,6 +620,12 @@ def _signature_matches(owner: str, message: str, signature_b64: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+# The name the challenge checks were written against; `signature_matches` is
+# public so a signed document outside the challenge table (a manifest) is
+# verified by the same two-encoding rule rather than a copy of it.
+_signature_matches = signature_matches
 
 
 def _verify(scope: str, subject: str, signer: str, signature_b64: str, message_for: Callable[[str], str]) -> bool:
@@ -854,6 +868,18 @@ def verify_dispute_read_challenge(task_id: str, payer: str, signature_b64: str) 
         signature_b64,
         lambda nonce: dispute_read_message(task_id, nonce),
     )
+
+
+def manifest_message(agent_id: str, sha256_hex: str) -> str:
+    """The exact UTF-8 string the agent's owner signs to vouch for a manifest:
+
+        orizon-manifest:v1:{agent_id}:{sha256_hex}
+
+    `sha256_hex` is the lowercase hex digest of the manifest's canonical bytes
+    (`agent_manifest.canonical_payload`), so the signature covers every field
+    but itself and its signer, and the agent id pins it to one agent.
+    """
+    return f"{MANIFEST_MESSAGE_PREFIX}:{agent_id}:{sha256_hex}"
 
 
 def admission_message(agent_id: str, nonce: str) -> str:

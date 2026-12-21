@@ -5,15 +5,16 @@ Selection ranks agents within a role, the planner prompt is grouped by role
 names are the whole vocabulary; S2-23 renders them verbatim.
 
 A built-in agent has exactly one role, by id. An outside agent is placed by
-the skills it lists: every role one of its skills names. Skills are
-self-declared and untrusted, but they only decide which list an agent
-competes in; its rank there comes from measured evidence (SOW §7.1). S2-23's
-signed role-card manifest comes before the skill map for agents that publish
-one. An outside agent whose skills name no role is in `GENERAL_ROLE`, a
-report-only bucket outside `ROLES`: it is scored and reported, and S2-23's
-prompt never renders it.
+its owner's signed role-card manifest when one counts (S2-23: unexpired and
+signed by the owner the registry names now), else by the skills it lists:
+every role one of its skills names. Either way the claim only decides which
+list an agent competes in; its rank there comes from measured evidence
+(SOW §7.1). An outside agent with neither is in `GENERAL_ROLE`, a
+report-only bucket outside `ROLES`: it is scored and reported, and the
+planner prompt never renders it.
 
-Nothing here reads or writes the registry.
+Nothing here reads or writes the registry; the manifest read is the store's
+in-memory mirror, never a database.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from ..schemas import Agent
+from ..services import manifest_store
 
 ROLES: tuple[str, ...] = (
     "research",
@@ -89,11 +91,16 @@ def roles_for(agent: Agent) -> tuple[str, ...]:
     """The roles `agent` competes in, in `ROLES` order; `(GENERAL_ROLE,)` when none.
 
     A built-in has exactly its own role, whatever its skills say. An outside
-    agent has every role one of its skills names.
+    agent has the roles its manifest declares, when one counts, and otherwise
+    every role one of its skills names.
     """
     built_in = BUILT_IN_ROLE.get(agent.id)
     if built_in is not None:
         return (built_in,)
+    declared = {d.role for d in manifest_store.declared_roles(agent.id, agent.owner)}
+    placed = tuple(role for role in ROLES if role in declared)
+    if placed:
+        return placed
     skills = _clean_skills(agent.skills)
     matched = tuple(role for role in ROLES if skills & ROLE_SKILLS[role])
     return matched or (GENERAL_ROLE,)

@@ -32,6 +32,10 @@ PUBLIC_UNSIGNED = "public: returns unsigned XDR; the wallet must sign it and the
 WALLET_SIGNATURE_OR_OPERATOR_KEY = (
     "the owner's wallet signature over a single-use admission challenge, OR the operator key (fail closed)"
 )
+SIGNED_DOCUMENT = (
+    "the owner's wallet signature embedded in the document, checked against the live on-chain owner; "
+    "a replay of an older document is refused by the store"
+)
 
 AUTH: dict[tuple[str, str], str] = {
     ("POST", "/api/agents/{agent_id}/bind/challenge"): PUBLIC_CHALLENGE,
@@ -40,6 +44,7 @@ AUTH: dict[tuple[str, str], str] = {
     ("DELETE", "/api/agents/{agent_id}/bind"): WALLET_SIGNATURE,
     ("POST", "/api/agents/{agent_id}/admission/challenge"): PUBLIC_CHALLENGE,
     ("POST", "/api/agents/{agent_id}/admission/probe"): WALLET_SIGNATURE_OR_OPERATOR_KEY,
+    ("PUT", "/api/agents/{agent_id}/manifest"): SIGNED_DOCUMENT,
     ("POST", "/api/orchestrator/decompose"): "public: builds a plan, moves nothing; own LLM budget per client",
     ("POST", "/api/orchestrator/execute"): (
         "paid: the payer's on-chain escrow authorization for this plan (authorization_guard); "
