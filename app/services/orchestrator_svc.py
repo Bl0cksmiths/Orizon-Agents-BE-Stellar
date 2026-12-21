@@ -59,6 +59,7 @@ from .plan_notices import (
     external_policy_notice,
     no_image_exclusion,
     no_input_exclusion,
+    not_admitted_exclusions,
     provider_exclusion,
     relaxation,
     simulated_exclusion,
@@ -765,12 +766,19 @@ def _registry_notices(registry: _RegistrySnapshot) -> list[PlanFloorNotice]:
 
     Built-in agents whose worker only simulates its output come first, under
     `simulated_worker`, then Claude-only agents while the workers are off
-    Claude, under `provider_unavailable` — whichever way the external switch is
-    set. With the
-    switch OFF, ONE `external_not_routed` notice states the policy whenever
-    any outside agent is listed — naming none of them (the set is the whole
-    permissionless registry; the ids go to the log) — and no unbound or
-    unreachable notice is given, since the policy is why they are absent.
+    Claude, under `provider_unavailable` — whatever `ROUTING_MODE` says. With
+    the mode `off`, ONE `external_not_routed` notice states the policy
+    whenever any outside agent is listed — naming none of them (the set is
+    the whole permissionless registry; the ids go to the log) — and no
+    unbound or unreachable notice is given, since the policy is why they are
+    absent.
+
+    With the mode `admitted`, a bound outside agent whose admission state is
+    not routable is named under `not_admitted` (sorted and capped, like the
+    unbound group), after the unreachable ones. It is bound, so it is never
+    called unbound: the unbound group is the listed on-chain agents the
+    snapshot found no binding for, never one it held out on admission —
+    even before the mirror has loaded, when none is named at all.
     """
     simulated = [simulated_exclusion(a) for a in registry.simulated]
     simulated += [provider_exclusion(a) for a in registry.off_provider]
@@ -783,13 +791,13 @@ def _registry_notices(registry: _RegistrySnapshot) -> list[PlanFloorNotice]:
         # The card says the policy once; which agents it covered is ops detail.
         logger.info("external routing is off: %d listed outside agent(s) not offered: %s", len(outside), outside[:50])
         return [*simulated, external_policy_notice()]
-    unreachable = {a.id for a in registry.unreachable}
-    routable = {a.id for a in registry.routable} | unreachable
+    accounted = {a.id for a in (*registry.routable, *registry.unreachable, *registry.external)}
     return (
         simulated
         + unreachable_exclusions(registry.unreachable)
+        + not_admitted_exclusions(registry.not_admitted)
         + unbound_exclusions(
-            a for a in registry.agents if a.source == "onchain" and _is_listed(a) and a.id not in routable
+            a for a in registry.agents if a.source == "onchain" and _is_listed(a) and a.id not in accounted
         )
     )
 
