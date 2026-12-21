@@ -333,3 +333,25 @@ def test_the_legacy_planner_keeps_its_flat_block() -> None:
 
     assert "ROLE " not in flat
     assert " rep=" in flat
+
+
+def test_every_canary_short_of_its_evidence_reads_new_in_any_place() -> None:
+    # OD-C14: two outside copywriters in canary, neither with four counted
+    # dispatches. Only one can hold the exploration slot; the other is in a
+    # measured place, on a score that is still mostly the prior, and reads
+    # `new` all the same.
+    second = "op_copy_two"
+    agents = [*_seeded(), _operator(), _operator(second, name="Copy Two")]
+    inputs = selection.SelectionInputs(
+        metrics=ROWS,
+        admission={a: AdmissionRecord(agent_id=a, state="canary", since=NOW - 3_600) for a in (OPERATOR, second)},
+    )
+    lists = selection.shortlists(agents, {a.id: _rep(a.id) for a in agents}, inputs, now=NOW)
+    copy = {c.agent_id: c for c in lists["copy"].shortlisted}
+
+    assert {OPERATOR, second} <= set(copy)
+    assert [copy[a].exploration for a in (OPERATOR, second)].count(False) >= 1
+    block = render_role_block(lists, {a.id: a for a in agents})
+    for agent_id in (OPERATOR, second):
+        (entry,) = [line for line in block.splitlines() if line.startswith(f"- id={agent_id} ")]
+        assert " score=new " in entry
