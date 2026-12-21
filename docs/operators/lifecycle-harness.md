@@ -129,7 +129,7 @@ authorize fee, nothing more).
 | 7 | The chain does not show what the API says happened (or, on v1, there is no settlement). | This is a finding. Record it. |
 | 8 | Waited the whole budget for a task or a credit. | Resume with `--from-task` / `--from-dispute` once it moves. |
 | 9 | The evidence directory already holds a run (or an unconfirmed authorize). | Resume it, or use a new `--evidence-dir`. A fresh run there could authorize a second payment. |
-| 10 | `--expect-selection`: a step's selection record is missing or does not name the step's agent as the one chosen, the backend did not store a record for every step, or fewer than `--expect-external-chosen` steps went to outside agents. Nothing signed. The `selection_missing` row lists each problem. | Check that the deployment records selection (S2-24) and routes to outside agents (`ROUTING_MODE`), then rerun in a new `--evidence-dir`. Never reword the intent to force a pick. |
+| 10 | `--expect-selection`: a step's selection record is missing or does not name the step's agent as the one chosen, the backend did not store a record for every step, or fewer than `--expect-external-chosen` steps went to outside agents. Or, before decompose, `/readiness` reported `ROUTING_MODE` `off` while `--expect-external-chosen` asked for an outside pick. Nothing signed. The `selection_missing` row lists each problem. | Check that the deployment records selection (S2-24) and routes to outside agents (`ROUTING_MODE`), then rerun in a new `--evidence-dir`. Never reword the intent to force a pick. |
 
 ---
 
