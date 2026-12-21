@@ -538,6 +538,10 @@ class Settings(BaseSettings):
     escrow_v3_contract: str = ""
     escrow_v3_usdc_contract: str = ""
     reputation_ledger_v3: str = ""
+    # The SAC of the token the USDC escrow holds, Circle's testnet USDC
+    # (S2-21). Set together with `escrow_v3_usdc_contract` (R-03). A token,
+    # not a watched contract: the ingester never polls it.
+    stellar_usdc_sac: str = ""
 
     @model_validator(mode="after")
     def _v3_contract_ids_are_contract_strkeys(self) -> "Settings":
@@ -548,6 +552,10 @@ class Settings(BaseSettings):
         error anywhere. The same id in two slots would file one contract's
         events under whichever kind was read first. Surrounding whitespace is
         tolerated, as the ingester strips it. Names variables, never values.
+
+        The USDC SAC is held to the same strkey rule but takes no slot. The
+        USDC escrow needs it: an escrow id without the token it holds is a
+        rollout half-applied in the dashboard, so boot refuses it.
         """
         v3 = ("escrow_v3_contract", "escrow_v3_usdc_contract", "reputation_ledger_v3")
         seen: dict[str, str] = {}
@@ -560,6 +568,11 @@ class Settings(BaseSettings):
             if value in seen and name in v3:
                 raise ValueError(f"{name.upper()} repeats {seen[value].upper()}: each watched contract has one slot")
             seen[value] = name
+        usdc_sac = self.stellar_usdc_sac.strip()
+        if usdc_sac and not StrKey.is_valid_contract(usdc_sac):
+            raise ValueError("STELLAR_USDC_SAC must be a C… contract id (StrKey), or empty")
+        if self.escrow_v3_usdc_contract.strip() and not usdc_sac:
+            raise ValueError("ESCROW_V3_USDC_CONTRACT needs STELLAR_USDC_SAC, the token it holds: set them together")
         return self
 
     stellar_attestation_registry: str = ""
