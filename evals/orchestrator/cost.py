@@ -56,10 +56,18 @@ IMPROVER_SYSTEM = 900
 IMPROVER_OUTPUT = 600  # Spec + thinking: 319 tokens on average measured, doubled for headroom
 IMPROVER_MAX_TOKENS = 4_000
 SPEC_TOKENS = 400  # the Spec as re-checked and as handed to the planner
-# The pipeline-composing instructions (recipes, handoff rules) and the
-# AVAILABLE_AGENTS block with a role card under each of the 12 built-in agents.
-PLANNER_SYSTEM = 1_600
-AGENT_BLOCK = 1_600
+# The planner's cached prefix at S2-23: its instructions (6,425 characters)
+# and the role-grouped AVAILABLE_AGENTS block of the 12 built-in agents with
+# their role cards (5,568), at `estimate_tokens`'s 3 characters a token.
+PLANNER_SYSTEM = 2_150
+AGENT_BLOCK = 1_900
+# What the API adds to that prefix beyond its text: the structured-output
+# format for the plan. Fitted on the two live runs that measured the prefix:
+# 3,309 characters cached as 1,981 tokens (2026-10-06, 0134071) and 9,257 as
+# 3,909 (2026-10-06-pipelines, b10f746), which is 3.1 characters a token plus
+# 908. S2-23's role and reason grew the plan schema by 402 characters.
+PLANNER_FORMAT_OVERHEAD = 1_050
+PLANNER_PREFIX = PLANNER_SYSTEM + AGENT_BLOCK + PLANNER_FORMAT_OVERHEAD
 # Plan + thinking, at the 90th percentile measured for 3-6 step pipelines with
 # a rationale per step: reports/2026-10-06-pipelines (47 live plans at
 # b10f746) read p50 198 / 403 / 829, p90 293 / 658 / 919 and max 433 / 778 /
@@ -163,13 +171,13 @@ def case_estimate(
         # below assumes they do not.
         by_stage["improve"] = call_cost(IMPROVER_MODEL, intent, IMPROVER_OUTPUT, table, cached_tokens=IMPROVER_SYSTEM)
         by_stage["recheck"] = call_cost(GUARD_MODEL, SPEC_TOKENS + intent + GUARD_QUESTIONS, 0, table)
-        plan_in = PLANNER_SYSTEM + AGENT_BLOCK + SPEC_TOKENS + intent
+        plan_in = PLANNER_PREFIX + SPEC_TOKENS + intent
         by_stage["plan"] = call_cost(
             PLANNER_MODEL,
             SPEC_TOKENS + intent,
             PLANNER_OUTPUT_BY_EFFORT[effort] + PLANNER_REASON_OUTPUT,
             table,
-            cached_tokens=PLANNER_SYSTEM + AGENT_BLOCK,
+            cached_tokens=PLANNER_PREFIX,
         )
         ceiling += (
             call_cost(IMPROVER_MODEL, improve_in, IMPROVER_MAX_TOKENS, table)
@@ -184,10 +192,7 @@ def cache_write_usd(table: dict[str, dict[str, float]] | None = None) -> float:
     table = table or prices()
     return (
         CACHE_WRITE_MULTIPLIER
-        * (
-            IMPROVER_SYSTEM * table[IMPROVER_MODEL]["input"]
-            + (PLANNER_SYSTEM + AGENT_BLOCK) * table[PLANNER_MODEL]["input"]
-        )
+        * (IMPROVER_SYSTEM * table[IMPROVER_MODEL]["input"] + PLANNER_PREFIX * table[PLANNER_MODEL]["input"])
         / 1_000_000
     )
 
