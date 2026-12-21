@@ -126,6 +126,8 @@ class FakeWorld:
     withheld: int = 0  # stroops the v2 settle keeps back from the buyer's remainder
     crash_on: str | None = None  # a route that raises inside the transport
     readiness_reachable: bool = True  # False: the frontend proxy, which forwards /api/* only
+    # /readiness.selection.routing_mode (S2-24); None: an older backend that reports no mode.
+    routing_mode: str | None = "admitted"
     events_forgotten: bool = False  # getEvents refuses: the settle is past the RPC's retention
 
     # ledger
@@ -342,10 +344,13 @@ class FakeWorld:
         """GET /readiness: root-level, so the frontend's proxy (which forwards /api/* only) answers 404."""
         if not self.readiness_reachable:
             return httpx.Response(404, text="<html>not found</html>")
-        return _json(
-            200,
-            {"status": "ready", "ratings": {"writer": "scorer", "signer": self.settler, "scorer": self.settler}},
-        )
+        report: dict[str, Any] = {
+            "status": "ready",
+            "ratings": {"writer": "scorer", "signer": self.settler, "scorer": self.settler},
+        }
+        if self.routing_mode is not None:
+            report["selection"] = {"routing_mode": self.routing_mode}
+        return _json(200, report)
 
     def api_by_id(self, path: str, headers: httpx.Headers) -> httpx.Response:
         """The API's routes with an id in the path, matched in order; any other path is not found."""
