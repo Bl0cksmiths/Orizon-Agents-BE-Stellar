@@ -80,6 +80,13 @@ _NO_IMAGE_REASON = (
 )
 
 
+# Not a verdict on the agent either: admission has not let it through yet.
+_NOT_ADMITTED_REASON = (
+    "its admission state is {state}, not canary or admitted, so plans do not route to it yet (an operator agent "
+    "becomes routable once it passes the admission probe)"
+)
+
+
 _PROVIDER_REASON = (
     "it runs on Claude only, and the platform's AI work is not running on Claude right now (so the planner "
     "passed it over)"
@@ -260,6 +267,25 @@ def external_policy_notice() -> PlanFloorNotice:
     )
 
 
+def not_admitted_exclusion(agent: Agent, state: str) -> PlanFloorNotice:
+    """A bound outside agent left out under `ROUTING_MODE=admitted`: its admission state is not routable (S2-24).
+
+    `state` is the admission state the routing read (`registered`, `bound`,
+    `probing` or `demoted`), named in the sentence so the operator knows the
+    next step. Not a reputation verdict, so `lower_bound_bps` stays None, as
+    on the endpoint notices.
+    """
+    return PlanFloorNotice(
+        kind="excluded",
+        agent_id=agent.id,
+        agent_name=agent.name,
+        reason=_NOT_ADMITTED_REASON.format(state=state),
+        reason_code="not_admitted",
+        lower_bound_bps=None,
+        floor_bps=settings.reputation_floor_bps,
+    )
+
+
 def provider_exclusion(agent: Agent) -> PlanFloorNotice:
     """A Claude-only built-in agent left out while the workers are not on Claude.
 
@@ -378,6 +404,17 @@ def unbound_exclusions(agents: Iterable[Agent]) -> list[PlanFloorNotice]:
     """
     ordered = sorted(agents, key=lambda a: a.id)
     return [unbound_exclusion(a) for a in ordered[:UNBOUND_REPORT_CAP]]
+
+
+def not_admitted_exclusions(agents: Iterable[tuple[Agent, str]]) -> list[PlanFloorNotice]:
+    """Not-admitted notices for (agent, admission state) pairs, ordered by id and capped.
+
+    The same sort-then-cap as `unbound_exclusions`: every bound agent that has
+    not been probed is in this set, and which ones a plan names must be a
+    function of the input alone.
+    """
+    ordered = sorted(agents, key=lambda pair: pair[0].id)
+    return [not_admitted_exclusion(agent, state) for agent, state in ordered[:UNBOUND_REPORT_CAP]]
 
 
 def unreachable_exclusions(agents: Iterable[Agent]) -> list[PlanFloorNotice]:
