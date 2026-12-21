@@ -351,6 +351,7 @@ class FakeWorld:
         """The API's routes with an id in the path, matched in order; any other path is not found."""
         routes: tuple[tuple[str, str, Callable[[str], httpx.Response]], ...] = (
             ("/api/stellar/agent/", "", lambda _agent_id: _err(404, "agent_read_failed")),
+            ("/api/plans/", "/selection", self.plan_selection),
             ("/api/tasks/", "/disputes", lambda task_id: self.task_disputes(task_id, headers)),
             ("/api/tasks/", "", lambda task_id: self.task(task_id, headers)),
             ("/api/trace/", "", lambda task_id: self.trace(task_id, headers)),
@@ -395,6 +396,20 @@ class FakeWorld:
             "total_usdc": total_stroops / 10_000_000,
         }
         return _json(200, {**self.plan, "total_eta": 10.0, "notices": [], "floor_bps": 5500})
+
+    def plan_selection(self, plan_id: str) -> httpx.Response:
+        """GET /api/plans/{id}/selection (S2-24): the plan's stored records, one per step."""
+        if self.selection_mode == "absent":
+            return _err(404, "not_found")  # an older backend has no such route
+        if self.plan is None or plan_id != self.plan["plan_id"] or self.selection_mode == "not_found":
+            return _err(404, "plan_selection_not_found")
+        steps = [
+            {"step_index": i, "agent_id": s["agent_id"], "selection": s["selection"]}
+            for i, s in enumerate(self.plan["steps"])
+        ]
+        if self.selection_mode == "unstored":
+            steps = steps[:-1]
+        return _json(200, {"plan_id": plan_id, "steps": steps})
 
     def _selection(self, agent_id: str, name: str, *, first: bool) -> dict[str, Any]:
         """S2-24's record for one step: the planned agent, and the built-in runner-up it was chosen over."""
