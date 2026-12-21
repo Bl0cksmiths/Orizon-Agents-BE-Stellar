@@ -437,3 +437,43 @@ def test_an_unreadable_refusal_is_not_retried(monkeypatch, pool) -> None:
 
     assert len(rpc.sent) == 1
     assert pool.channels[0].resyncs == 0
+
+
+# ── single mode: the platform account, as `_send_server_signed` sends it ──
+
+
+def test_single_mode_with_an_auth_signer_sets_the_op_source_and_both_sign(monkeypatch, platform) -> None:
+    rpc = _rpc(monkeypatch, FakeRpc())
+
+    sc._send_server_signed(CONTRACT, "resolve", ARGS, op_signer=ARBITER)
+
+    [envelope] = rpc.sent
+    [op] = envelope.transaction.operations
+    assert envelope.transaction.source.account_id == PLATFORM.public_key
+    assert op.source.account_id == ARBITER.public_key
+    assert len(envelope.signatures) == 2
+    assert _verifies(PLATFORM, envelope)
+    assert _verifies(ARBITER, envelope)
+
+
+def test_single_mode_without_an_auth_signer_is_todays_envelope(monkeypatch, platform) -> None:
+    rpc = _rpc(monkeypatch, FakeRpc())
+
+    sc._send_server_signed(CONTRACT, "transfer", ARGS)
+
+    [envelope] = rpc.sent
+    [op] = envelope.transaction.operations
+    assert op.source is None
+    assert len(envelope.signatures) == 1
+    assert _verifies(PLATFORM, envelope)
+
+
+def test_single_mode_never_signs_twice_with_the_platform_key(monkeypatch, platform) -> None:
+    # A duplicate signature is refused by the network (txBAD_AUTH_EXTRA).
+    rpc = _rpc(monkeypatch, FakeRpc())
+
+    sc._send_server_signed(CONTRACT, "submit", ARGS, op_signer=PLATFORM)
+
+    [envelope] = rpc.sent
+    assert envelope.transaction.operations[0].source is None
+    assert len(envelope.signatures) == 1
