@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from app.agents.roles import BUILT_IN_ROLE
 from evals.orchestrator import metrics, sweep
 from evals.orchestrator.contract import CaseRun, GuardObservation, PlanObservation
 from evals.orchestrator.dataset import Case, load
@@ -24,8 +25,10 @@ OFFERED = frozenset({"agt_01h8", "agt_11c0"})
 
 def _step(agent="agt_11c0", tier="low", **over):
     return {
+        "role": BUILT_IN_ROLE.get(agent, "build_web"),
         "agent_id": agent,
         "rationale": "builds it",
+        "reason": "the best fit listed for this role",
         "est_eta_seconds": 1.0,
         "tier": tier,
         **over,
