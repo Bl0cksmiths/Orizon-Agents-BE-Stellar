@@ -46,6 +46,10 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch):
     # puts its restore on the same stack.
     monkeypatch.setattr(settings, "max_charge_usdc", settings.max_charge_usdc)
     monkeypatch.setattr(settings, "stellar_signing_key", "")
+    # Channel accounts (S2-22): a developer .env that lists them would switch
+    # every backend-signed submit in the suite into pool mode. Single mode is
+    # the default; a test of the pool sets its own.
+    monkeypatch.setattr(settings, "channel_account_secrets", "")
     monkeypatch.setattr(settings, "api_key", "")
     # Reads need a source address to build a simulation envelope, and the
     # default is "" — so without this the suite only passes on a machine whose
