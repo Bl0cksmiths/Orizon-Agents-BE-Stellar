@@ -27,6 +27,16 @@ network reports it occupied (a short back-off); `disabled` when the ledger
 does not hold the account. With CHANNEL_ACCOUNT_SECRETS empty the pool is one
 slot standing for the platform account itself: single mode, today's submit
 path admitted one transaction at a time.
+
+Operating rules. One environment, one set of channel secrets: the channels are
+accounts of their own, never the signing key, the dispatch signer or the
+arbiter, and their secrets are never shared with another deployment. Operator
+scripts that sign (`uphold_dispute.py`, `prototype_refund.py`) run with
+CHANNEL_ACCOUNT_SECRETS unset, so they send from the platform account, which a
+deployment in pool mode never uses as a transaction source. The load test
+(`scripts/channel_load_test.py`) leases the channels from a second process and
+is run only while the deployment has no channel secrets. Rollback is clearing
+the variable and restarting: single mode, no migration.
 """
 
 from __future__ import annotations
