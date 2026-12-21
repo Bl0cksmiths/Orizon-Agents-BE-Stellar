@@ -387,3 +387,53 @@ def test_the_inner_window_is_built_at_send_time_not_lease_time(monkeypatch, pool
     _, built_at = _send(pool.channels[0])
 
     assert before <= built_at <= time.time()
+
+
+# ── a stale sequence number: resync this channel and rebuild ────
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [_result(Code.txFEE_BUMP_INNER_FAILED, inner=Code.txBAD_SEQ), _result(Code.txBAD_SEQ)],
+    ids=["inner", "outer"],
+)
+def test_bad_seq_resyncs_and_retries_then_succeeds(monkeypatch, pool, refusal, caplog) -> None:
+    rpc = _rpc(monkeypatch, FakeRpc([(SendTransactionStatus.ERROR, refusal), PENDING]))
+    ch = pool.channels[0]
+    ch.next_seq = LEDGER_SEQ - 3  # cached before another process moved the account on
+    rpc.ledger_seq[ch.public_key] = LEDGER_SEQ
+
+    with caplog.at_level(logging.INFO, logger="app.stellar"):
+        tx_hash, _ = _send(ch)
+
+    assert rpc.loads == [ch.public_key]
+    assert ch.resyncs == 1
+    sequences = [e.transaction.inner_transaction_envelope.transaction.sequence for e in rpc.sent]
+    assert sequences == [LEDGER_SEQ - 3, LEDGER_SEQ + 1]
+    assert tx_hash == rpc.sent[1].hash_hex()
+    [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[stellar.rpc] submit")]
+    assert "retry=bad_seq" in line
+
+
+def test_bad_seq_three_times_raises_not_submitted(monkeypatch, pool) -> None:
+    bad_seq = (SendTransactionStatus.ERROR, _result(Code.txFEE_BUMP_INNER_FAILED, inner=Code.txBAD_SEQ))
+    rpc = _rpc(monkeypatch, FakeRpc([bad_seq] * 3))
+    ch = pool.channels[0]
+
+    with pytest.raises(sc.NotSubmittedError, match="submit failed"):
+        _send(ch)
+
+    assert len(rpc.sent) == channels.MAX_SEQ_RETRIES + 1
+    assert ch.resyncs == channels.MAX_SEQ_RETRIES
+    # Re-read from the ledger on the next lease, not trusted.
+    assert ch.next_seq is None
+
+
+def test_an_unreadable_refusal_is_not_retried(monkeypatch, pool) -> None:
+    rpc = _rpc(monkeypatch, FakeRpc([(SendTransactionStatus.ERROR, "not-xdr")]))
+
+    with pytest.raises(sc.NotSubmittedError):
+        _send(pool.channels[0])
+
+    assert len(rpc.sent) == 1
+    assert pool.channels[0].resyncs == 0
