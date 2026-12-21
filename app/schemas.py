@@ -345,6 +345,10 @@ class StoredPlan(BaseModel):
 # `not_admitted` (S2-24) is a bound outside agent left out under
 # `ROUTING_MODE=admitted` because its admission state is neither canary nor
 # admitted: not a reputation verdict, so its `lower_bound_bps` is null.
+# `reputation_unavailable` (S2-24, W2-D1) is an outside agent whose reputation
+# read failed, held out because the selection score would not route it on the
+# prior: on its last reading below the floor, or on no recent reading at all.
+# The numbers on hand are the prior's, so `lower_bound_bps` is null too.
 ExclusionReason = Literal[
     "below_floor",
     "unbound_endpoint",
@@ -356,6 +360,7 @@ ExclusionReason = Literal[
     "no_step_input",
     "provider_unavailable",
     "not_admitted",
+    "reputation_unavailable",
 ]
 
 
