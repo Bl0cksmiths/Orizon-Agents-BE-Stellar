@@ -1415,6 +1415,7 @@ async def _build_kit_plan(
     pipeline: _PipelineFacts | None = None,
     *,
     scores: Mapping[str, int] | None = None,
+    roles: Mapping[str, selection.RoleShortlist] | None = None,
 ) -> DecomposeResponse:
     """Deterministic 6-step plan for a curated demo intent. No LLM call.
 
@@ -1435,11 +1436,16 @@ async def _build_kit_plan(
     A short randomized sleep up front mimics orchestrator "thinking time" so
     the Decompose UX feels like real LLM planning instead of a hardcoded dict
     being unpacked. It changes timing only, never plan content.
+
+    `roles` is the decompose's selection (`_select`), which every step's
+    selection record is read from; without one, the registry is shortlisted
+    on the reputation snapshot alone, as `scores` is.
     """
     # Snapshot before the pause, not after: an agent that lands during it was
     # never covered by the reputation read this plan is judged on.
     registry = registry or _snapshot_registry()
     book = scores if scores is not None else _score_book(registry, reps)
+    lists = roles if roles is not None else selection.shortlists(registry.routable, reps)
     routable = {a.id for a in registry.routable}
     by_id = {a.id: a for a in registry.agents}
     plan_tier = pipeline.screening.tier if pipeline is not None else None
@@ -1495,7 +1501,9 @@ async def _build_kit_plan(
     # path used to report none, so a demo intent showed a marketplace with
     # agents its plan card never accounted for.
     notices += _registry_notices(registry)
-    steps = _with_inputs([_with_executor(step) for _, step in sorted(placed, key=lambda p: p[0])], kit=True)
+    steps = _with_inputs(
+        [_with_executor(_with_kit_selection(step, lists)) for _, step in sorted(placed, key=lambda p: p[0])], kit=True
+    )
 
     plan_id = f"pln_{secrets.token_hex(4)}"
     total_eta = sum(s.est_eta_seconds for s in steps)
@@ -1527,6 +1535,25 @@ async def _build_kit_plan(
         floor_bps=settings.reputation_floor_bps,
         reputation_degraded=_reputation_degraded(reps),
         **(pipeline.response_fields(False) if pipeline else {}),
+    )
+
+
+def _with_kit_selection(step: PlanStep, roles: Mapping[str, selection.RoleShortlist]) -> PlanStep:
+    """A kit step stamped with its selection record: the role of the kit agent it fills, and why it holds it."""
+    designated = step.substituted_for or step.agent_id
+    if step.substituted_for is not None:
+        reason = _SUBSTITUTE_REASON
+    elif step.degraded:
+        reason = _BACKSTOP_REASON
+    else:
+        reason = _KIT_REASON
+    return _with_selection(
+        step,
+        role=BUILT_IN_ROLE.get(designated, GENERAL_ROLE),
+        reason=reason,
+        path="kit",
+        exploration=False,
+        roles=roles,
     )
 
 
