@@ -131,8 +131,9 @@ the routes answer 503 `admission_disabled` and the status read says
   most the 8 bound agents; the operator guide documents the health answer.
   Undo: revert that commit.
 - With the flag on, every bound external agent reads `routable: todo` until it
-  is probed. External routing stays off (`PLANNER_ROUTE_EXTERNAL=false`), so
-  nothing is routed differently in Week 1.
+  is probed. External routing stays off (`PLANNER_ROUTE_EXTERNAL=false`, since
+  replaced by `ROUTING_MODE=off`, ADR 0019), so nothing is routed differently
+  in Week 1.
 - Reference agent v1 cannot pass yet: it answers health JSON on every GET path,
   so its stellar.toml is invalid (OD-B4).
 - Cooldown, single-flight and the probe counter are per process and reset on a
