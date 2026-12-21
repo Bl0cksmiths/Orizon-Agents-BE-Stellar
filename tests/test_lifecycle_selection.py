@@ -1,0 +1,176 @@
+"""The lifecycle harness's selection checks: `--expect-selection` and `--expect-external-chosen` (S2-25).
+
+With routing on, every plan step carries a selection record (S2-24): its
+role, the planner's reason, and the candidates it was chosen from, exactly
+one marked chosen. The two-operator run on testnet proves routing by reading
+that record before anything is signed. A plan whose record is missing, names
+another agent, or is not what `GET /api/plans/{id}/selection` stored stops
+with exit 10, and no authorization is ever built.
+
+Driven through `scripts.lifecycle.cli.main` against `FakeWorld`, exactly as
+`test_lifecycle_multi_agent.py` drives it. The checks are opt-in: without the
+flags a plan with no record runs as it always has.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+from stellar_sdk import Keypair
+
+from scripts.lifecycle.cli import main
+from scripts.lifecycle.config import EXIT_OK, EXIT_SELECTION_MISSING, Budgets
+from scripts.lifecycle.fakes import AGENT, AGENT_2, API, SEEDED, FakeWorld
+
+BUDGETS = Budgets(warmup=30, task=60, poll_interval=4, tx_observe=4, refund=30, refund_interval=5)
+NOTHING_SIGNED = ("/api/stellar/build/authorize", "/api/stellar/submit", "/api/orchestrator/execute")
+
+
+@dataclass
+class Outcome:
+    code: int
+    out: str
+    dir: Path
+
+    def rows(self) -> list[dict[str, Any]]:
+        path = self.dir / "lifecycle.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def row(self, event: str) -> dict[str, Any]:
+        return next(r for r in self.rows() if r["event"] == event)
+
+    def events(self) -> list[str]:
+        return [r["event"] for r in self.rows()]
+
+
+@pytest.fixture
+def buyer() -> Keypair:
+    return Keypair.random()
+
+
+def run(world: FakeWorld, buyer: Keypair, directory: Path, *flags: str, agents: tuple[str, ...] = (AGENT,)) -> Outcome:
+    clock = [0.0]
+
+    def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    stream = io.StringIO()
+    argv = [
+        "--api",
+        API,
+        *[arg for agent in agents for arg in ("--agent", agent)],
+        "--buyer-secret-env",
+        "BUYER_1_SECRET",
+        "--evidence-dir",
+        str(directory),
+        "--intent",
+        "build me a landing page and review it",
+        "--until",
+        "decompose",
+        *flags,
+    ]
+    code = main(
+        argv,
+        transport=world.transport(),
+        environ={"BUYER_1_SECRET": buyer.secret},
+        stream=stream,
+        sleep=sleep,
+        clock=lambda: clock[0],
+        budgets=BUDGETS,
+    )
+    return Outcome(code, stream.getvalue(), directory)
+
+
+def assert_nothing_signed(world: FakeWorld) -> None:
+    for path in NOTHING_SIGNED:
+        assert world.call_log(path) == [], path
+
+
+# ── the happy path ──────────────────────────────────────────────────────────
+def test_a_plan_whose_every_step_carries_its_record_passes_and_is_evidenced(buyer: Keypair, tmp_path: Path) -> None:
+    world = FakeWorld(buyer=buyer.public_key)
+
+    result = run(world, buyer, tmp_path, "--expect-selection", "--expect-external-chosen", "1")
+
+    assert result.code == EXIT_OK, result.out
+    row = result.row("selection")
+    assert row["stage"] == "decompose"
+    assert row["detail"]["external_chosen"] == 1
+    steps = row["detail"]["steps"]
+    assert [(s["step_index"], s["agent_id"], s["executor"]) for s in steps] == [
+        (0, AGENT, "external"),
+        (1, SEEDED, "built_in"),
+    ]
+    assert all(s["role"] and s["reason"] and s["candidates"] == 2 for s in steps)
+    assert world.call_log("/api/plans/pln_0a1b2c3d/selection")
+    # the stored plan state is the one every later stage reads, untouched
+    assert set(result.row("plan")["detail"]["plan"]["steps"][0]) == {"agent_id", "agent_name", "est_price_usdc"}
+
+
+def test_two_outside_agents_satisfy_expect_external_chosen_2(buyer: Keypair, tmp_path: Path) -> None:
+    world = FakeWorld(buyer=buyer.public_key, second_agent=True)
+
+    result = run(world, buyer, tmp_path, "--expect-external-chosen", "2", agents=(AGENT, AGENT_2))
+
+    assert result.code == EXIT_OK, result.out
+    assert result.row("selection")["detail"]["external_chosen"] == 2
+
+
+def test_without_the_flags_a_plan_with_no_record_runs_as_before(buyer: Keypair, tmp_path: Path) -> None:
+    world = FakeWorld(buyer=buyer.public_key, selection_mode="absent")
+
+    result = run(world, buyer, tmp_path)
+
+    assert result.code == EXIT_OK, result.out
+    assert "selection" not in result.events()
+    assert world.call_log("/api/plans/pln_0a1b2c3d/selection") == []
+
+
+# ── refusals: exit 10, nothing signed ───────────────────────────────────────
+@pytest.mark.parametrize(
+    ("mode", "flags", "said"),
+    [
+        ("absent", ("--expect-selection",), "step 0 (ext_agent): no selection record"),
+        ("mismatch", ("--expect-selection",), f"step 0 ({AGENT}): the record chose agt_runner_up"),
+        ("unstored", ("--expect-selection",), "holds 1 step(s), the plan 2"),
+        ("unrouted", ("--expect-selection",), "answered 404 plan_selection_not_found"),
+        ("recorded", ("--expect-external-chosen", "2"), "1 step(s) chosen from outside agents, not the 2"),
+    ],
+    ids=["no-record", "chosen-mismatch", "fewer-stored", "route-404", "too-few-external"],
+)
+def test_a_record_that_does_not_hold_stops_with_exit_10_and_signs_nothing(
+    buyer: Keypair, tmp_path: Path, mode: str, flags: tuple[str, ...], said: str
+) -> None:
+    world = FakeWorld(buyer=buyer.public_key, selection_mode=mode)
+
+    result = run(world, buyer, tmp_path, *flags)
+
+    assert result.code == EXIT_SELECTION_MISSING, result.out
+    assert said in result.out and "nothing was signed" in result.out
+    assert said in result.row("selection_missing")["summary"]
+    assert "plan" not in result.events() and "balances_before" not in result.events()
+    assert_nothing_signed(world)
+
+
+@pytest.mark.parametrize("value", ["-1", "two"])
+def test_expect_external_chosen_takes_a_whole_number_of_steps(buyer: Keypair, tmp_path: Path, value: str) -> None:
+    with pytest.raises(SystemExit) as exc:
+        run(FakeWorld(buyer=buyer.public_key), buyer, tmp_path, "--expect-external-chosen", value)
+    assert exc.value.code == 2
+
+
+def test_the_dry_run_names_the_selection_check(buyer: Keypair, tmp_path: Path) -> None:
+    world = FakeWorld(buyer=buyer.public_key)
+
+    result = run(world, buyer, tmp_path, "--expect-selection", "--dry-run")
+
+    assert result.code == EXIT_OK, result.out
+    assert "GET /api/plans/{plan_id}/selection" in result.out and f"exit {EXIT_SELECTION_MISSING}" in result.out
+    assert_nothing_signed(world)
