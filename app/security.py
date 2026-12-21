@@ -168,6 +168,8 @@ def _configured_secrets() -> tuple[str, ...]:
     masked because a password cannot be cut out of an arbitrary DSN safely.
     `stellar_signing_key` may be a 12/24-word mnemonic, which no token shape
     recognises — only the exact-value pass can catch it.
+    `channel_account_secrets` is a comma-joined list: masked whole, and each
+    entry on its own, since a channel's secret is logged without its neighbours.
     """
     values = (
         settings.openai_api_key,
@@ -175,6 +177,8 @@ def _configured_secrets() -> tuple[str, ...]:
         settings.database_url,
         settings.orizon_dispatch_signing_key,
         settings.stellar_signing_key,
+        settings.channel_account_secrets,
+        *settings.channel_secret_list(),
         settings.pdax_password,
         settings.pdax_otp_secret,
         settings.pdax_webhook_secret,
