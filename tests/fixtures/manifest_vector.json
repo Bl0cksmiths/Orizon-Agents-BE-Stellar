@@ -1,0 +1,27 @@
+{
+  "about": "S2-23 manifest test vector. The signer is a throwaway key from the raw ed25519 seed bytes 0x00..0x1f; it holds nothing on any network. Any implementation must reproduce `canonical_utf8` from `document`, then `sha256`, `message` and both signatures.",
+  "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "document": {
+    "schema": "orizon-agent-manifest/v1",
+    "agent_id": "op_vector_agent",
+    "network": "testnet",
+    "issued_at": 1766400000,
+    "expires_at": 1774176000,
+    "roles": [
+      {
+        "use_when": "short copy in English or Tagalog: salamat po, señor",
+        "role": "copy",
+        "does": "writes short marketing copy — headlines, taglines, product blurbs",
+        "reads": "the request, brand_brief's brand and keywords, research findings",
+        "hands_on": "copy that design, the build roles and translate can use"
+      }
+    ],
+    "signer": "GAB2CB576PHBBPQ5ODORRZ2LYCMWPZGWGCN2KDK7DXOIMZASKUY3QZ6Q",
+    "signature": "GDSdbh6jMiQsl11WTi/F29KktgzSv2pMJY2ZEBGNuK8oxBQstmRlxmQjaMdhbX/El9PEzm/YjpQxBsO1+Am3Dg=="
+  },
+  "canonical_utf8": "{\"agent_id\":\"op_vector_agent\",\"expires_at\":1774176000,\"issued_at\":1766400000,\"network\":\"testnet\",\"roles\":[{\"does\":\"writes short marketing copy — headlines, taglines, product blurbs\",\"hands_on\":\"copy that design, the build roles and translate can use\",\"reads\":\"the request, brand_brief's brand and keywords, research findings\",\"role\":\"copy\",\"use_when\":\"short copy in English or Tagalog: salamat po, señor\"}],\"schema\":\"orizon-agent-manifest/v1\"}",
+  "sha256": "376820641d93e162f947df66dc223f283721eb143d725f065aed6a4c8e942be5",
+  "message": "orizon-manifest:v1:op_vector_agent:376820641d93e162f947df66dc223f283721eb143d725f065aed6a4c8e942be5",
+  "signature_raw": "QC3J1aWrTBUnWXPgkuT0sWKo9PI5HJOAk1yma3PTtvZ3d28TWUMnRSoHraYy1jpJoArDAnLyNbDF4CsSiQa5CQ==",
+  "signature_sep53": "GDSdbh6jMiQsl11WTi/F29KktgzSv2pMJY2ZEBGNuK8oxBQstmRlxmQjaMdhbX/El9PEzm/YjpQxBsO1+Am3Dg=="
+}
