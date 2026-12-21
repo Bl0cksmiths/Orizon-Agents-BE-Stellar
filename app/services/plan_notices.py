@@ -87,6 +87,20 @@ _NOT_ADMITTED_REASON = (
 )
 
 
+# The selection score's verdict on an outside agent whose reputation read
+# failed (OD-B5, W2-D1). The read served the prior, which clears the floor, so
+# the floor's numbers would claim a pass the plan did not act on: no number
+# is stamped, and the sentence says which reading the verdict stood on.
+_REPUTATION_CACHED_REASON = (
+    "its reputation could not be read just now, and its last reading (under a day old) was below the routing "
+    "floor, so it was held out of this plan rather than routed on an estimate"
+)
+_REPUTATION_MISSING_REASON = (
+    "its reputation could not be read just now and no recent reading was on hand, so it was held out of this "
+    "plan rather than routed on an estimate"
+)
+
+
 _PROVIDER_REASON = (
     "it runs on Claude only, and the platform's AI work is not running on Claude right now (so the planner "
     "passed it over)"
@@ -281,6 +295,28 @@ def not_admitted_exclusion(agent: Agent, state: str) -> PlanFloorNotice:
         agent_name=agent.name,
         reason=_NOT_ADMITTED_REASON.format(state=state),
         reason_code="not_admitted",
+        lower_bound_bps=None,
+        floor_bps=settings.reputation_floor_bps,
+    )
+
+
+def reputation_unavailable_exclusion(agent: Agent, *, last_reading_below_floor: bool) -> PlanFloorNotice:
+    """An outside agent held out while its reputation read failed (S2-24, W2-D1).
+
+    The selection score judges a failed read on the agent's last verdict from
+    a real read (under a day old) and, with none, holds an outside agent out
+    rather than score it on the prior (OD-B5). The floor, judging the prior,
+    would have passed it — so `lower_bound_bps`, `count` and the dispute rate
+    stay None: the only numbers on hand are the prior's, and printing them
+    beside this notice would state a pass that did not decide anything.
+    `last_reading_below_floor` picks the sentence.
+    """
+    return PlanFloorNotice(
+        kind="excluded",
+        agent_id=agent.id,
+        agent_name=agent.name,
+        reason=_REPUTATION_CACHED_REASON if last_reading_below_floor else _REPUTATION_MISSING_REASON,
+        reason_code="reputation_unavailable",
         lower_bound_bps=None,
         floor_bps=settings.reputation_floor_bps,
     )
