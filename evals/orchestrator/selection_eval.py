@@ -43,18 +43,23 @@ plus its own ceiling would pass the cap (`runner._Meter`).
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, get_args
 
-from app.agents.orchestrator import planner_system, planner_user
+from app.agents.orchestrator import draft_plan, planner_system, planner_user
 from app.agents.roles import BUILT_IN_ROLE, ROLES
-from app.llm import spend
-from app.llm.tiers import Tier
+from app.llm import claude, spend
+from app.llm.errors import LLMInvalidOutput, LLMRefused, LLMRequestError, LLMTruncated, LLMUnavailable
+from app.llm.errors import SpendCapReached as AppSpendCapReached
+from app.llm.tiers import Tier, planner_model
 from app.services import manifest_store, orchestrator_svc
 from app.services.selection import Candidate
 
 from . import cost
+from .app_pipeline import RecordingClaude, _CaseLog, _current
 from .contract import PipelineUnavailable, SpendCapReached, StageCall
 from .metrics import Rate
 from .runner import RunRefused, _Meter
@@ -399,6 +404,121 @@ PIPELINES: dict[str, type[OraclePipeline] | type[FirstListedPipeline]] = {
     "oracle": OraclePipeline,
     "null": FirstListedPipeline,
 }
+
+
+# ── the planner itself: S2-23's prompt through `draft_plan` ────────────────
+
+_ROLE_HEADING = re.compile(r"ROLE ([a-z_]+):")
+# A block entry up to its score; the name is one quoted field (`_prompt_name`).
+_SCORED_ENTRY = re.compile(r'- id=(\S+) name="[^"]*" by=(?:platform|operator) price=\S+ score=(\d+|new) ')
+_REQUEST_TIER = re.compile(r"overall complexity is (low|moderate|complex)")
+
+
+def best_scored_plan(system: str, user: str) -> dict[str, Any]:
+    """The fake planner's answer: in every role AVAILABLE_AGENTS lists, its best-scored agent.
+
+    Read off the rendered prompt, as the model reads it. Ties go to the first
+    id in canonical order and `score=new` ranks below any score, so the answer
+    never depends on the listing order. Blind to cards, so it takes a fit
+    case's higher-scored distractor: the fit rate must show it.
+    """
+    best: dict[str, tuple[tuple[int, str, str], str]] = {}
+    role: str | None = None
+    for line in system.splitlines():
+        heading = _ROLE_HEADING.fullmatch(line)
+        if heading is not None:
+            role = heading.group(1)
+            continue
+        entry = _SCORED_ENTRY.match(line)
+        if role is None or entry is None:
+            continue
+        agent_id, score = entry.groups()
+        rank = (-int(score) if score != "new" else 1, agent_id.casefold(), agent_id)
+        if role not in best or rank < best[role][0]:
+            best[role] = (rank, agent_id)
+    found = _REQUEST_TIER.search(user)
+    tier = found.group(1) if found else "complex"
+    return {
+        "steps": [
+            {
+                "role": role,
+                "agent_id": agent_id,
+                "rationale": "does this role's part of the request",
+                "reason": "the best-scored agent listed for this role",
+                "est_eta_seconds": 1.0,
+                "tier": tier,
+            }
+            for role, (_, agent_id) in best.items()
+        ]
+    }
+
+
+def _fake_planner() -> claude.ClaudeTransport:
+    """FakeClaude answering every planner call with `best_scored_plan`, billing nothing."""
+    from app.llm import testing
+
+    def answer(request: claude.ClaudeRequest) -> claude.Completion:
+        return claude.Completion(
+            text=json.dumps(best_scored_plan(request.system, request.user)),
+            stop_reason="end_turn",
+            model=request.model,
+            attempts=(claude.Attempt(request.model, spend.Usage()),),
+        )
+
+    return testing.FakeClaude().respond_with(answer, purpose="planner")
+
+
+class PlannerPipeline:
+    """S2-23's planner on one fixture: the block and cards as production renders them, through `draft_plan`.
+
+    The system prompt is `render_role_block` over the fixture's shortlists in
+    the case's listing order, and the user turn carries the fixture's
+    operator cards (`render_operator_cards`) above the fenced request, so the
+    model sees exactly what decompose would show it. Fake unless `live`:
+    FakeClaude answering with `best_scored_plan`, which exercises the real
+    prompt, the planner's structured output and its schema, and no model.
+    Live, the app's own transport, with this process's own in-memory spend
+    ledger, so a run neither reads nor spends production's daily budget record.
+    """
+
+    name = "app"
+
+    def __init__(self, *, live: bool) -> None:
+        self.live = live
+        if live:
+            spend.set_ledger(spend.SpendLedger(spend.InMemorySpendStore()))
+            inner = claude.get_transport()
+            self.label = f"{planner_model()} through draft_plan"
+        else:
+            inner = _fake_planner()
+            self.label = "fake: draft_plan answered by FakeClaude with the best-scored agent per role (no model called)"
+        claude.set_transport(RecordingClaude(inner))
+
+    async def plan(self, case: SelCase, fixture: Fixture, *, intent: str, order: Order) -> PlanAnswer:
+        log = _CaseLog()
+        token = _current.set(log)
+        try:
+            result = await draft_plan(
+                intent,
+                tier=tier_of(case),
+                agents_block=agents_block(fixture, order),
+                operator_cards=operator_cards(fixture, order),
+            )
+        except AppSpendCapReached as e:
+            raise SpendCapReached(str(e)) from e
+        except LLMRefused as e:
+            return PlanAnswer(raw=None, calls=tuple(log.calls), refused=e.category or "refused")
+        except LLMTruncated:
+            return PlanAnswer(raw=None, calls=tuple(log.calls), truncated=True)
+        except LLMInvalidOutput as e:
+            raise PipelineUnavailable("invalid_output", str(e), log.calls) from e
+        except LLMRequestError as e:
+            raise PipelineUnavailable("request_error", f"{type(e).__name__}: {e}", log.calls) from e
+        except LLMUnavailable as e:
+            raise PipelineUnavailable("model_unavailable", f"{type(e).__name__}: {e}", log.calls) from e
+        finally:
+            _current.reset(token)
+        return PlanAnswer(raw=result.value.model_dump(mode="json"), calls=tuple(log.calls))
 
 
 # ── the calls and what they may cost ───────────────────────────────────────
