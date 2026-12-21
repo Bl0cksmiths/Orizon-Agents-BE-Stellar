@@ -220,17 +220,24 @@ def _default_planner() -> tuple[PlanFn, str, frozenset[str]]:
     """The planner lane's raw planner and the AVAILABLE_AGENTS block decompose
     would show it for the seeded catalog (no reputation history: the prior),
     held to the same routing policy (`orchestrator_svc.plannable`): an agent
-    whose worker only simulates is not offered here either."""
+    whose worker only simulates is not offered here either.
+
+    The block is the role block (S2-23): selection's role shortlists for that
+    catalog, rendered by `orchestrator_svc.render_role_block`, and the offered
+    set is every agent it lists."""
     try:
         draft_plan = importlib.import_module("app.agents.orchestrator").draft_plan
         svc = importlib.import_module("app.services.orchestrator_svc")
-        render_agents_block = svc.render_agents_block
+        selection = importlib.import_module("app.services.selection")
+        render_role_block = svc.render_role_block
         plannable = svc.plannable
     except AttributeError as e:  # the planner lane's raw planner is not on this branch yet
         raise ImportError(str(e)) from e
     # The Claude planner's view: it only runs where the workers run on Claude.
     agents = [a for a in seeded_agents() if plannable(a, on_claude=True)]
-    return draft_plan, render_agents_block(agents, {}), frozenset(a.id for a in agents)
+    lists = selection.shortlists(agents, {})
+    block = render_role_block(lists, {a.id: a for a in agents})
+    return draft_plan, block, frozenset(_OFFERED.findall(block))
 
 
 def _merge_recheck_scores(scores: dict[str, float], check: prompt_improver.SpecCheck) -> None:
