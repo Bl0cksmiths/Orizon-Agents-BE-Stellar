@@ -477,16 +477,17 @@ class PlannerPipeline:
     model sees exactly what decompose would show it. Fake unless `live`:
     FakeClaude answering with `best_scored_plan`, which exercises the real
     prompt, the planner's structured output and its schema, and no model.
-    Live, the app's own transport, with this process's own in-memory spend
-    ledger, so a run neither reads nor spends production's daily budget record.
+    Live, the app's own transport. Either way the process gets its own
+    in-memory spend ledger, so a run neither reads nor writes production's
+    daily budget record, whatever DATABASE_URL the environment holds.
     """
 
     name = "app"
 
     def __init__(self, *, live: bool) -> None:
         self.live = live
+        spend.set_ledger(spend.SpendLedger(spend.InMemorySpendStore()))
         if live:
-            spend.set_ledger(spend.SpendLedger(spend.InMemorySpendStore()))
             inner = claude.get_transport()
             self.label = f"{planner_model()} through draft_plan"
         else:
