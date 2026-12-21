@@ -62,6 +62,20 @@ def test_a_card_renders_in_its_pinned_shape() -> None:
     )
 
 
+@pytest.mark.parametrize("agent_id", sorted(ROLE_CARDS))
+def test_a_card_reads_only_from_roles_that_run_before_it(agent_id: str) -> None:
+    # Every plan runs in one role order (`orchestrator_svc._FLOW`), so a card
+    # promising to read a role that always runs after it would promise an
+    # input no plan can deliver.
+    from app.agents.roles import BUILT_IN_ROLE
+    from app.services.orchestrator_svc import _FLOW
+
+    own = _FLOW.index(BUILT_IN_ROLE[agent_id])
+    named = set(re.findall(r"[a-z_]+", ROLE_CARDS[agent_id].reads)) & set(ROLES)
+
+    assert all(_FLOW.index(role) < own for role in named), named
+
+
 def test_the_review_card_stays_true_to_its_worker() -> None:
     assert ROLE_CARDS["agt_12r0"].render() == (
         "does: reviews and fixes a code.gen build: accessibility, polish, edge cases; "
