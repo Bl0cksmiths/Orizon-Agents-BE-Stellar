@@ -13,6 +13,7 @@ signed by the agent's owner now.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -267,3 +268,33 @@ def test_outside_a_running_loop_the_read_never_loads(monkeypatch: pytest.MonkeyP
 
     assert declared_roles(AGENT, OWNER, now=NOW) == ()
     assert manifest_store._mirror_tasks == set()
+
+
+# ── boot and shutdown ──────────────────────────────────────────
+
+
+def test_boot_loads_the_mirror_and_shutdown_closes_the_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    stored = InMemoryManifestStore()
+    asyncio.run(stored.put(_manifest()))
+    closed: list[bool] = []
+
+    async def close() -> None:
+        closed.append(True)
+
+    monkeypatch.setattr(stored, "close", close)
+    monkeypatch.setattr(manifest_store, "_store", stored)
+
+    with TestClient(app):
+        for _ in range(100):
+            if manifest_store._mirror_loaded:
+                break
+            time.sleep(0.01)
+        assert manifest_store._mirror_loaded is True
+        assert [r.role for r in declared_roles(AGENT, OWNER, now=NOW)] == ["copy"]
+
+    assert closed == [True]
+    assert manifest_store._store is None
