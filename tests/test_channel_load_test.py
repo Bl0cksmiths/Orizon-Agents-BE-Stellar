@@ -64,6 +64,17 @@ class _StellarCli:
         return subprocess.CompletedProcess(argv, 0, stdout=self.identities[name].secret + "\n", stderr="")
 
 
+@pytest.fixture(autouse=True)
+def _no_ledger(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The report's read-back never reaches a network here; a test that wants
+    it answered fakes `get_transaction` itself."""
+
+    def offline(tx_hash: str) -> sc.LedgerTransaction:
+        raise ConnectionError("no network in tests")
+
+    monkeypatch.setattr(sc, "get_transaction", offline)
+
+
 @pytest.fixture
 def cli(monkeypatch: pytest.MonkeyPatch) -> _StellarCli:
     fake = _StellarCli(
@@ -223,6 +234,68 @@ def test_stage_a_sends_n_transfers_from_the_platform_to_the_sink(monkeypatch, cl
     assert report["platform"] == platform
     assert len(report["transactions"]) == 24
     assert not any(secret in out + err for secret in _secrets(cli))
+
+
+def _fee_bumped(channel: Keypair, sequence: int, fee_source: str) -> tuple[str, str]:
+    """A channel's transfer inside a fee bump: (outer hash, envelope XDR)."""
+    from stellar_sdk import Account, TransactionBuilder
+
+    inner = (
+        TransactionBuilder(Account(channel.public_key, sequence - 1), Network.TESTNET_NETWORK_PASSPHRASE, 100)
+        .append_invoke_contract_function_op(NATIVE_SAC, "transfer", [scval.to_int128(1)], source=fee_source)
+        .set_timeout(30)
+        .build()
+    )
+    bumped = TransactionBuilder.build_fee_bump_transaction(fee_source, 100, inner, Network.TESTNET_NETWORK_PASSPHRASE)
+    return bumped.hash_hex(), bumped.to_xdr()
+
+
+def test_each_transaction_reports_its_channel_and_inner_sequence(monkeypatch, cli, no_signing_key, capsys) -> None:
+    """Read back from the ledger after the run (one getTransaction per hash),
+    so the report shows which channel carried each transfer."""
+    platform = cli.identities["settler"].public_key
+    sent = [_fee_bumped(cli.identities[f"chan-{n % 4 + 1}"], 500 + n, platform) for n in range(4)]
+    answers = {h: {"hash": h, "status": "SUCCESS", "ledger": 77, "result": None} for h, _ in sent}
+    monkeypatch.setattr(sc, "invoke_with_server_key_async", _Submit(list(answers.values())))
+    envelopes = dict(sent)
+
+    def on_ledger(tx_hash: str) -> sc.LedgerTransaction:
+        return sc.LedgerTransaction(
+            tx_hash=tx_hash,
+            status="SUCCESS",
+            latest_ledger=78,
+            latest_ledger_close_time=0,
+            oldest_ledger=1,
+            oldest_ledger_close_time=0,
+            ledger=77,
+            envelope_xdr=envelopes[tx_hash],
+        )
+
+    monkeypatch.setattr(sc, "get_transaction", on_ledger)
+
+    code = load.main(["--stage", "a", "--n", "4", *POOL_KEYS, "--send", "--json"])
+
+    report = json.loads(capsys.readouterr().out)
+    assert code == 0
+    rows = sorted(report["transactions"], key=lambda row: row["inner_seq"])
+    assert [(row["channel"], row["inner_seq"], row["ledger"]) for row in rows] == [
+        (cli.identities[f"chan-{n % 4 + 1}"].public_key, 500 + n, 77) for n in range(4)
+    ]
+
+
+def test_a_transaction_the_ledger_cannot_describe_keeps_its_row(monkeypatch, cli, no_signing_key, capsys) -> None:
+    monkeypatch.setattr(sc, "invoke_with_server_key_async", _Submit([_ok(1)]))
+
+    def unreachable(tx_hash: str) -> sc.LedgerTransaction:
+        raise ConnectionError("rpc down")
+
+    monkeypatch.setattr(sc, "get_transaction", unreachable)
+
+    code = load.main(["--stage", "a", "--n", "1", *POOL_KEYS, "--send"])
+
+    [row] = json.loads(capsys.readouterr().out)["transactions"]
+    assert code == 0
+    assert (row["status"], row["channel"], row["inner_seq"]) == ("SUCCESS", None, None)
 
 
 def test_the_report_counts_bad_seq_reaching_a_caller_resyncs_and_switches(
