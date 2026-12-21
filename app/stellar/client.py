@@ -702,6 +702,24 @@ def _send_refusal(message: str, status: Any) -> RuntimeError:
     return NotSubmittedError(message) if status in _SEND_REFUSED else RuntimeError(message)
 
 
+def _prepare_or_contract_error(server: SorobanServer, tx: Any) -> Any:
+    """Simulate and prepare `tx` for sending: its resources, fee and auth.
+
+    Nothing is sent, so every failure is a `NotSubmittedError`, and a contract
+    that rejected the call is a `ContractError` carrying the contract's own
+    error code. Shared by every backend-signed submit path.
+    """
+    with _before_send("prepare"):
+        try:
+            return server.prepare_transaction(tx)
+        except PrepareTransactionException as e:
+            detail = e.simulate_transaction_response.error
+            code = _contract_error_code(detail)
+            if code is not None:
+                raise ContractError(f"prepare failed: {detail}", code) from e
+            raise NotSubmittedError(f"prepare failed: {detail}") from e
+
+
 def _send_server_signed(
     contract_id: str,
     function_name: str,
@@ -737,15 +755,7 @@ def _send_server_signed(
                 .build()
             )
         span["stage"] = "prepare"
-        with _before_send("prepare"):
-            try:
-                tx = server.prepare_transaction(tx)
-            except PrepareTransactionException as e:
-                detail = e.simulate_transaction_response.error
-                code = _contract_error_code(detail)
-                if code is not None:
-                    raise ContractError(f"prepare failed: {detail}", code) from e
-                raise NotSubmittedError(f"prepare failed: {detail}") from e
+        tx = _prepare_or_contract_error(server, tx)
         span["stage"] = "sign"
         with _before_send("sign"):
             tx.sign(kp)
