@@ -724,9 +724,19 @@ def _send_server_signed(
     contract_id: str,
     function_name: str,
     args: list[Any],
+    *,
+    op_signer: Keypair | None = None,
 ) -> str:
-    """Build, prepare, sign (backend key) and send; returns the pending tx hash."""
+    """Build, prepare, sign (backend key) and send; returns the pending tx hash.
+
+    `op_signer`, when given and not the backend key itself, is the invoke
+    operation's source and signs the envelope too, so a contract's
+    `require_auth` on that key is met by source-account credentials (S2-30's
+    arbiter). The backend key stays the transaction's source and fee payer.
+    """
     kp = _signer_keypair()
+    if op_signer is not None and op_signer.public_key == kp.public_key:
+        op_signer = None  # one signature per key: a second is refused
     server = _server(submit=True)
     label = f"{_contract_label(contract_id)}.{function_name}"
 
@@ -750,6 +760,7 @@ def _send_server_signed(
                     contract_id=contract_id,
                     function_name=function_name,
                     parameters=args,
+                    source=op_signer.public_key if op_signer is not None else None,
                 )
                 .set_timeout(30)
                 .build()
@@ -759,6 +770,8 @@ def _send_server_signed(
         span["stage"] = "sign"
         with _before_send("sign"):
             tx.sign(kp)
+            if op_signer is not None:
+                tx.sign(op_signer)
             # Known from here on, and carried on every failure after the send
             # (`InFlightError`), so a transaction that may still land never
             # leaves this function without the hash that identifies it.
