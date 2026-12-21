@@ -262,16 +262,19 @@ def fresh_selection():
 
 @pytest.fixture(autouse=True)
 def fresh_selection_records():
-    """Every test starts with no queued selection record, no writer and no store (S2-24).
+    """Every test starts with no queued selection record, no writer, no store and no cached read (S2-24).
 
-    The queue and the in-memory store live for the process, so one test's
-    plans would otherwise be the next test's operator counts.
+    The queue, the in-memory store and the two routes' caches live for the
+    process, so one test's plans would otherwise be the next test's answers.
     """
+    from app.routers import selection as selection_routes
     from app.services import selection_store
 
     selection_store.reset()
+    selection_routes.clear_caches()
     yield
     selection_store.reset()
+    selection_routes.clear_caches()
 
 
 @pytest.fixture
