@@ -96,6 +96,21 @@ def no_live_rpc(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def fresh_channel_pool():
+    """Every test starts with no channel pool (S2-22).
+
+    The pool is module state built from the settings on first use, so without
+    this one test's channels, leases and quarantines would carry into the next,
+    and a pool built while a test had channel secrets set would outlive them.
+    """
+    from app.stellar import channels
+
+    channels._reset_for_tests()
+    yield
+    channels._reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
 def fresh_platform_verdicts():
     """Every test starts with no built-in agent verdicts (ADR 0016).
 
