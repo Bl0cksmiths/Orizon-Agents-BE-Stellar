@@ -31,6 +31,12 @@ names v2, the escrow that settles (v1's `charge` never could, D-039). So each
 network says which book key stands for a contract where the two differ, and a
 testnet env still naming v1 is drift rather than agreement.
 
+Each network is held to its own set of contracts. Testnet also carries escrow
+v3, one instance per asset, and the SAC of the USDC the second one holds; the
+app reads those from ESCROW_V3_CONTRACT, ESCROW_V3_USDC_CONTRACT and
+STELLAR_USDC_SAC (CANON names the v3 settings without the STELLAR_ prefix).
+Mainnet has none of them, and `render.yaml` is its v1 blueprint.
+
 Exit codes: 0 everything agrees, 1 drift found, 2 the check could not run (a
 source was missing or could not be attributed to a network). 2 is a FAILURE, not
 a skip: a check that quietly stops checking when its input disappears is the
@@ -53,9 +59,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-# The five contracts the backend addresses by id. These names are the canonical
-# map's JSON keys; the env-style sources spell them STELLAR_<NAME>.
-CONTRACTS: tuple[str, ...] = (
+# The five contracts the backend addresses by id on every network. These names
+# are the canonical map's JSON keys; the env-style sources spell them
+# STELLAR_<NAME>.
+BASE: tuple[str, ...] = (
     "agent_registry",
     "reputation_ledger",
     "payment_escrow",
@@ -63,8 +70,15 @@ CONTRACTS: tuple[str, ...] = (
     "asset_sac",
 )
 
+# Escrow v3 (S2-21), one instance per asset, and the SAC of the USDC the second
+# one holds. Testnet only.
+V3: tuple[str, ...] = ("payment_escrow_v3_xlm", "payment_escrow_v3_usdc", "usdc_sac")
+
 # Every network the project has deployed to. Both are checked on every run.
 NETWORKS: tuple[str, ...] = ("testnet", "mainnet")
+
+# Which contracts each network must name in every source describing it.
+CONTRACTS_BY_NETWORK: Mapping[str, tuple[str, ...]] = {"testnet": BASE + V3, "mainnet": BASE}
 
 # `public` is what stellar-sdk calls the network this repo calls `mainnet`
 # (see app/stellar/client.py). They name one chain, so they fold together here
@@ -99,9 +113,17 @@ CONTRACTS_REPO_URL = "https://github.com/Bl0cksmiths/Orizon-Agents-Smart-Contrac
 # network -> contract name -> contract id.
 NetworkMap = dict[str, dict[str, str]]
 
-_ENV_KEYS: Mapping[str, str] = {f"STELLAR_{name.upper()}": name for name in CONTRACTS}
+# Contract name -> the env variable the app reads it from. The v3 settings are
+# named without the STELLAR_ prefix (CANON §5).
+ENV_KEY: Mapping[str, str] = {
+    **{name: f"STELLAR_{name.upper()}" for name in BASE},
+    "payment_escrow_v3_xlm": "ESCROW_V3_CONTRACT",
+    "payment_escrow_v3_usdc": "ESCROW_V3_USDC_CONTRACT",
+    "usdc_sac": "STELLAR_USDC_SAC",
+}
+_ENV_TO_CONTRACT: Mapping[str, str] = {env: name for name, env in ENV_KEY.items()}
 _NETWORK_KEY = "STELLAR_NETWORK"
-_RELEVANT: frozenset[str] = frozenset({*_ENV_KEYS, _NETWORK_KEY})
+_RELEVANT: frozenset[str] = frozenset({*_ENV_TO_CONTRACT, _NETWORK_KEY})
 
 # A KEY=value assignment, anchored so prose that merely mentions a variable name
 # ("set STELLAR_SIGNING_KEY via host secrets") is not mistaken for one.
@@ -169,8 +191,10 @@ class Report:
         return not self.drifts and not self.unverified
 
     def lines(self) -> list[str]:
-        out = ["", f"Contract address drift — {len(CONTRACTS)} contract ids across {len(NETWORKS)} networks", ""]
+        counts = " and ".join(f"{len(CONTRACTS_BY_NETWORK[network])} {network}" for network in NETWORKS)
+        out = ["", f"Contract address drift — {counts} contract ids", ""]
         for network in NETWORKS:
+            total = len(CONTRACTS_BY_NETWORK[network])
             gap = next((u for u in self.unverified if u.network == network), None)
             if gap is not None:
                 named = ", ".join(gap.sources) if gap.sources else "no source at all"
@@ -179,9 +203,9 @@ class Report:
             compared = ", ".join(self.checked[network])
             bad = [d for d in self.drifts if d.network == network]
             if not bad:
-                out.append(f"  [OK]   {network}: all {len(CONTRACTS)} contract ids agree across {compared}")
+                out.append(f"  [OK]   {network}: all {total} contract ids agree across {compared}")
                 continue
-            out.append(f"  [FAIL] {network}: {len(bad)} of {len(CONTRACTS)} contract ids disagree across {compared}")
+            out.append(f"  [FAIL] {network}: {len(bad)} of {total} contract ids disagree across {compared}")
             out.extend(f"           {d.describe()}" for d in bad)
         verdict = "PASS — every source names the same contracts" if self.ok else "FAIL — see the disagreements above"
         out.extend(["", f"  VERDICT: {verdict}", ""])
@@ -220,7 +244,7 @@ def _attribute(source: str, blocks: Sequence[Mapping[str, str]]) -> NetworkMap:
     """
     out: NetworkMap = {}
     for block in blocks:
-        ids = {_ENV_KEYS[key]: value for key, value in block.items() if key in _ENV_KEYS}
+        ids = {_ENV_TO_CONTRACT[key]: value for key, value in block.items() if key in _ENV_TO_CONTRACT}
         if not ids:
             continue
         declared = block.get(_NETWORK_KEY)
@@ -287,7 +311,7 @@ def parse_canonical(text: str, source: str) -> NetworkMap:
     if not isinstance(declared, str) or not declared:
         raise DriftCheckError(f'{source} has no "network" key, so its ids cannot be attributed to a network')
     network = _normalize_network(source, declared)
-    keys = {name: CANONICAL_KEY.get(network, {}).get(name, name) for name in CONTRACTS}
+    keys = {name: CANONICAL_KEY.get(network, {}).get(name, name) for name in CONTRACTS_BY_NETWORK[network]}
     # Absent contracts are left out rather than defaulted: compare() reports the
     # gap as drift, which is what an id disappearing from the deploy record is.
     ids = {name: str(data[key]) for name, key in keys.items() if key in data}
@@ -309,7 +333,7 @@ def compare(sources: Mapping[str, NetworkMap]) -> Report:
             unverified.append(Unverified(network, claiming))
             continue
         checked[network] = claiming
-        for contract in CONTRACTS:
+        for contract in CONTRACTS_BY_NETWORK[network]:
             values = {name: sources[name][network].get(contract, MISSING) for name in claiming}
             distinct = set(values.values())
             # MISSING is drift even when every source agrees on it: a contract no
