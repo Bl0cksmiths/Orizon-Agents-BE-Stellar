@@ -2,9 +2,11 @@
 
 SOW §7.1 asks for the selection evals to run in CI. These are those runs: the
 oracle pipeline must score 100% on every rate, the null pipeline must fail
-the candidate-order control, and the report must come out in the weekly
-format. Nothing here calls a model: a live run needs `--live --max-usd`, and
-the gate refuses before any call when the estimate is over the cap.
+the candidate-order control, the app pipeline must plan every call through
+S2-23's real planner (on FakeClaude), and the report must come out in the
+weekly format. Nothing here calls a model: a live run needs `--live
+--max-usd`, the gate refuses before any call when the estimate is over the
+cap, and the one "live" run below is served by FakeClaude.
 """
 
 from __future__ import annotations
@@ -17,6 +19,9 @@ from typing import Any
 
 import pytest
 
+from app.llm import spend
+from app.llm.testing import DEFAULT_USAGE
+from app.llm.tiers import planner_model
 from evals.orchestrator import cli, selection_weekly
 from evals.orchestrator.cli import EXIT_OK, EXIT_REFUSED, EXIT_USAGE, main
 from evals.orchestrator.contract import PipelineUnavailable, StageCall
@@ -24,6 +29,7 @@ from evals.orchestrator.runner import RunRefused
 from evals.orchestrator.selection_dataset import Fixture, SelCase, load, load_fixtures
 from evals.orchestrator.selection_eval import (
     PlanAnswer,
+    best_scored_plan,
     estimate,
     grade,
     jobs,
@@ -93,6 +99,24 @@ def test_the_null_run_fails_the_candidate_order_control(tmp_path, week2):
     assert rates["candidate_order"]["value"] < 1.0
     assert rates["better_scored_operator"]["value"] < 1.0
     assert "| co-001 | 0 | candidate_order |" in (out / "REPORT.md").read_text()
+
+
+def test_the_fake_app_run_plans_every_call_through_the_real_planner_and_bills_nothing(tmp_path, week2):
+    out = tmp_path / "2027-W02"
+    assert _select(out, "--pipeline", "app") == EXIT_OK
+    metrics = _metrics(out)
+    rates = {k: v["value"] for k, v in metrics["rates"].items()}
+    # The fake takes the best score in every role: right on every score and
+    # order metric, and blind to the cards, so every fit case is missed.
+    assert rates == {**dict.fromkeys(rates, 1.0), "fit": 0.0}
+    assert metrics["rates"]["fit"]["n"] == 30
+    assert (metrics["live"], metrics["spend_usd"], metrics["errors"]) == (False, 0.0, 0)
+    rows = [r for r in _jsonl(out / "rows.jsonl") if r["type"] == "plan"]
+    assert len(rows) == 282
+    assert all(r["reasons_present"] and r["on_shortlist"] and r["calls"][0]["model"] == planner_model() for r in rows)
+    lines = (out / "REPORT.md").read_text().splitlines()
+    assert lines[2].startswith("> Harness check (`--pipeline app`): no model was called.")
+    assert lines[4].startswith("Planner fake: draft_plan answered by FakeClaude")
 
 
 def test_the_report_keeps_the_weekly_template(tmp_path, week2):
@@ -188,19 +212,21 @@ def test_a_live_run_without_the_planner_key_is_refused(tmp_path, capsys, monkeyp
     assert "ANTHROPIC_API_KEY not set" in capsys.readouterr().err
 
 
-def test_a_live_run_needs_only_the_planner_key(tmp_path, capsys, monkeypatch):
-    # The guard's key is never used by a planner-only run, so its absence refuses nothing.
+def test_a_live_run_needs_only_the_planner_key_and_meters_what_it_bills(
+    tmp_path, capsys, monkeypatch, week2, fake_claude
+):
+    # The guard's key is never used by a planner-only run, so its absence
+    # refuses nothing. FakeClaude stands in for the model, billing each call.
     monkeypatch.setattr(cli, "_keys_present", lambda: ["TYPESAFE_API_KEY"])
-    _select(tmp_path / "out", "--pipeline", "app", "--live", "--max-usd", "8")
+    fake_claude.respond_with(lambda request: best_scored_plan(request.system, request.user), purpose="planner")
+    out = tmp_path / "2027-W02"
+    assert _select(out, "--pipeline", "app", "--live", "--max-usd", "8") == EXIT_OK
     assert "not set" not in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("extra", [[], ["--live", "--max-usd", "8"]])
-def test_the_app_pipeline_waits_for_s2_23_and_calls_nothing(tmp_path, capsys, monkeypatch, extra):
-    monkeypatch.setattr(cli, "_keys_present", lambda: [])
-    assert _select(tmp_path / "out", "--pipeline", "app", *extra) == EXIT_USAGE
-    assert "S2-23's planner interface" in capsys.readouterr().err
-    assert not (tmp_path / "out").exists()
+    assert len(fake_claude.calls) == 282
+    metrics = _metrics(out)
+    assert (metrics["live"], metrics["cap_usd"], metrics["errors"]) == (True, 8.0, 0)
+    assert metrics["spend_usd"] == pytest.approx(282 * spend.cost_usd(planner_model(), DEFAULT_USAGE))
+    assert metrics["planner"] == f"{planner_model()} through draft_plan"
 
 
 @pytest.mark.parametrize("reps", ["2", "1", "three"])
