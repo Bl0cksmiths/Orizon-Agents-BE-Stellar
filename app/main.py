@@ -50,6 +50,7 @@ from .routers import (
     tasks,
     trace,
 )
+from .routers import selection as selection_routes
 from .routers.agents import NEXT_CURSOR_HEADER, REGISTRY_COUNT_HEADER, REGISTRY_SYNCED_HEADER, TOTAL_COUNT_HEADER
 from .routers.health import HealthResponse, health_payload
 from .routers.health import router as health_router
@@ -803,6 +804,7 @@ app.include_router(agents.router, prefix="/api", responses=_ERROR_RESPONSES)
 # shaped so they cannot collide with GET /agents/{agent_id} at any position.
 app.include_router(binding.router, prefix="/api", responses=_ERROR_RESPONSES)
 app.include_router(admission.router, prefix="/api", responses=_ERROR_RESPONSES)
+app.include_router(selection_routes.router, prefix="/api", responses=_ERROR_RESPONSES)
 app.include_router(orchestrator.router, prefix="/api", responses=_ERROR_RESPONSES)
 app.include_router(tasks.router, prefix="/api", responses=_ERROR_RESPONSES)
 # After tasks.router, which owns the other `/tasks/{task_id}/...` reads. Order
