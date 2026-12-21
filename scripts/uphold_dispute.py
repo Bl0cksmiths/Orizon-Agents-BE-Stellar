@@ -82,6 +82,13 @@ wired up yet (`config._money_capable_config_requires_api_key`, whose comment
 explains why it is the switch alone: a validator that promised "refunds on
 implies a key" must not have a hole in it).
 
+Run it with `CHANNEL_ACCOUNT_SECRETS` unset (S2-22). This process signs as the
+platform too, and channel leases live in each process's memory, so with the
+deployment's channel secrets it would lease the same channel accounts as the
+deployment without either seeing the other's lease. Unset, it sends from the
+platform account one transaction at a time, which a deployment in pool mode
+never uses as a transaction source, so the two never collide.
+
 Telling the running service (D-066)
 -----------------------------------
 The rating lands from THIS process, so only this process's reputation cache

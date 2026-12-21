@@ -45,7 +45,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from stellar_sdk import Address, TransactionEnvelope, scval
+from stellar_sdk import Address, FeeBumpTransactionEnvelope, TransactionBuilder, TransactionEnvelope, scval
 from stellar_sdk.operation import InvokeHostFunction
 from stellar_sdk.xdr import HostFunctionType, SCValType
 
@@ -56,9 +56,10 @@ from .dispute_store import DisputeRecord, RefundClaim, get_dispute_store
 
 logger = logging.getLogger(__name__)
 
-# The refund transaction's validity window: `_send_server_signed` builds it
-# with `.set_timeout(30)`, so its maxTime is the builder's clock plus 30. A
-# test holds the two numbers together.
+# The refund transaction's validity window: it is built with a 30 s timeout,
+# on a channel (`channels.INNER_TIMEOUT_SECONDS`) or by `_send_server_signed`
+# (`.set_timeout(30)`), so its maxTime is the builder's clock plus 30. A test
+# holds the numbers together.
 REFUND_TX_TIMEOUT_SECONDS = 30
 
 # How far past the latest possible maxTime the ledger must be before a hash the
@@ -162,9 +163,11 @@ def _refund_transfer(envelope_xdr: str) -> _Transfer | None:
     """The refund transfer in `envelope_xdr`, or None if it is not one.
 
     A refund is a plain v1 envelope with exactly one InvokeHostFunction that
-    calls `transfer(from, to, amount)` on a contract. Anything else — a fee
-    bump, a second operation, another function, arguments of the wrong shape —
-    is not something this sweep may reason about.
+    calls `transfer(from, to, amount)` on a contract: sent on its own, or the
+    inner transaction of a fee bump the settler paid, which `_identify`
+    unwraps before this is called. Anything else — a fee bump itself, a second
+    operation, another function, arguments of the wrong shape — is not
+    something this sweep may reason about.
     """
     try:
         envelope = TransactionEnvelope.from_xdr(envelope_xdr, sc.network_passphrase())
@@ -230,6 +233,27 @@ async def _lookup(tx_hash: str) -> sc.LedgerTransaction:
     return await asyncio.wait_for(asyncio.to_thread(sc.get_transaction, tx_hash), timeout=LOOKUP_TIMEOUT_SECONDS)
 
 
+def _unwrap(envelope: TransactionEnvelope | FeeBumpTransactionEnvelope, settler: str) -> tuple[str | None, str]:
+    """The XDR of the transaction a refund is read from, or (None, why not).
+
+    A plain envelope is itself. A fee bump (channel accounts, S2-22) is its
+    inner transaction, but only when the settler paid for it and every
+    operation in it is the settler's, its source set to the settler or left
+    to the transaction's: a fee bump around anyone else's transfer is not a
+    refund of ours, whoever's `from` it names.
+    """
+    if not isinstance(envelope, FeeBumpTransactionEnvelope):
+        return envelope.to_xdr(), ""
+    payer = envelope.transaction.fee_source.account_id
+    if payer != settler:
+        return None, f"the fee bump is paid by {payer}, not the settler"
+    inner = envelope.transaction.inner_transaction_envelope
+    for op in inner.transaction.operations:
+        if op.source is not None and op.source.account_id != settler:
+            return None, f"the fee bump's operation is {op.source.account_id}'s, not the settler's"
+    return inner.to_xdr(), ""
+
+
 def _identify(
     dispute: DisputeRecord, found: sc.LedgerTransaction, *, settler: str, asset_sac: str
 ) -> tuple[_Transfer | None, str]:
@@ -244,12 +268,16 @@ def _identify(
     if not found.envelope_xdr:
         return None, "the RPC answered with no envelope"
     try:
-        hashed = TransactionEnvelope.from_xdr(found.envelope_xdr, sc.network_passphrase()).hash_hex()
+        envelope = TransactionBuilder.from_xdr(found.envelope_xdr, sc.network_passphrase())
     except Exception:
         return None, "the envelope does not decode"
+    hashed = envelope.hash_hex()
     if hashed != found.tx_hash:
         return None, f"the envelope hashes to {hashed}, not the hash asked about"
-    transfer = _refund_transfer(found.envelope_xdr)
+    refund_xdr, why_not = _unwrap(envelope, settler)
+    if refund_xdr is None:
+        return None, why_not
+    transfer = _refund_transfer(refund_xdr)
     if transfer is None:
         return None, "the transaction is not a single SAC transfer"
     if transfer.contract != asset_sac:

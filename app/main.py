@@ -96,6 +96,7 @@ from .services.dispute_store import PostgresDisputeStore, close_dispute_store, g
 from .services.external_binding import ChallengeBudgetExhausted
 from .services.snapshot_store import close_snapshot_store
 from .services.store_errors import StoreUnavailable, store_health
+from .stellar import channels
 from .stellar import client as sc
 
 
@@ -362,6 +363,14 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     tasks_warmup = asyncio.get_running_loop().create_task(_warm_tasks(), name="boot-task-warmup")
     _boot_tasks.add(tasks_warmup)
     tasks_warmup.add_done_callback(_boot_tasks.discard)
+    # The channel accounts (S2-22): one ledger read per channel, in the
+    # background, so a channel the ledger does not hold is disabled before a
+    # submit leases it. Only with CHANNEL_ACCOUNT_SECRETS set; single mode has
+    # nothing to check.
+    if settings.channel_secret_list():
+        verify = asyncio.get_running_loop().create_task(channels.verify_on_ledger(), name="boot-channel-check")
+        _boot_tasks.add(verify)
+        verify.add_done_callback(_boot_tasks.discard)
     # The read snapshots behind the dashboard (overview, reputation batch,
     # adoption report): their keep-warm refresher, and the restore of the
     # last adoption report from the database. Background only.
@@ -1105,6 +1114,27 @@ def _selection_readiness() -> SelectionReadiness:
     )
 
 
+class ChannelsReadiness(BaseModel):
+    """The channel account pool (S2-22), from this process's memory alone.
+
+    `mode` is `pool` with CHANNEL_ACCOUNT_SECRETS set, `single` without (the
+    platform account, one submit at a time). The counts are this process's
+    channels by state, with a disabled one in none of them; `resyncs_total`
+    and `switches_total` count rebuilds after a stale sequence and moves off
+    an occupied channel. `accounts` are public keys, shortened. Reading it
+    builds no pool and reads no ledger: the boot check runs in the background.
+    """
+
+    mode: Literal["pool", "single"]
+    size: int
+    free: int
+    busy: int
+    quarantined: int
+    resyncs_total: int
+    switches_total: int
+    accounts: list[str]
+
+
 class ReadinessResponse(BaseModel):
     """Per-dependency readiness report. No live network calls, so the probe
     stays cheap and deterministic: everything is config-derived except
@@ -1126,6 +1156,7 @@ class ReadinessResponse(BaseModel):
     admission: AdmissionReadiness  # informational, never gates readiness
     ingest: IngestReadiness  # informational, never gates readiness
     selection: SelectionReadiness  # informational, never gates readiness
+    channels: ChannelsReadiness  # informational, never gates readiness
     # Informational. Anyone: provider and planning active|paused (+ when a
     # pause lifts). With the operator X-API-Key: keys present, models, and
     # today's spend against the cap — numbers an abuser must not see.
@@ -1217,6 +1248,8 @@ async def readiness(
         ingest=_ingest_readiness(),
         # From memory: what the last decompose's selection covered (S2-13).
         selection=_selection_readiness(),
+        # From memory: the channel pool's mode and counts (S2-22).
+        channels=ChannelsReadiness(**channels.snapshot()),
         # A wrong or absent key is simply the public view: a probe never 401s.
         orchestrator=llm_provider.readiness(operator=header_secret_matches(x_api_key, settings.api_key)),
     )

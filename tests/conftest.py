@@ -46,6 +46,10 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch):
     # puts its restore on the same stack.
     monkeypatch.setattr(settings, "max_charge_usdc", settings.max_charge_usdc)
     monkeypatch.setattr(settings, "stellar_signing_key", "")
+    # Channel accounts (S2-22): a developer .env that lists them would switch
+    # every backend-signed submit in the suite into pool mode. Single mode is
+    # the default; a test of the pool sets its own.
+    monkeypatch.setattr(settings, "channel_account_secrets", "")
     monkeypatch.setattr(settings, "api_key", "")
     # Reads need a source address to build a simulation envelope, and the
     # default is "" — so without this the suite only passes on a machine whose
@@ -89,6 +93,26 @@ def no_live_rpc(monkeypatch):
     overrides this.
     """
     monkeypatch.setattr(_stellar_client, "_server", _no_live_rpc)
+
+
+@pytest.fixture(autouse=True)
+def fresh_channel_pool():
+    """Every test starts with no channel pool (S2-22).
+
+    The pool is module state built from the settings on first use, so without
+    this one test's channels, leases and quarantines would carry into the next,
+    and a pool built while a test had channel secrets set would outlive them.
+    The signer's keypair is cleared with it: a single-mode pool lists the
+    signing key's account on /readiness, and a keypair cached while one test
+    had a signing key set would be listed in the next test's.
+    """
+    from app.stellar import channels
+    from app.stellar import client as sc
+
+    channels._reset_for_tests()
+    sc._signer_keypair.cache_clear()
+    yield
+    channels._reset_for_tests()
 
 
 @pytest.fixture(autouse=True)

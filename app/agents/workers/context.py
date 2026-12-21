@@ -158,6 +158,7 @@ _SECRET_SETTINGS = (
     "frontend_proxy_token",
     "orizon_dispatch_signing_key",
     "stellar_signing_key",
+    "channel_account_secrets",
     "pdax_password",
     "pdax_otp_secret",
     "pdax_webhook_secret",
@@ -166,7 +167,9 @@ _MIN_SECRET_CHARS = 8
 
 
 def _configured_secrets() -> list[str]:
-    values = (getattr(settings, name, "") for name in _SECRET_SETTINGS)
+    # The channel secrets are one comma-joined setting: each entry is redacted
+    # on its own too, since text can quote one channel's secret alone.
+    values = [*(getattr(settings, name, "") for name in _SECRET_SETTINGS), *settings.channel_secret_list()]
     return [v for v in values if isinstance(v, str) and len(v.strip()) >= _MIN_SECRET_CHARS]
 
 

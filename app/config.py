@@ -67,6 +67,32 @@ _MIN_API_KEY_CHARS = 8
 # Joins the faults a boot validator names into one sentence.
 _FAULT_JOINER = "; and "
 
+# Most channel accounts CHANNEL_ACCOUNT_SECRETS may list (S2-22). Each holds one
+# in-flight transaction, and the backend runs at most eight runs on an
+# eight-thread executor, so sixteen is double what can ever be busy at once.
+MAX_CHANNEL_ACCOUNTS = 16
+
+
+def _public_key_of(secret: str) -> str | None:
+    """The G… address of an S… secret or a 12/24-word mnemonic, or None when it is neither.
+
+    The two forms `client._signer_keypair` and `dispatch_signing._derive`
+    accept. Never raises and never quotes the value: the SDK's exception text
+    would.
+    """
+    secret = (secret or "").strip()
+    if not secret:
+        return None
+    from stellar_sdk import Keypair
+
+    words = secret.split()
+    try:
+        if len(words) >= 12:
+            return Keypair.from_mnemonic_phrase(" ".join(words)).public_key
+        return Keypair.from_secret(secret).public_key
+    except Exception:
+        return None
+
 
 def _seconds(value: float) -> str:
     """A duration as a boot error prints it: precise enough to copy back in.
@@ -568,6 +594,67 @@ class Settings(BaseSettings):
     # Signer
     stellar_admin_address: str = ""
     stellar_signing_key: str = ""  # S... secret — inject via host secrets in prod
+
+    # Channel accounts (S2-22): comma-separated S… secrets of funded accounts
+    # the team controls, each registered in app/data/team_wallets.json. Set,
+    # every backend-signed transaction takes one of them as its sequence
+    # source, keeps the platform key as the operation's source, and is wrapped
+    # in a fee bump the platform key pays (app/stellar/channels.py). Empty is
+    # single-account mode: the platform account sends everything, one
+    # transaction at a time. A dashboard secret, masked by exact value in every
+    # log (app/security.py); never shared between environments, because two
+    # processes leasing one channel in memory cannot see each other's leases.
+    channel_account_secrets: str = ""
+
+    def channel_secret_list(self) -> list[str]:
+        """CHANNEL_ACCOUNT_SECRETS split into its entries, padding and blanks dropped."""
+        return [part.strip() for part in self.channel_account_secrets.split(",") if part.strip()]
+
+    @model_validator(mode="after")
+    def _channel_accounts_are_usable(self) -> "Settings":
+        """Refuse a channel list the pool could not use, before it signs anything.
+
+        Every entry must be an S… secret (what `stellar keys secret` prints), no
+        account may appear twice, and the list is capped. The platform key must
+        be set, since it pays every fee bump, and no channel may be the platform
+        account or the dispatch signer: a channel is a sequence source of its
+        own, and sharing one with a key in other use collides with that use.
+        A signing or dispatch key that does not parse is skipped here; its own
+        check reports it. Messages name variables and entry positions, never a
+        value, and the SDK's exception is dropped whole (`from None`).
+        """
+        secrets = self.channel_secret_list()
+        if not secrets:
+            return self
+        if not self.stellar_signing_key.strip():
+            raise ValueError(
+                "CHANNEL_ACCOUNT_SECRETS is set but STELLAR_SIGNING_KEY is not — the platform key pays every "
+                "channel transaction's fee bump"
+            )
+        if len(secrets) > MAX_CHANNEL_ACCOUNTS:
+            raise ValueError(f"CHANNEL_ACCOUNT_SECRETS lists {len(secrets)} accounts; at most {MAX_CHANNEL_ACCOUNTS}")
+        # Lazy, for `_report_malformed_stellar_signing_key`'s reason.
+        from stellar_sdk import Keypair
+
+        channels: list[str] = []
+        for position, secret in enumerate(secrets, start=1):
+            try:
+                channels.append(Keypair.from_secret(secret).public_key)
+            except Exception:
+                raise ValueError(
+                    f"CHANNEL_ACCOUNT_SECRETS entry {position} is not an S… secret key (value withheld)"
+                ) from None
+        if len(set(channels)) != len(channels):
+            raise ValueError("CHANNEL_ACCOUNT_SECRETS lists one account twice")
+        for name, key in (
+            ("STELLAR_SIGNING_KEY", self.stellar_signing_key),
+            ("ORIZON_DISPATCH_SIGNING_KEY", self.orizon_dispatch_signing_key),
+        ):
+            if _public_key_of(key) in channels:
+                raise ValueError(
+                    f"CHANNEL_ACCOUNT_SECRETS includes the {name} account; a channel must be an account of its own"
+                )
+        return self
 
     # Registry sync cadence (story 1.02). The background loop mirrors on-chain
     # registrations into the marketplace every N seconds; values under 5 are
