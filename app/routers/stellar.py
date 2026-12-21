@@ -59,6 +59,13 @@ class NetworkInfo(BaseModel):
     dispatch_signer: str | None = None
     asset: str
     asset_sac: str
+    # The SAC of Circle's testnet USDC, which the escrow v3 USDC instance holds
+    # (S2-21). Reported beside `asset_sac` under the address book's name; None
+    # until configured.
+    usdc_sac: str | None = None
+    # The address-book names. The escrow v3 instances (`payment_escrow_v3_xlm`,
+    # `payment_escrow_v3_usdc`) are present only once configured, so a live
+    # parity check reads their absence as a rollout still pending.
     contracts: dict[str, str]
 
 
@@ -209,6 +216,10 @@ def _sac_name(asset: money.AssetInfo) -> str:
 @router.get("/network")
 async def network() -> NetworkInfo:
     ids = sc.contract_ids()
+    v3 = {
+        "payment_escrow_v3_xlm": settings.escrow_v3_contract.strip(),
+        "payment_escrow_v3_usdc": settings.escrow_v3_usdc_contract.strip(),
+    }
     return NetworkInfo(
         network=settings.stellar_network,
         rpc_url=settings.stellar_rpc_url,
@@ -217,11 +228,13 @@ async def network() -> NetworkInfo:
         dispatch_signer=dispatch_signer_address(),
         asset=_sac_name(await money.current_asset()),
         asset_sac=ids.asset_sac,
+        usdc_sac=settings.stellar_usdc_sac.strip() or None,
         contracts={
             "agent_registry": ids.agent_registry,
             "reputation_ledger": ids.reputation_ledger,
             "payment_escrow": ids.payment_escrow,
             "attestation_registry": ids.attestation_registry,
+            **{name: contract for name, contract in v3.items() if contract},
         },
     )
 
