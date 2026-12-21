@@ -192,19 +192,25 @@ def planner_system(agents_block: str) -> str:
     return f"{CLAUDE_INSTRUCTIONS}\n\n{agents_block}"
 
 
-def planner_user(request: str | Spec, *, tier: Tier) -> str:
-    """The per-request half: the fenced request, then the trusted ask last.
+def planner_user(request: str | Spec, *, tier: Tier, operator_cards: str = "") -> str:
+    """The per-request half: the operators' cards, the fenced request, then the trusted ask last.
 
-    Exactly one block. A `Spec` is planned from ALONE, never beside the words
+    One request block. A `Spec` is planned from ALONE, never beside the words
     it was written from: it is only used once its re-check came back clean,
     and the one case that most needs that rule — an intent the guard thought
     borderline — is exactly the text that must not reach the planner.
+
+    `operator_cards` is the fenced OPERATOR_CARDS block
+    (`orchestrator_svc.render_operator_cards`), or "" when no offered outside
+    agent has a card. It is operator-written text, so it goes here, fenced,
+    and never in the cached system prefix with the trusted cards.
     """
     if isinstance(request, Spec):
         block = fence_untrusted(spec_to_text(request), label="UNDERSTOOD_REQUEST", max_chars=_UNDERSTOOD_MAX_CHARS)
     else:
         block = fence_user_input(request)
-    return f"{block}\n\nThe request's overall complexity is {tier}. Return the plan."
+    head = f"{operator_cards}\n\n" if operator_cards else ""
+    return f"{head}{block}\n\nThe request's overall complexity is {tier}. Return the plan."
 
 
 # A spec is bounded field by field well below this; the clamp is the fence's
@@ -212,7 +218,9 @@ def planner_user(request: str | Spec, *, tier: Tier) -> str:
 _UNDERSTOOD_MAX_CHARS = 6_000
 
 
-async def draft_plan(request: str | Spec, *, tier: Tier, agents_block: str) -> claude.LLMResult[ModelPlan]:
+async def draft_plan(
+    request: str | Spec, *, tier: Tier, agents_block: str, operator_cards: str = ""
+) -> claude.LLMResult[ModelPlan]:
     """The planner's RAW plan: one structured call on the planner model.
 
     Raw means before `orchestrator_svc.decompose` holds it to anything — ids
@@ -223,7 +231,8 @@ async def draft_plan(request: str | Spec, *, tier: Tier, agents_block: str) -> c
 
     `request` is the buyer's intent or a checked `Spec` of it; either is
     fenced. `agents_block` is an AVAILABLE_AGENTS block
-    (`orchestrator_svc.render_agents_block` builds one from any agent list).
+    (`orchestrator_svc.render_role_block` builds one from role shortlists),
+    and `operator_cards` the fenced cards for the outside agents it lists.
     Effort follows the tier. Raises the model layer's errors (`LLMRefused`,
     `LLMTruncated`, `LLMUnavailable`, `SpendCapReached`, ...) — what each
     means for the buyer is the caller's decision.
@@ -232,7 +241,7 @@ async def draft_plan(request: str | Spec, *, tier: Tier, agents_block: str) -> c
         purpose="planner",
         model=planner_model(),
         system=planner_system(agents_block),
-        user=planner_user(request, tier=tier),
+        user=planner_user(request, tier=tier, operator_cards=operator_cards),
         schema=ModelPlan,
         max_tokens=_PLANNER_MAX_TOKENS[tier],
         effort=effort_for(tier),
