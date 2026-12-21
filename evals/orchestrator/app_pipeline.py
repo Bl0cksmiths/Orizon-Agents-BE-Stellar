@@ -374,9 +374,32 @@ class AppPipeline:
 # ── fake mode: FakeJev / FakeClaude answering from the labels ──────────────
 
 _CASE_TAG = re.compile(r"eval case ([A-Za-z0-9_.-]+)")
-_OFFERED = re.compile(r"\bid=(\S+)")
+_OFFERED = re.compile(r"- id=(\S+)")
+_ROLE_HEADING = re.compile(r"ROLE ([a-z_]+):")
 _TIER = re.compile(r"overall complexity is (low|moderate|complex)")
 _STEPS_FOR_TIER = {"low": 1, "moderate": 3, "complex": 5}
+
+
+def _listed_roles(system: str) -> dict[str, str]:
+    """Each agent AVAILABLE_AGENTS lists, with the ROLE heading it is first listed under.
+
+    A block without headings (the legacy flat list) gives a built-in its own
+    role, and any other agent none.
+    """
+    from app.agents.roles import BUILT_IN_ROLE
+
+    listed: dict[str, str] = {}
+    heading: str | None = None
+    for line in system.splitlines():
+        role = _ROLE_HEADING.fullmatch(line)
+        if role is not None:
+            heading = role.group(1)
+            continue
+        entry = _OFFERED.match(line)
+        if entry is not None:
+            agent_id = entry.group(1)
+            listed.setdefault(agent_id, heading if heading is not None else BUILT_IN_ROLE.get(agent_id, ""))
+    return listed
 
 
 def scripted_fakes(cases: list[Case], *, noise: float, seed: int) -> tuple[Any, Any]:
@@ -428,13 +451,21 @@ def scripted_fakes(cases: list[Case], *, noise: float, seed: int) -> tuple[Any, 
         }
 
     def plan(request: Any) -> dict[str, Any]:
-        offered = sorted(set(_OFFERED.findall(request.system)))
+        offered = _listed_roles(request.system)
         found = _TIER.search(request.user)
         tier = found.group(1) if found else "complex"
-        steps = offered[: _STEPS_FOR_TIER.get(tier, 1)]
+        steps = sorted(offered)[: _STEPS_FOR_TIER.get(tier, 1)]
         return {
             "steps": [
-                {"agent_id": a, "rationale": "scripted step", "est_eta_seconds": 1.0, "tier": tier} for a in steps
+                {
+                    "role": offered[a],
+                    "agent_id": a,
+                    "rationale": "scripted step",
+                    "reason": "scripted reason",
+                    "est_eta_seconds": 1.0,
+                    "tier": tier,
+                }
+                for a in steps
             ]
         }
 
