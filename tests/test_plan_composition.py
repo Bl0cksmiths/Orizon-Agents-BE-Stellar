@@ -105,6 +105,8 @@ def _kept(step: PlanStep, role: str | None = None) -> orchestrator_svc._Kept:
         [RESEARCH, SEO, COPY, ADS, TRANSLATE],  # marketing, localised
         [RESEARCH, COPY, TRANSLATE],  # report, translated
         [AUDIT, RESEARCH, COPY],  # smart contract
+        [COPY, DESIGN, TRANSLATE, GEN, CRITIC, DEPLOY],  # website, translated and shipped
+        [SEO, COPY],  # short copy
     ],
 )
 def test_a_pipeline_that_already_flows_forward_is_served_as_planned(
@@ -386,6 +388,20 @@ def test_an_outside_step_in_no_role_runs_before_any_build(outside_agents: None) 
     )
 
     assert [s.agent_id for s in composed.steps] == [OP_COPY, GEN, DEPLOY]
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [[OCR, RESEARCH], [OCR, COPY], [OCR, TRANSLATE], [OCR, RESEARCH, COPY, TRANSLATE]],
+    ids=["research", "copy", "translate", "all-three"],
+)
+def test_the_image_recipe_runs_as_the_instructions_list_it(recipe: list[str]) -> None:
+    # "image_text, then research, copy or translate": served as written.
+    intent = "translate the menu at https://example.com/menu.png into Japanese"
+
+    composed = orchestrator_svc._compose([_kept(_step(a)) for a in recipe], intent)
+
+    assert [s.agent_id for s in composed.steps] == recipe
 
 
 def test_every_proposal_order_is_served_in_one_order() -> None:
