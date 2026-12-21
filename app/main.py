@@ -76,6 +76,7 @@ from .services import (
     agent_metrics,
     chain_ingest,
     execution_svc,
+    manifest_store,
     platform_treasury,
     rating_writer,
     refund_reconcile,
@@ -232,6 +233,11 @@ async def _load_admission_mirror() -> None:
     await admission_svc.load_mirror()
 
 
+async def _load_manifest_mirror() -> None:
+    """The manifest mirror's one boot SELECT (S2-23). A failure is retried lazily, never on a timer."""
+    await manifest_store.load_mirror()
+
+
 async def _warm_reputation() -> None:
     """Wait, bounded, for the registry's first pass, then pre-warm reputation."""
     await registry_sync.wait_first_pass(settings.registry_boot_sync_timeout_seconds)
@@ -344,6 +350,13 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         mirror = asyncio.get_running_loop().create_task(_load_admission_mirror(), name="boot-admission-mirror")
         _boot_tasks.add(mirror)
         mirror.add_done_callback(_boot_tasks.discard)
+    # The manifest mirror (S2-23): one SELECT of every stored manifest, in the
+    # background (in memory, an empty read). Boot never waits on it: until it
+    # lands, outside agents are placed by their skills, and the first
+    # decompose after a failed load retries it.
+    manifests = asyncio.get_running_loop().create_task(_load_manifest_mirror(), name="boot-manifest-mirror")
+    _boot_tasks.add(manifests)
+    manifests.add_done_callback(_boot_tasks.discard)
     # The registry sync's first pass and the reputation pre-warm that reads it,
     # in the background. The pre-warm waits, bounded, for the pass — started
     # above — so it reads the on-chain agents too; without that the pre-warm
@@ -412,6 +425,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # Admission's pool, handed back. A no-op when the flag was off, since
     # nothing built the store.
     await admission_svc.close_admission_store()
+    # The manifest store's pool (S2-23); a no-op in memory.
+    await manifest_store.close_manifest_store()
     # The selection metrics store's pool (S2-12): after the drain, so the runs'
     # last dispatch outcomes and the ingester's shutdown checkpoint are in,
     # and a no-op in memory like the two around it. The outcome writer is
