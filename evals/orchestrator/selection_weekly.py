@@ -85,7 +85,13 @@ def default_out(day: date, *, live: bool) -> Path:
 
 @dataclass(frozen=True)
 class Production:
-    """The deployed backend's counts for the week, from the owner's read-only `selection_records` query."""
+    """The deployed backend's counts for the week, from the owner's read-only queries.
+
+    `steps`, `rows` and `external_steps` are seven daily counts summed: a plan's
+    steps live in `stored_plans` for one day only, so coverage is counted daily
+    (docs/runbooks/s2-25-e2e-two-external-agents.md). `external_agents` is one
+    weekly distinct count over `selection_records`, which keeps 90 days.
+    """
 
     steps: int
     rows: int
