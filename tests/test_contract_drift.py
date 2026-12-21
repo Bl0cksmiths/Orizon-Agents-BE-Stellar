@@ -79,10 +79,21 @@ def _render_yaml(ids: Mapping[str, str], network: str = "mainnet") -> str:
     return "\n".join(lines) + "\n"
 
 
+# Escrow v1's testnet id, which the book keeps under `payment_escrow` as history
+# once `make deploy-escrow-v2` records v2 beside it.
+TESTNET_ESCROW_V1 = "CPAYMENTESCROWV1TESTNET"
+
+
 def _canonical_json(network: str, ids: Mapping[str, str]) -> str:
     # Shaped like the real address book, extra keys and all, so the parser is
-    # exercised against a map it has to pick five values out of.
-    return json.dumps({"network": network, "admin": "GADMIN", "asset": "native", **ids}, indent=2)
+    # exercised against a map it has to pick five values out of. On testnet the
+    # escrow the app uses is v2, recorded beside v1 the way the deploy script
+    # writes it: v2 under `payment_escrow_v2`, v1 left under `payment_escrow`.
+    book: dict[str, str] = {"network": network, "admin": "GADMIN", "asset": "native", **ids}
+    if network == "testnet" and "payment_escrow" in ids:
+        book["payment_escrow_v2"] = book["payment_escrow"]
+        book["payment_escrow"] = TESTNET_ESCROW_V1
+    return json.dumps(book, indent=2)
 
 
 # ── comparison ───────────────────────────────────────────────────────────────
@@ -260,6 +271,41 @@ def test_render_yaml_value_pattern_stays_linear_on_a_long_run_of_spaces() -> Non
 
 def test_canonical_json_is_read_by_its_declared_network() -> None:
     assert parse_canonical(_canonical_json("testnet", TESTNET_IDS), "canonical") == {"testnet": TESTNET_IDS}
+
+
+def test_testnet_escrow_is_compared_against_payment_escrow_v2() -> None:
+    book = parse_canonical(_canonical_json("testnet", TESTNET_IDS), "canonical")
+    env = parse_env_example(_env_example(("testnet", TESTNET_IDS), ("mainnet", MAINNET_IDS)))
+
+    assert book["testnet"]["payment_escrow"] == TESTNET_IDS["payment_escrow"]
+    assert compare({"canonical": book, ".env.example": env, "render.yaml": {"mainnet": dict(MAINNET_IDS)}}).ok
+
+
+def test_testnet_env_naming_v1_now_fails() -> None:
+    # v1's `charge` can never settle (D-039): an env still naming it is the
+    # drift this gate exists for, even though the book still lists v1's id.
+    book = parse_canonical(_canonical_json("testnet", TESTNET_IDS), "canonical")
+    stale = {**TESTNET_IDS, "payment_escrow": TESTNET_ESCROW_V1}
+    env = parse_env_example(_env_example(("testnet", stale), ("mainnet", MAINNET_IDS)))
+
+    report = compare({"canonical": book, ".env.example": env, "render.yaml": {"mainnet": dict(MAINNET_IDS)}})
+
+    assert [(d.network, d.contract) for d in report.drifts] == [("testnet", "payment_escrow")]
+    line = report.drifts[0].describe()
+    assert f"canonical={TESTNET_IDS['payment_escrow']}" in line
+    assert f".env.example={TESTNET_ESCROW_V1}" in line
+
+
+def test_mainnet_needs_only_the_base_five() -> None:
+    # Mainnet has no v2 or v3: its book's `payment_escrow` is the escrow, read
+    # as written, and render.yaml (the mainnet v1 blueprint) names no more.
+    book = parse_canonical(_canonical_json("mainnet", MAINNET_IDS), "canonical")
+    blueprint = parse_render_yaml(_render_yaml(MAINNET_IDS))
+
+    assert book == {"mainnet": MAINNET_IDS}
+    report = compare({"canonical": book, "render.yaml": blueprint, ".env.example": {"mainnet": dict(MAINNET_IDS)}})
+    assert report.checked["mainnet"] == ("canonical", "render.yaml", ".env.example")
+    assert not [d for d in report.drifts if d.network == "mainnet"]
 
 
 def test_canonical_json_without_a_network_key_is_refused() -> None:
