@@ -59,9 +59,11 @@ from .plan_notices import (
     external_policy_notice,
     no_image_exclusion,
     no_input_exclusion,
+    not_admitted_exclusion,
     not_admitted_exclusions,
     provider_exclusion,
     relaxation,
+    reputation_unavailable_exclusion,
     simulated_exclusion,
     substitution,
     unbound_exclusions,
@@ -2231,10 +2233,84 @@ def _read_metrics(registry: _RegistrySnapshot) -> asyncio.Task[dict[str, AgentMe
 
 
 class _Selection(NamedTuple):
-    """One decompose's selection: the score book every ranking site sorts by, and every role's shortlist."""
+    """One decompose's selection: the score book every ranking site sorts by, every role's shortlist,
+    and the registry snapshot narrowed to the outside agents selection shortlisted (`_held_by_selection`)."""
 
     scores: Mapping[str, int]
     roles: Mapping[str, selection.RoleShortlist]
+    registry: _RegistrySnapshot
+
+
+# The selection gates that are a verdict a buyer is told about when they hold
+# an outside agent out. The rest — no price, the canary allowance spent, the
+# owner's share taken, a place below the cut — are routing arithmetic, as a
+# plan that simply did not choose an agent is (ADR 0006 D3).
+_REPUTATION_GATES = frozenset({"below_floor", "evidence_unavailable"})
+_ADMISSION_GATES = frozenset({"not_admitted", "demoted"})
+
+
+def _gate_of(agent_id: str, lists: Mapping[str, selection.RoleShortlist]) -> selection.Candidate | None:
+    """The candidate a gate stopped for `agent_id`, if one did. Gates are per agent, so any role's will do."""
+    for listed in lists.values():
+        for c in listed.excluded:
+            if c.agent_id == agent_id and c.exclusion not in (None, "owner_cap", "not_shortlisted"):
+                return c
+    return None
+
+
+def _held_notice(
+    agent: Agent, gate: selection.Candidate | None, info: reputation_svc.RepInfo | None
+) -> PlanFloorNotice | None:
+    """What the buyer is told about an outside agent selection held out; None when it is not a verdict.
+
+    Below the floor on the numbers in hand, it is the floor's own notice, as
+    before routing followed selection. Passing the floor on a failed read's
+    prior while the score held it out (a sub-floor last reading, or none), it
+    is `reputation_unavailable`, with no number. Admission states read for
+    this decompose that are not routable are `not_admitted`.
+    """
+    if not reputation_svc.passes_floor(info):
+        return below_floor_exclusion(agent, info)
+    if gate is None:
+        return None
+    if gate.exclusion in _REPUTATION_GATES:
+        return reputation_unavailable_exclusion(agent, last_reading_below_floor=gate.exclusion == "below_floor")
+    if gate.exclusion in _ADMISSION_GATES:
+        return not_admitted_exclusion(agent, gate.admission)
+    return None
+
+
+def _held_by_selection(
+    registry: _RegistrySnapshot,
+    lists: Mapping[str, selection.RoleShortlist],
+    reps: dict[str, reputation_svc.RepInfo],
+) -> _RegistrySnapshot:
+    """`registry` with every outside agent selection did not shortlist held out of `routable` (W2-D1).
+
+    One rule for outside agents on every path: they follow the selection
+    score. The Claude planner is offered the role shortlists already; this
+    holds the same line at the sites that draw from `routable` instead — the
+    legacy planner's floor-cleared list and its starvation backstop, the kit
+    floor substitute and the fallback — so none of them can bring in an
+    outside agent selection did not shortlist, whatever the floor says of the
+    prior a failed read served. Built-ins keep the floor: an RPC blip must not
+    empty every plan of our own agents.
+
+    Narrows only, like every point-of-use check on the snapshot. Each held
+    agent gets the notice `_held_notice` builds, in id order, and none is ever
+    reported as unbound.
+    """
+    shortlisted = {c.agent_id for listed in lists.values() for c in listed.shortlisted}
+    held = tuple(a for a in registry.routable if _is_external(a.id) and a.id not in shortlisted)
+    if not held:
+        return registry
+    held_ids = {a.id for a in held}
+    notices = (_held_notice(a, _gate_of(a.id, lists), reps.get(a.id)) for a in sorted(held, key=lambda a: a.id))
+    return registry._replace(
+        routable=tuple(a for a in registry.routable if a.id not in held_ids),
+        held=held,
+        held_notices=tuple(n for n in notices if n is not None),
+    )
 
 
 async def _select(
@@ -2253,7 +2329,8 @@ async def _select(
     Also asks S2-12 to refresh, in the background, the rows this decompose
     found missing or a day old — never after a failed read, which says
     nothing about the rows and would only hammer a store that is down — and
-    records coverage for `/readiness`.
+    records coverage for `/readiness`. Returns the registry narrowed to the
+    outside agents it shortlisted, which every later stage plans on.
     """
     read = await metering
     rows = read if read is not None else {}
@@ -2271,7 +2348,7 @@ async def _select(
         selection.schedule_upkeep(ids, rows, now=now)
     selection.record_coverage(lists, ids, rows, now=now)
     scores = selection.book({role: (*sl.shortlisted, *sl.excluded) for role, sl in lists.items()})
-    return _Selection(MappingProxyType(scores), MappingProxyType(lists))
+    return _Selection(MappingProxyType(scores), MappingProxyType(lists), _held_by_selection(registry, lists, reps))
 
 
 async def decompose(intent: str, *, spec: UnderstoodSpec | None = None) -> DecomposeResponse:
