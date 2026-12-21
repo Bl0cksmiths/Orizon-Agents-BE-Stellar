@@ -102,10 +102,15 @@ def fresh_channel_pool():
     The pool is module state built from the settings on first use, so without
     this one test's channels, leases and quarantines would carry into the next,
     and a pool built while a test had channel secrets set would outlive them.
+    The signer's keypair is cleared with it: a single-mode pool lists the
+    signing key's account on /readiness, and a keypair cached while one test
+    had a signing key set would be listed in the next test's.
     """
     from app.stellar import channels
+    from app.stellar import client as sc
 
     channels._reset_for_tests()
+    sc._signer_keypair.cache_clear()
     yield
     channels._reset_for_tests()
 
