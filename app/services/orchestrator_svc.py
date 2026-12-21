@@ -54,7 +54,16 @@ from ..schemas import (
 )
 from ..security import redact_secrets
 from ..state import state
-from . import admission, agent_manifest, intent_screening, manifest_store, reachability, reputation_svc, selection
+from . import (
+    admission,
+    agent_manifest,
+    intent_screening,
+    manifest_store,
+    reachability,
+    reputation_svc,
+    selection,
+    selection_store,
+)
 from .agent_metrics import AgentMetrics
 from .binding_registry import is_dispatchable
 from .plan_notices import (
@@ -2121,6 +2130,16 @@ def _record_candidate(c: selection.Candidate, *, shortlisted: bool, chosen: bool
             "agent_name": agent.name if agent is not None else c.agent_id,
         }
     )
+
+
+def _record_selection(stored: StoredPlan, roles: Mapping[str, selection.RoleShortlist]) -> None:
+    """Queue the served plan's selection records for the 90-day table; never blocks or fails the plan.
+
+    The owners come from selection's own candidates: the plan steps leave them
+    out, and the table keeps them for the operator's view.
+    """
+    owners = {c.agent_id: c.owner for listed in roles.values() for c in (*listed.shortlisted, *listed.excluded)}
+    selection_store.record_soon(stored.id, stored.plan.steps, owners, at=stored.created_at)
 
 
 def _with_selection(
