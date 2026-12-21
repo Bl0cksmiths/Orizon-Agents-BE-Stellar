@@ -565,7 +565,7 @@ class Runner:
         self.say("DRY RUN — nothing was built, signed or submitted. The plan:")
         steps = {
             "decompose": f"POST /api/orchestrator/decompose {{intent}}; "
-            f"refuse unless the plan routes to {self.agents_label}",
+            f"refuse unless the plan routes to {self.agents_label}{self.selection_note()}",
             "authorize": (
                 f"POST /api/stellar/build/authorize {{payer: {buyer}, "
                 f"agent_id: {authorize_label(self.state.escrow_version or 1, '<plan_id>')}, "
@@ -592,6 +592,17 @@ class Runner:
         for name in stages:
             self.say(f"  {name:<10} {steps[name]}")
         self.say(f"evidence would be appended to {self.log.jsonl}")
+
+    def selection_note(self) -> str:
+        """The dry run's words for the selection checks; empty when they are off."""
+        if not self.cfg.expect_selection:
+            return ""
+        wanted = self.cfg.expect_external_chosen
+        external = f", at least {wanted} chosen from outside agents" if wanted else ""
+        return (
+            "; check every step's selection record and GET /api/plans/{plan_id}/selection"
+            f"{external} (exit {EXIT_SELECTION_MISSING})"
+        )
 
     # ── reputation snapshots ────────────────────────────────────
     def snapshot(self, label: str) -> dict[str, Any] | None:
