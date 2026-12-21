@@ -45,6 +45,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--intent", help="what the buyer asks for; required for a fresh run")
     p.add_argument(
+        "--expect-selection",
+        action="store_true",
+        help="before anything is signed, require every plan step to carry its selection record (a role, a reason, "
+        "its own agent as the one chosen candidate) and GET /api/plans/{id}/selection to hold every step; "
+        "otherwise stop with exit 10",
+    )
+    p.add_argument(
+        "--expect-external-chosen",
+        type=_step_count,
+        default=0,
+        metavar="N",
+        help="also require at least N of those records to have chosen an outside agent (implies --expect-selection)",
+    )
+    p.add_argument(
         "--buyer-secret-env",
         required=True,
         metavar="NAME",
@@ -72,6 +86,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--horizon-url", default=TESTNET_HORIZON, help=f"Horizon for history reads (default {TESTNET_HORIZON})"
     )
     return p
+
+
+def _step_count(text: str) -> int:
+    """A whole number of plan steps, zero or more."""
+    try:
+        n = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from exc
+    if n < 0:
+        raise argparse.ArgumentTypeError("a step count cannot be negative")
+    return n
 
 
 def _env_name(value: str | None, flag: str) -> str | None:
@@ -122,6 +147,8 @@ def main(
         from_dispute=args.from_dispute,
         rpc_url=args.rpc_url,
         horizon_url=args.horizon_url.rstrip("/"),
+        expect_selection=args.expect_selection or args.expect_external_chosen > 0,
+        expect_external_chosen=args.expect_external_chosen,
         **({"dispute_reason": args.dispute_reason} if args.dispute_reason else {}),
     )
     do_sleep = sleep or time.sleep
