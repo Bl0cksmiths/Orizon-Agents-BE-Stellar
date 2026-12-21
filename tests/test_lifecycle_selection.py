@@ -161,6 +161,49 @@ def test_a_record_that_does_not_hold_stops_with_exit_10_and_signs_nothing(
     assert_nothing_signed(world)
 
 
+def test_routing_off_stops_an_expected_external_choice_before_anything_is_planned(
+    buyer: Keypair, tmp_path: Path
+) -> None:
+    world = FakeWorld(buyer=buyer.public_key, routing_mode="off")
+
+    result = run(world, buyer, tmp_path, "--expect-external-chosen", "1")
+
+    assert result.code == EXIT_SELECTION_MISSING, result.out
+    assert "ROUTING_MODE is 'off' on this backend" in result.out and "nothing was planned or signed" in result.out
+    assert world.call_log("/api/orchestrator/decompose") == []
+    assert_nothing_signed(world)
+
+
+def test_the_dry_run_names_routing_off_as_a_blocker(buyer: Keypair, tmp_path: Path) -> None:
+    world = FakeWorld(buyer=buyer.public_key, routing_mode="off")
+
+    result = run(world, buyer, tmp_path, "--expect-external-chosen", "1", "--dry-run")
+
+    assert "ROUTING_MODE is 'off' on this backend" in result.out
+    assert f"a real run stops before decompose (exit {EXIT_SELECTION_MISSING})" in result.out
+    assert_nothing_signed(world)
+
+
+@pytest.mark.parametrize(
+    ("routing_mode", "reachable", "flags"),
+    [
+        (None, True, ("--expect-external-chosen", "1")),  # an older backend reports no mode
+        ("admitted", False, ("--expect-external-chosen", "1")),  # /readiness behind the frontend's proxy
+        ("off", True, ("--expect-selection",)),  # no outside choice expected: the mode is not asked
+    ],
+    ids=["mode-unreported", "readiness-unreachable", "no-external-expected"],
+)
+def test_an_unknown_or_unasked_routing_mode_leaves_the_decision_to_the_record(
+    buyer: Keypair, tmp_path: Path, routing_mode: str | None, reachable: bool, flags: tuple[str, ...]
+) -> None:
+    world = FakeWorld(buyer=buyer.public_key, routing_mode=routing_mode, readiness_reachable=reachable)
+
+    result = run(world, buyer, tmp_path, *flags)
+
+    assert result.code == EXIT_OK, result.out
+    assert result.row("selection")["detail"]["external_chosen"] == 1
+
+
 @pytest.mark.parametrize("value", ["-1", "two"])
 def test_expect_external_chosen_takes_a_whole_number_of_steps(buyer: Keypair, tmp_path: Path, value: str) -> None:
     with pytest.raises(SystemExit) as exc:
