@@ -75,6 +75,25 @@ def test_a_secret_embedded_in_a_longer_one_is_masked_whole(
     assert security.redact_secrets(text) == "pool failed: [redacted]"
 
 
+def test_each_channel_secret_is_masked_by_exact_value_and_so_is_the_whole_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Every real channel secret also has the S… shape the shape pass masks, so
+    # the exact-value contract is pinned on the list itself: the joined value
+    # (masked first, being longest) and each entry, wherever either appears.
+    first, second = Keypair.random().secret, Keypair.random().secret
+    monkeypatch.setattr(settings, "channel_account_secrets", f" {first} ,{second}")
+
+    configured = security._configured_secrets()
+
+    assert f"{first} ,{second}" in configured
+    assert first in configured
+    assert second in configured
+    masked = security.redact_secrets(f"pool built from {first} and {second}")
+
+    assert masked == "pool built from [redacted] and [redacted]"
+
+
 def test_a_value_too_short_to_be_a_credential_is_not_masked_everywhere(monkeypatch: pytest.MonkeyPatch) -> None:
     # A misconfigured short API_KEY must not shred every log line containing
     # that common string; it is a config error to report, not text to hide.
