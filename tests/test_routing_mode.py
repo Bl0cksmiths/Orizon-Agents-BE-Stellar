@@ -18,15 +18,18 @@ import asyncio
 import logging
 import time
 from collections.abc import Iterator
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.config import settings
 from app.main import RETIRED_ROUTING_KEY, _warn_on_retired_routing_key, app
-from app.schemas import Agent, PlanFloorNotice
+from app.schemas import Agent, Plan, PlanFloorNotice, PlanStep
 from app.seed import seed_registry
-from app.services import admission, binding_registry, orchestrator_svc, plan_notices
+from app.services import admission, binding_registry, orchestrator_svc, plan_notices, reputation_svc
+from app.services.reputation_svc import RepInfo
 from app.state import state
 
 
@@ -214,3 +217,46 @@ def test_readiness_names_the_mode_in_force(monkeypatch: pytest.MonkeyPatch) -> N
     admitted = client.get("/readiness").json()["selection"]["routing_mode"]
 
     assert (off, admitted) == ("off", "admitted")
+
+
+def test_a_demotion_mid_plan_drops_the_step_at_the_clamp(outside: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "database_url", "")
+    # The read's lazy re-probe is tests/test_reprobe.py's subject.
+    monkeypatch.setattr(admission, "refresh_due", lambda rows, now=None: [])
+    asyncio.run(admission.get_admission_store().ensure("ext_rm09", "admitted", 1.0))
+
+    async def fetch_reps(agent_ids: list[str], timeout_seconds: float | None = None) -> dict[str, RepInfo]:
+        return {
+            a: RepInfo(
+                agent_id=a,
+                smoothed_bps=7_500,
+                lower_bound_bps=7_000,
+                avg_bps=7_500,
+                count=40,
+                weight=40 * 10_000_000,
+                disputed=0,
+                dispute_rate_bps=0,
+                source="onchain",
+            )
+            for a in agent_ids
+        }
+
+    monkeypatch.setattr(reputation_svc, "fetch_reps", fetch_reps)
+    offered: list[bool] = []
+
+    async def arun(prompt: str) -> Any:
+        offered.append("ext_rm09" in prompt)
+        # Demoted by another request while the planner runs.
+        admission._set_mirror("ext_rm09", "demoted", time.time(), None)
+        steps = [
+            PlanStep(agent_id=a, rationale=f"part {i}", est_price_usdc=0.05, est_eta_seconds=1.0)
+            for i, a in enumerate(("ext_rm09", "agt_11c0"))
+        ]
+        return SimpleNamespace(content=Plan(steps=steps))
+
+    monkeypatch.setattr(orchestrator_svc.orchestrator_agent, "arun", arun)
+
+    resp = asyncio.run(orchestrator_svc.decompose("build a landing page for my bakery"))
+
+    assert offered == [True]
+    assert [s.agent_id for s in resp.steps] == ["agt_11c0"]
