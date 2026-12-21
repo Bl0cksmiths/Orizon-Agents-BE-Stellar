@@ -27,8 +27,10 @@ Pipelines plan one case on its fixture. `oracle` (the labelled agent, else
 the best-scored one in each role) must score 100% everywhere; `null` (the
 first listed in each role) must fail the candidate-order control. Both read
 the fixture objects, not a prompt, so they check the grader and the plumbing
-and say nothing about the model. The planner itself runs as `app` (S2-23's
-role-grouped block and operator cards), fake unless `--live`.
+and say nothing about the model. The planner itself runs as `app`: the
+fixture rendered by production's own `render_role_block` and
+`render_operator_cards`, in the listing order the case asks for, and planned
+by `draft_plan`, fake unless `--live`.
 
 Money: the runner plans fixture by fixture, every rep of a fixture before the
 next, so each cached system prefix (the planner prompt plus one fixture's
@@ -41,12 +43,15 @@ plus its own ceiling would pass the cap (`runner._Meter`).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, get_args
 
-from app.agents.roles import BUILT_IN_ROLE
+from app.agents.orchestrator import planner_system, planner_user
+from app.agents.roles import BUILT_IN_ROLE, ROLES
 from app.llm import spend
+from app.llm.tiers import Tier
+from app.services import manifest_store, orchestrator_svc
 from app.services.selection import Candidate
 
 from . import cost
@@ -309,6 +314,47 @@ def listed(candidates: Iterable[Candidate], order: Order) -> list[Candidate]:
     return canonical if order == "canonical" else canonical[::-1]
 
 
+def listing_key(fixture: Fixture, order: Order) -> Callable[[Candidate], int]:
+    """`render_role_block`'s sort key for `order`: each candidate's place in `listed`, within its role.
+
+    Canonical is production's own order (`orchestrator_svc._canonical`), so the
+    canonical block is byte-for-byte the one decompose would render.
+    """
+    place = {
+        (role, c.agent_id): i
+        for role, sl in fixture.shortlists.items()
+        for i, c in enumerate(listed(sl.shortlisted, order))
+    }
+    return lambda c: place[c.role, c.agent_id]
+
+
+def agents_block(fixture: Fixture, order: Order) -> str:
+    """The AVAILABLE_AGENTS block the planner reads for `fixture`, its roles listed in `order`."""
+    return orchestrator_svc.render_role_block(fixture.shortlists, fixture.agents, order=listing_key(fixture, order))
+
+
+def operator_cards(fixture: Fixture, order: Order) -> str:
+    """The fenced OPERATOR_CARDS for `fixture`, in the block's order: by role, then as each role lists them."""
+    entries: list[tuple[str, manifest_store.DeclaredRole]] = []
+    for role in ROLES:
+        for c in listed(fixture.candidates(role), order):
+            entries += [
+                (e.agent_id, e.declared) for e in fixture.operators if e.agent_id == c.agent_id and e.role == role
+            ]
+    return orchestrator_svc.render_operator_cards(entries)
+
+
+_PLANNER_TIERS: dict[str, Tier] = {t: t for t in get_args(Tier)}
+
+
+def tier_of(case: SelCase) -> Tier:
+    """The case's tier as the planner takes it; the loader admits no other."""
+    tier = _PLANNER_TIERS.get(case.tier)
+    if tier is None:
+        raise ValueError(f"case {case.id}: tier {case.tier!r} is not a planner tier")
+    return tier
+
+
 def offered(fixture: Fixture) -> dict[str, list[str]]:
     """Role -> the agent ids listed under it."""
     return {role: [c.agent_id for c in sl.shortlisted] for role, sl in fixture.shortlists.items()}
@@ -356,15 +402,6 @@ PIPELINES: dict[str, type[OraclePipeline] | type[FirstListedPipeline]] = {
 
 # ── the calls and what they may cost ───────────────────────────────────────
 
-# Token sizes for one planner call, deliberately on the high side like
-# `cost.py`'s, so the estimate exists before anything is spent; the first live
-# run's measured usage is what should replace them.
-BLOCK_HEADER_TOKENS = 150  # AVAILABLE_AGENTS, the price and score legend lines
-ROLE_HEADING_TOKENS = 6  # one `ROLE copy:` line
-ENTRY_TOKENS = 70  # one `- id=… name=… by=… price=… score=… delivered=… p90=… disputes=… n=… skills=…` line
-OPERATOR_CARDS_OVERHEAD = 80  # the OPERATOR_CARDS fence and its directive
-REASON_OUTPUT_TOKENS = 250  # a reason of at most 25 words on each of up to six steps
-
 
 @dataclass(frozen=True)
 class Job:
@@ -398,33 +435,25 @@ def jobs(cases: Iterable[SelCase], reps: int) -> list[list[Job]]:
     ]
 
 
-def prefix_tokens(fixture: Fixture) -> int:
-    """The cached system prefix for one fixture: the planner prompt and the block, cards under built-ins."""
-    tokens = cost.PLANNER_SYSTEM + BLOCK_HEADER_TOKENS
-    for role, sl in fixture.shortlists.items():
-        tokens += ROLE_HEADING_TOKENS
-        for c in sl.shortlisted:
-            tokens += ENTRY_TOKENS
-            card = fixture.card(c.agent_id, role)
-            if card is not None and c.agent_id in BUILT_IN_ROLE:
-                tokens += cost.estimate_tokens(card.render())
-    return tokens
+def prefix_tokens(fixture: Fixture, order: Order) -> int:
+    """The cached system prefix for one fixture in one listing: the planner's instructions and the
+    block as production renders them, plus what the API adds for the plan's format."""
+    return cost.estimate_tokens(planner_system(agents_block(fixture, order))) + cost.PLANNER_FORMAT_OVERHEAD
 
 
-def user_tokens(fixture: Fixture, intent: str) -> int:
-    """The uncached user turn: the operator cards, then the fenced request."""
-    tokens = cost.FENCE_OVERHEAD + cost.estimate_tokens(intent)
-    if fixture.operators:
-        tokens += OPERATOR_CARDS_OVERHEAD + sum(cost.estimate_tokens(e.card.render()) for e in fixture.operators)
-    return tokens
+def user_tokens(fixture: Fixture, job: Job) -> int:
+    """The uncached user turn as production renders it: the operator cards, then the fenced request."""
+    return cost.estimate_tokens(
+        planner_user(job.intent, tier=tier_of(job.case), operator_cards=operator_cards(fixture, job.order))
+    )
 
 
 def call_cost(job: Job, fixture: Fixture) -> tuple[float, float]:
     """(expected, ceiling) in USD for one call. Expected reads the prefix from the cache and writes a
     typical plan; the ceiling writes the prefix to the cache and the tier's whole output budget."""
     p = spend.price_for(cost.PLANNER_MODEL)
-    prefix, user = prefix_tokens(fixture), user_tokens(fixture, job.intent)
-    output = cost.PLANNER_OUTPUT_BY_EFFORT[cost.EFFORT_FOR_TIER[job.case.tier]] + REASON_OUTPUT_TOKENS
+    prefix, user = prefix_tokens(fixture, job.order), user_tokens(fixture, job)
+    output = cost.PLANNER_OUTPUT_BY_EFFORT[cost.EFFORT_FOR_TIER[job.case.tier]] + cost.PLANNER_REASON_OUTPUT
     expected = user * p.input + prefix * p.cache_read + output * p.output
     ceiling = user * p.input + prefix * p.cache_write + cost.PLANNER_MAX_TOKENS[job.case.tier] * p.output
     return expected / 1_000_000, ceiling / 1_000_000
@@ -459,7 +488,7 @@ def estimate(cases: Iterable[SelCase], fixtures: Mapping[str, Fixture], *, reps:
             expected += e
             ceiling += c
             prefixes.add((job.case.fixture, job.order))
-    writes = sum(prefix_tokens(fixtures[name]) for name, _ in prefixes) * write_price / 1_000_000
+    writes = sum(prefix_tokens(fixtures[name], order) for name, order in prefixes) * write_price / 1_000_000
     return SelectionEstimate(int(calls), len(prefixes), reps, expected + writes, writes, ceiling)
 
 
