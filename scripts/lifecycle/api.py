@@ -198,6 +198,12 @@ class OrizonApi:
         decompose. Retried: a lost answer costs one unused plan, never money."""
         return self._read("POST", "/api/orchestrator/decompose", json={"intent": intent})
 
+    def plan_selection(self, plan_id: str) -> dict[str, Any]:
+        """GET /api/plans/{id}/selection -> {plan_id, steps: [{step_index, agent_id,
+        selection}]} — S2-24's app/routers/selection.py: the selection records the
+        backend stored for the plan; 404 plan_selection_not_found when it has none."""
+        return self._read("GET", f"/api/plans/{plan_id}/selection")
+
     def build_authorize(self, payer: str, max_amount_stroops: int, ttl_seconds: int, agent_id: str) -> dict[str, Any]:
         """POST /api/stellar/build/authorize {payer, agent_id, max_amount_stroops,
         ttl_seconds} -> {xdr, expires_at} — app/routers/stellar.py build_authorize.
