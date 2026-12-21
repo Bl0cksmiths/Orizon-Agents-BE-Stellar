@@ -2530,7 +2530,9 @@ async def _decompose_claude(intent: str, user_spec: UnderstoodSpec | None) -> De
             pipeline = _PipelineFacts(screening=screening, plan_stage=f"Curated demo plan: {kit.brand.name}")
             reps = await reading
             selected = await _select(registry, reps, metering, admitting)
-            return await _build_kit_plan(intent, kit, reps, selected.registry, pipeline, scores=selected.scores)
+            return await _build_kit_plan(
+                intent, kit, reps, selected.registry, pipeline, scores=selected.scores, roles=selected.roles
+            )
         return await asyncio.wait_for(
             _screen_and_plan(intent, user_spec, registry, reading, admitting, metering),
             timeout=settings.decompose_timeout_seconds,
@@ -2645,7 +2647,7 @@ async def _plan_legacy(
     # deterministic 6-step pipeline. Reliable for live demos; no LLM cost.
     kit = detect_kit(intent)
     if kit is not None:
-        return await _build_kit_plan(intent, kit, reps, selected.registry, scores=selected.scores)
+        return await _build_kit_plan(intent, kit, reps, selected.registry, scores=selected.scores, roles=selected.roles)
 
     # ── Free-form path: LLM orchestrator decides the plan ──────────────────
     shortlist = _routable_registry(reps, selected.registry, scores=selected.scores)
