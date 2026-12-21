@@ -335,7 +335,7 @@ class StoredPlan(BaseModel):
 # verdict about the agent: `simulated_worker` is a built-in agent whose worker
 # still simulates its output (a buyer is never charged for that), and
 # `external_not_routed` is an external operator agent left out while plans use
-# only the built-in agents (`PLANNER_ROUTE_EXTERNAL`). `no_image_input` is a
+# only the built-in agents (`ROUTING_MODE=off`). `no_image_input` is a
 # vision.ocr step the planner proposed for a request with no image to read,
 # and `no_step_input` any other proposed step the run loop would predictably
 # not attempt for want of its input (a review with no code.gen build, a seal
