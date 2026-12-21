@@ -60,8 +60,10 @@ def test_every_guard_call_is_booked_to_its_case(cases, tmp_path):
 
 class _Step(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    role: str
     agent_id: str
     rationale: str
+    reason: str
     est_eta_seconds: float
     tier: str
 
