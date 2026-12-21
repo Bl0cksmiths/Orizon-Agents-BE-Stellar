@@ -7,9 +7,10 @@ named it back — which the clamp in `decompose()` now drops, but only after an
 LLM call was spent on a plan that then falls back to something the buyer did
 not ask for. The instructions are the cheaper place to be right.
 
-These pin the two sentences that matter rather than the whole prompt, so the
-prose can be edited freely around them. Whitespace is normalized first, since
-the constant is wrapped for reading.
+Since S2-23 they name no agent at all: a build goes to the listed agent that
+fits it best. These pin the sentences that matter rather than the whole
+prompt, so the prose can be edited freely around them. Whitespace is
+normalized first, since the constant is wrapped for reading.
 """
 
 from __future__ import annotations
@@ -33,12 +34,13 @@ def test_the_planner_is_told_only_listed_ids_may_be_used() -> None:
     assert orchestrator_agent.instructions == INSTRUCTIONS
 
 
-def test_the_code_gen_preference_holds_only_while_it_is_listed() -> None:
+def test_a_build_goes_to_the_best_fit_never_to_a_named_agent() -> None:
     text = _text()
 
-    assert "if `code.gen` (agt_11c0) appears in AVAILABLE_AGENTS, prefer it" in text
-    assert "if it does not appear, it is unavailable for this request" in text
-    assert "pick the listed agent whose skills best fit the build" in text
-    # The conditional is the ONLY place the id appears, so no other sentence
-    # can reinstate the standing order the floor has to fight.
-    assert text.count("agt_11c0") == 1
+    # The old standing order for code.gen is gone altogether (S2-23): the
+    # instructions name no agent, so no sentence can reinstate a preference
+    # the floor or the score has to fight.
+    assert "prefer it" not in text
+    assert "agt_" not in text
+    assert "use the listed agent whose skills best fit the build" in text
+    assert "who runs an agent is never a reason to choose it" in text
