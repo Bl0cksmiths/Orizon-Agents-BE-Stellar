@@ -64,6 +64,7 @@ EXIT_UNKNOWN_OUTCOME = 6  # sent, outcome unknown: state read back, run stopped
 EXIT_VERIFY_FAILED = 7  # the chain does not show what the API says happened
 EXIT_TIMED_OUT = 8  # waited the full budget for a state that never came
 EXIT_RESUME_CONFLICT = 9  # the evidence dir holds a run this invocation would clobber
+EXIT_SELECTION_MISSING = 10  # --expect-selection: a step's selection record does not hold; nothing signed
 
 
 @dataclass(frozen=True)
