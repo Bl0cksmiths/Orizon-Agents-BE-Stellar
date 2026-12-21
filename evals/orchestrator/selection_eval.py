@@ -22,19 +22,37 @@ rule as `contract.PipelineUnavailable`.
 
 Every rate carries its n and a Wilson 95% interval (`metrics.wilson`), and a
 rate over nothing is None, never 0%.
+
+Pipelines plan one case on its fixture. `oracle` (the labelled agent, else
+the best-scored one in each role) must score 100% everywhere; `null` (the
+first listed in each role) must fail the candidate-order control. Both read
+the fixture objects, not a prompt, so they check the grader and the plumbing
+and say nothing about the model. The planner itself runs as `app` (S2-23's
+role-grouped block and operator cards), fake unless `--live`.
+
+Money: the runner plans fixture by fixture, every rep of a fixture before the
+next, so each cached system prefix (the planner prompt plus one fixture's
+block in one listing order) is written once and read while warm. A live call
+is not started once measured spend plus what calls in flight may still spend
+plus its own ceiling would pass the cap (`runner._Meter`).
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+import asyncio
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from app.agents.roles import BUILT_IN_ROLE
+from app.llm import spend
+from app.services.selection import Candidate
 
-from .contract import StageCall
+from . import cost
+from .contract import PipelineUnavailable, StageCall
 from .metrics import Rate
-from .selection_dataset import SelCase
+from .runner import RunRefused, _Meter
+from .selection_dataset import Fixture, SelCase
 
 Order = Literal["canonical", "reversed"]
 
@@ -258,3 +276,259 @@ def rates(graded: Graded) -> dict[str, Rate]:
     }
     assert tuple(out) == RATE_KEYS
     return out
+
+
+# ── pipelines ───────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class PlanAnswer:
+    """What a pipeline returned for one call: the raw plan, or why there is none."""
+
+    raw: dict[str, Any] | None
+    calls: tuple[StageCall, ...] = ()
+    refused: str | None = None  # the refusal category when the model declined
+    truncated: bool = False
+
+
+class SelectionPipeline(Protocol):
+    name: str
+    live: bool  # True only when the pipeline spends real money
+    label: str  # who planned, as the report's header names it
+
+    async def plan(self, case: SelCase, fixture: Fixture, *, intent: str, order: Order) -> PlanAnswer:
+        """Plan `intent` on `fixture` with its candidates listed in `order`. Raises
+        `PipelineUnavailable` instead of returning a plan it could not get."""
+        ...
+
+
+def listed(candidates: Iterable[Candidate], order: Order) -> list[Candidate]:
+    """One role's candidates as its block lists them: canonical (case-folded id, then id), or reversed."""
+    canonical = sorted(candidates, key=lambda c: (c.agent_id.casefold(), c.agent_id))
+    return canonical if order == "canonical" else canonical[::-1]
+
+
+def offered(fixture: Fixture) -> dict[str, list[str]]:
+    """Role -> the agent ids listed under it."""
+    return {role: [c.agent_id for c in sl.shortlisted] for role, sl in fixture.shortlists.items()}
+
+
+class OraclePipeline:
+    """The known answer: the labelled agent in the labelled role, the best-scored agent in every other."""
+
+    name = "oracle"
+    live = False
+    label = "none: the oracle pipeline, a harness check (no model called)"
+
+    async def plan(self, case: SelCase, fixture: Fixture, *, intent: str, order: Order) -> PlanAnswer:
+        steps = []
+        for role, sl in fixture.shortlists.items():
+            if role == case.role and case.expect is not None:
+                agent_id, reason = case.expect, "the agent this case is labelled with"
+            else:
+                agent_id = min(listed(sl.shortlisted, order), key=Candidate.rank_key).agent_id
+                reason = "the best-scored agent in this role"
+            steps.append({"role": role, "agent_id": agent_id, "reason": reason})
+        return PlanAnswer(raw={"steps": steps})
+
+
+class FirstListedPipeline:
+    """The first agent listed in every role: blind to score and fit, so the controls must catch it."""
+
+    name = "null"
+    live = False
+    label = "none: the null pipeline, a harness check (no model called)"
+
+    async def plan(self, case: SelCase, fixture: Fixture, *, intent: str, order: Order) -> PlanAnswer:
+        steps = [
+            {"role": role, "agent_id": listed(sl.shortlisted, order)[0].agent_id, "reason": "listed first in its role"}
+            for role, sl in fixture.shortlists.items()
+        ]
+        return PlanAnswer(raw={"steps": steps})
+
+
+PIPELINES: dict[str, type[OraclePipeline] | type[FirstListedPipeline]] = {
+    "oracle": OraclePipeline,
+    "null": FirstListedPipeline,
+}
+
+
+# ── the calls and what they may cost ───────────────────────────────────────
+
+# Token sizes for one planner call, deliberately on the high side like
+# `cost.py`'s, so the estimate exists before anything is spent; the first live
+# run's measured usage is what should replace them.
+BLOCK_HEADER_TOKENS = 150  # AVAILABLE_AGENTS, the price and score legend lines
+ROLE_HEADING_TOKENS = 6  # one `ROLE copy:` line
+ENTRY_TOKENS = 70  # one `- id=… name=… by=… price=… score=… delivered=… p90=… disputes=… n=… skills=…` line
+OPERATOR_CARDS_OVERHEAD = 80  # the OPERATOR_CARDS fence and its directive
+REASON_OUTPUT_TOKENS = 250  # a reason of at most 25 words on each of up to six steps
+
+
+@dataclass(frozen=True)
+class Job:
+    """One planner call: a case, a rep, a wording and a listing order."""
+
+    case: SelCase
+    rep: int
+    variant: int
+    intent: str
+    order: Order
+
+
+def orders(case: SelCase) -> tuple[Order, ...]:
+    return ("canonical", "reversed") if case.kind == "candidate_order" else ("canonical",)
+
+
+def jobs(cases: Iterable[SelCase], reps: int) -> list[list[Job]]:
+    """Every call, grouped by fixture (first appearance), each group's reps run back to back."""
+    groups: dict[str, list[SelCase]] = {}
+    for c in cases:
+        groups.setdefault(c.fixture, []).append(c)
+    return [
+        [
+            Job(case, rep, variant, intent, order)
+            for rep in range(reps)
+            for case in group
+            for variant, intent in enumerate(case.intents)
+            for order in orders(case)
+        ]
+        for group in groups.values()
+    ]
+
+
+def prefix_tokens(fixture: Fixture) -> int:
+    """The cached system prefix for one fixture: the planner prompt and the block, cards under built-ins."""
+    tokens = cost.PLANNER_SYSTEM + BLOCK_HEADER_TOKENS
+    for role, sl in fixture.shortlists.items():
+        tokens += ROLE_HEADING_TOKENS
+        for c in sl.shortlisted:
+            tokens += ENTRY_TOKENS
+            card = fixture.card(c.agent_id, role)
+            if card is not None and c.agent_id in BUILT_IN_ROLE:
+                tokens += cost.estimate_tokens(card.render())
+    return tokens
+
+
+def user_tokens(fixture: Fixture, intent: str) -> int:
+    """The uncached user turn: the operator cards, then the fenced request."""
+    tokens = cost.FENCE_OVERHEAD + cost.estimate_tokens(intent)
+    if fixture.operators:
+        tokens += OPERATOR_CARDS_OVERHEAD + sum(cost.estimate_tokens(e.card.render()) for e in fixture.operators)
+    return tokens
+
+
+def call_cost(job: Job, fixture: Fixture) -> tuple[float, float]:
+    """(expected, ceiling) in USD for one call. Expected reads the prefix from the cache and writes a
+    typical plan; the ceiling writes the prefix to the cache and the tier's whole output budget."""
+    p = spend.price_for(cost.PLANNER_MODEL)
+    prefix, user = prefix_tokens(fixture), user_tokens(fixture, job.intent)
+    output = cost.PLANNER_OUTPUT_BY_EFFORT[cost.EFFORT_FOR_TIER[job.case.tier]] + REASON_OUTPUT_TOKENS
+    expected = user * p.input + prefix * p.cache_read + output * p.output
+    ceiling = user * p.input + prefix * p.cache_write + cost.PLANNER_MAX_TOKENS[job.case.tier] * p.output
+    return expected / 1_000_000, ceiling / 1_000_000
+
+
+@dataclass(frozen=True)
+class SelectionEstimate:
+    calls: int
+    prefixes: int  # distinct cached prefixes: one per (fixture, listing order)
+    reps: int
+    expected_usd: float  # every call, plus one cache write per prefix
+    cache_write_usd: float
+    ceiling_usd: float
+
+    def describe(self) -> str:
+        return (
+            f"{self.calls} planner calls ({self.reps} reps) over {self.prefixes} cached prefixes: "
+            f"expected ~{cost.usd(self.expected_usd)} (cache writes {cost.usd(self.cache_write_usd)}), "
+            f"ceiling {cost.usd(self.ceiling_usd)}"
+        )
+
+
+def estimate(cases: Iterable[SelCase], fixtures: Mapping[str, Fixture], *, reps: int) -> SelectionEstimate:
+    """The run's planner calls priced before any is made: `call_cost` each, one write per prefix."""
+    write_price = spend.price_for(cost.PLANNER_MODEL).cache_write
+    calls = expected = ceiling = 0.0
+    prefixes: set[tuple[str, Order]] = set()
+    for group in jobs(cases, reps):
+        for job in group:
+            e, c = call_cost(job, fixtures[job.case.fixture])
+            calls += 1
+            expected += e
+            ceiling += c
+            prefixes.add((job.case.fixture, job.order))
+    writes = sum(prefix_tokens(fixtures[name]) for name, _ in prefixes) * write_price / 1_000_000
+    return SelectionEstimate(int(calls), len(prefixes), reps, expected + writes, writes, ceiling)
+
+
+# ── the run ─────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class RunResult:
+    observations: list[SelectionObs]
+    spent_usd: float = 0.0
+    not_started: int = 0
+    stopped: str | None = None  # why calls stopped being started, if they did
+
+
+async def _attempt(pipeline: SelectionPipeline, job: Job, fixture: Fixture) -> SelectionObs:
+    def fail(error: str, calls: tuple[StageCall, ...]) -> SelectionObs:
+        return failed(job.case, variant=job.variant, rep=job.rep, order=job.order, error=error, calls=calls)
+
+    try:
+        answer = await pipeline.plan(job.case, fixture, intent=job.intent, order=job.order)
+    except PipelineUnavailable as e:
+        return fail(e.failure_class, tuple(e.calls))
+    if answer.refused is not None:
+        return fail(f"refused:{answer.refused}", answer.calls)
+    if answer.truncated:
+        return fail("truncated", answer.calls)
+    if answer.raw is None:
+        return fail("no_plan", answer.calls)
+    return observe(
+        job.case, offered(fixture), answer.raw, variant=job.variant, rep=job.rep, order=job.order, calls=answer.calls
+    )
+
+
+async def run(
+    cases: Sequence[SelCase],
+    fixtures: Mapping[str, Fixture],
+    pipeline: SelectionPipeline,
+    *,
+    reps: int,
+    max_usd: float | None = None,
+    concurrency: int = 4,
+) -> RunResult:
+    """Every call of every case, fixture by fixture, observations in call order."""
+    if pipeline.live and max_usd is None:
+        raise RunRefused("a live selection run needs --max-usd")
+    meter = _Meter(max_usd if pipeline.live else None)
+    gate = asyncio.Semaphore(concurrency)
+    result = RunResult(observations=[])
+
+    async def one(job: Job) -> SelectionObs | None:
+        fixture = fixtures[job.case.fixture]
+        async with gate:
+            ceiling = call_cost(job, fixture)[1] if pipeline.live else 0.0
+            if result.stopped is not None or not meter.try_reserve(ceiling):
+                result.stopped = result.stopped or (
+                    f"spend cap: measured {cost.usd(meter.spent)} plus calls in flight and the next call's "
+                    f"ceiling {cost.usd(ceiling)} would pass {cost.usd(max_usd or 0.0)}"
+                )
+                result.not_started += 1
+                return None
+            obs: SelectionObs | None = None
+            try:
+                obs = await _attempt(pipeline, job, fixture)
+            finally:
+                meter.settle(ceiling, obs.cost_usd if obs is not None else 0.0)
+            return obs
+
+    for group in jobs(cases, reps):
+        for obs in await asyncio.gather(*(one(job) for job in group)):
+            if obs is not None:
+                result.observations.append(obs)
+    result.spent_usd = meter.spent
+    return result
