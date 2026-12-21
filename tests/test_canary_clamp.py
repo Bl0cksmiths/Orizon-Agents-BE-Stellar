@@ -19,8 +19,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from planned import planned
 
-from app.agents.orchestrator import ModelPlan, PlannedStep
+from app.agents.orchestrator import ModelPlan
 from app.config import settings
 from app.llm.testing import FakeClaude, FakeJev, choice, score
 from app.schemas import Agent, Plan, PlanStep
@@ -288,7 +289,8 @@ def test_the_claude_planner_caps_a_canary_agent(externals, claude_on, fake_claud
     fake_jev.answer({"same_request": 0.92}, purpose="guard.spec.same")
     plan = ModelPlan(
         steps=[
-            PlannedStep(agent_id=a, rationale=f"part {i}", est_eta_seconds=1.0, tier="moderate")
+            # Both externals list `code` and `html`, so selection places them in build_web.
+            planned(a, f"part {i}", role="build_web")
             for i, a in enumerate([CANARY, CANARY, ADMITTED])
         ]
     )
