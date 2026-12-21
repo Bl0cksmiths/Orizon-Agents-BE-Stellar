@@ -219,7 +219,7 @@ def test_nothing_is_read_or_capped_while_admission_is_disabled(externals, monkey
 def test_a_plan_with_no_external_agents_in_reach_reads_nothing(externals, monkeypatch):
     # External routing off and no watched mirror rows: the id set is empty,
     # and an empty set costs no query.
-    monkeypatch.setattr(settings, "planner_route_external", False)
+    monkeypatch.setattr(settings, "routing_mode", "off")
     admission._mirror.clear()
     asked: list[Any] = []
     real = admission.plan_states
