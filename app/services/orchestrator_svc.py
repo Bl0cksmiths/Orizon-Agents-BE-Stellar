@@ -45,6 +45,9 @@ from ..schemas import (
     PlanModels,
     PlanStage,
     PlanStep,
+    SelectionCandidate,
+    SelectionPath,
+    StepSelection,
     StoredPlan,
     TierModels,
     UnderstoodSpec,
@@ -2044,6 +2047,96 @@ def _compose(steps: Sequence[_Kept], intent: str) -> _Composed:
         logger.info("dropped a %s step: %s", agent.name, missing)
         notices.append(no_image_exclusion(agent) if missing is _NO_IMAGE else no_input_exclusion(agent, missing))
     return _Composed(_handoff_order(kept), notices)
+
+
+# ── The selection record (S2-24) ──────────────────────────────────────────
+#
+# Every served step carries how its agent was selected: its role, the reason,
+# the path, and the candidates selection weighed for that role — built from
+# the decompose's own role shortlists (`_select`), never scored again, so the
+# record shows exactly the numbers the plan was ranked on.
+
+# The most excluded candidates one step's record lists; `excluded_more` counts the rest.
+SELECTION_EXCLUDED_CAP = 16
+_KIT_REASON = "the curated kit's agent for this role"
+_SUBSTITUTE_REASON = "stands in for the kit's agent for this role, which is below the reputation floor"
+_BACKSTOP_REASON = "the kit's agent for this role, kept below the reputation floor so the plan stays workable"
+_FALLBACK_REASON = "the planner returned no usable step, so the top-ranked offered agent takes it"
+
+
+def _scored_as(agent_id: str, role: str, roles: Mapping[str, selection.RoleShortlist]) -> selection.Candidate | None:
+    """The chosen agent's candidate: in the step's role, else in the first role it was scored in.
+
+    A kit substitute fills a role it may not have; it is recorded with the
+    numbers selection gave it in a role of its own, never re-scored.
+    """
+    ordered = [roles[role]] if role in roles else []
+    ordered += [listed for name, listed in roles.items() if name != role]
+    for listed in ordered:
+        for c in (*listed.shortlisted, *listed.excluded):
+            if c.agent_id == agent_id:
+                return c
+    return None
+
+
+def _record_candidate(c: selection.Candidate, *, shortlisted: bool, chosen: bool) -> SelectionCandidate:
+    """`c` as a plan step lists it: S2-13's record less `owner`, plus the four facts the card reads."""
+    record = c.to_record()
+    del record["owner"]
+    agent = state.agents.get(c.agent_id)
+    return SelectionCandidate.model_validate(
+        {
+            **record,
+            "shortlisted": shortlisted,
+            "chosen": chosen,
+            # `_with_executor`'s rule: a local worker is ours, anything else an operator's endpoint.
+            "executor": "built_in" if get_worker(c.agent_id) is not None else "external",
+            "agent_name": agent.name if agent is not None else c.agent_id,
+        }
+    )
+
+
+def _with_selection(
+    step: PlanStep,
+    *,
+    role: str,
+    reason: str,
+    path: SelectionPath,
+    exploration: bool,
+    roles: Mapping[str, selection.RoleShortlist],
+) -> PlanStep:
+    """`step` stamped with its role and the record of how its agent was selected.
+
+    The candidates: the role's shortlist in selection's order; the chosen
+    agent, if it was not on it (a kit substitute, a backstop built-in or a
+    fallback); then the role's excluded candidates in selection's order, the
+    chosen one left out, at most SELECTION_EXCLUDED_CAP of them. The chosen
+    agent is listed exactly once and never cut. An agent selection never
+    scored (which no path routes to) is recorded with no candidate row, and
+    logged, rather than given made-up numbers.
+    """
+    listed = roles.get(role)
+    on_list = {(name, c.agent_id) for name, sl in roles.items() for c in sl.shortlisted}
+    chosen = _scored_as(step.agent_id, role, roles)
+    if chosen is None:
+        logger.warning("selection record: %s was not scored in any role; step recorded without it", step.agent_id)
+    rows = list(listed.shortlisted) if listed is not None else []
+    if chosen is not None and all(c.agent_id != chosen.agent_id for c in rows):
+        rows.append(chosen)
+    excluded = [c for c in (listed.excluded if listed is not None else ()) if c.agent_id != step.agent_id]
+    rows += excluded[:SELECTION_EXCLUDED_CAP]
+    record = StepSelection(
+        role=role,
+        reason=reason,
+        path=path,
+        exploration=exploration,
+        candidates=[
+            _record_candidate(c, shortlisted=(c.role, c.agent_id) in on_list, chosen=c.agent_id == step.agent_id)
+            for c in rows
+        ],
+        excluded_more=max(0, len(excluded) - SELECTION_EXCLUDED_CAP),
+    )
+    return step.model_copy(update={"role": role, "selection": record})
 
 
 def _finish_free_form(
