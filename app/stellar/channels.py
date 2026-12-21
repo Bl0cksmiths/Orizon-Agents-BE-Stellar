@@ -42,6 +42,7 @@ from typing import Any, Literal, TypeVar
 
 from stellar_sdk import Account, Keypair, TransactionBuilder
 from stellar_sdk import xdr as stellar_xdr
+from stellar_sdk.exceptions import AccountNotFoundException
 from stellar_sdk.fee_bump_transaction_envelope import FeeBumpTransactionEnvelope
 from stellar_sdk.soroban_rpc import SendTransactionStatus
 from stellar_sdk.transaction_envelope import TransactionEnvelope
@@ -64,6 +65,8 @@ QUARANTINE_MARGIN_SECONDS = 15.0
 # How long a channel the network reports occupied is left alone. The other
 # transaction lands within a ledger or two, or expires within its own window.
 OCCUPIED_BACKOFF_SECONDS = 10.0
+# How long the boot check waits for one channel's account.
+VERIFY_TIMEOUT_SECONDS = 10.0
 # Rebuilds on one channel after the network says its sequence number is stale.
 MAX_SEQ_RETRIES = 2
 # The fee bump's inclusion fee per operation, which the network's base fee is.
@@ -522,6 +525,40 @@ def snapshot() -> dict[str, Any]:
     """The pool's counts for `/readiness`. Builds no pool: before the first
     submit it describes the one the settings would build, all free."""
     return (_pool or ChannelPool.from_settings()).snapshot()
+
+
+async def verify_on_ledger() -> None:
+    """Read each channel's account once, at boot: one the ledger does not hold is disabled.
+
+    A background task of the lifespan; never on `/readiness`, never Postgres.
+    One read per channel on the read profile, each bounded. A channel that
+    could not be read stays in the pool (its first submit reads it again); a
+    missing one is disabled, with a WARNING naming it, until the next boot.
+    Single mode reads nothing.
+    """
+    pool = get_pool()
+    if not pool.fee_bump:
+        return
+    for ch in pool.channels:
+        key = ch.public_key
+        try:
+            await asyncio.wait_for(asyncio.to_thread(_load_account, key), VERIFY_TIMEOUT_SECONDS)
+        except AccountNotFoundException:
+            ch.state = "disabled"
+            logger.warning(
+                "channel account %s does not exist on the ledger: disabled until the next boot", sc._short(key)
+            )
+        except Exception as e:
+            logger.warning(
+                "channel account %s could not be checked at boot (%s: %s); left in the pool",
+                sc._short(key),
+                type(e).__name__,
+                e,
+            )
+
+
+def _load_account(public_key: str) -> Account:
+    return sc._server().load_account(public_key)
 
 
 def _reset_for_tests() -> None:
