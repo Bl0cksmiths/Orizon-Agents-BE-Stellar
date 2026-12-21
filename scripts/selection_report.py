@@ -21,7 +21,7 @@ A decompose scores `registry.routable`. Offline, the report can apply two of
 its filters, listed (not delisted) and bound (or built-in), and it prints the
 rest as not evaluated: endpoint reachability, the worker policy (simulated or
 Claude-only built-ins) and admission rows. An external is `routing_off` while
-this machine's PLANNER_ROUTE_EXTERNAL is off, as it ships. The floor is the
+this machine's ROUTING_MODE is `off`, as it ships. The floor is the
 API's. A superseded read does not cross the API, so it scores as stale here.
 
 The DSN defaults to DATABASE_URL.
@@ -123,7 +123,7 @@ def render(built: Built) -> str:
     lines = [
         f"selection report: {built.agents} listed agents, {built.candidates} listed and bound, "
         f"floor_bps={built.floor_bps}",
-        f"settings: planner_route_external={settings.planner_route_external} "
+        f"settings: routing_mode={settings.routing_mode} "
         f"admission_enabled={settings.admission_enabled} exploration_slots={settings.exploration_slots} "
         f"owner_share_cap={settings.owner_share_cap}",
         "metrics: " + (NO_METRICS if built.metrics_rows is None else f"{built.metrics_rows} rows"),

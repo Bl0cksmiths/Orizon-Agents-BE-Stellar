@@ -334,9 +334,9 @@ class Settings(BaseSettings):
     # ── Admission gate (S2-10, ADR 0018) ──────────────────────
     # Off (the default): no probe runs, the admission routes answer 503
     # `admission_disabled`, bind and unbind touch no admission table, and
-    # nothing reads Postgres for admission at boot. Routing is unaffected
-    # either way this week — PLANNER_ROUTE_EXTERNAL still decides whether any
-    # external agent is planned; S2-24 replaces it with per-agent admission.
+    # nothing reads Postgres for admission at boot. On its own it routes
+    # nobody: ROUTING_MODE decides whether admitted outside agents are planned,
+    # and `admitted` refuses to boot without this gate (S2-24).
     # Set in the Render dashboard only, never in render.yaml.
     admission_enabled: bool = False
 
@@ -727,12 +727,28 @@ class Settings(BaseSettings):
     # grew with every bound agent; past this many that cleared the floor, the
     # best-scored are listed. Never below the starvation backstop's minimum.
     decompose_prompt_max_agents: int = 24
-    # Whether a plan may route to EXTERNAL agents (bound operator endpoints).
-    # Off: plans use only the platform's own built-in agents, and every listed
-    # external agent is reported on the plan card as `external_not_routed`.
-    # On: externals compete on merit again, under the reputation floor and the
-    # reachability check, exactly as before this switch existed.
-    planner_route_external: bool = False
+    # Which outside agents a plan may route to (S2-24, CANON §5).
+    # off: none — plans use the platform's built-in agents only, and the plan
+    # card says so once (`external_not_routed`).
+    # admitted: a bound outside agent while its admission state is canary or
+    # admitted (S2-10/S2-11); it still faces the selection score, the role
+    # shortlist and the planner, and canary caps and demotion apply.
+    # Set in the Render dashboard; `off` is the undo, with no new build.
+    routing_mode: Literal["off", "admitted"] = "off"
+
+    @model_validator(mode="after")
+    def _routing_needs_admission(self) -> "Settings":
+        """Refuse `admitted` routing with the admission gate off.
+
+        With the gate off no agent is probed, so every outside agent reads
+        `bound` and the mode would route nobody while claiming to route on
+        admission. Turn routing off first (or change both in one save): a
+        refused boot on Render is an outage.
+        """
+        if self.routing_mode == "admitted" and not self.admission_enabled:
+            raise ValueError("ROUTING_MODE=admitted requires ADMISSION_ENABLED=true")
+        return self
+
     # Canary exposure and demotion (S2-11, CANON §5, ADR 0018). Inert unless
     # ADMISSION_ENABLED is on, and then only for external agents. A `canary`
     # agent takes at most CANARY_STEPS_PER_DAY buyer steps per UTC day,

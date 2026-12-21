@@ -117,12 +117,15 @@ services:
       # run. 0 pauses it outright.
       - key: LLM_DAILY_SPEND_CAP_USD
         value: "10"
-      # Whether plans may route to external operator agents. false: only the
-      # platform's built-in agents, and each listed external agent is named on
-      # the plan card as external_not_routed; true: externals compete under
-      # the reputation floor and the reachability check.
-      - key: PLANNER_ROUTE_EXTERNAL
-        value: "false"
+      # Which outside operator agents plans may route to (S2-24). off: none,
+      # only the platform's built-in agents, and the plan card says so once
+      # (external_not_routed); admitted: a bound agent whose admission state
+      # is canary or admitted, under the selection score. admitted refuses to
+      # boot without ADMISSION_ENABLED=true. The owner sets admitted in the
+      # dashboard at the deploy; off is the undo (Save and deploy, no build).
+      # PLANNER_ROUTE_EXTERNAL is retired: a leftover value is ignored.
+      - key: ROUTING_MODE
+        value: "off"
 
       # ── Stellar (mainnet — production) ─────────────────────────────────
       # Mainnet is the production target; testnet values live in

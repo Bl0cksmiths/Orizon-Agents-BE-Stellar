@@ -295,9 +295,9 @@ def metrics_record(m: AgentMetrics | None, c: Components, *, verdict: Verdict, q
 
 # Why a candidate is not on its role's shortlist. Gates first, in the order
 # they are applied (the first that holds is the reason), then the two the
-# shortlist itself decides. `routing_off` comes before every other gate: in
-# Week 1 an external agent is scored for the report only (S2-24 swaps it for
-# ROUTING_MODE). Named apart from `schemas.ExclusionReason`, the plan card's
+# shortlist itself decides. `routing_off` comes before every other gate: while
+# ROUTING_MODE is `off` an external agent is scored for the record and the
+# report only. Named apart from `schemas.ExclusionReason`, the plan card's
 # floor vocabulary, which spells its codes differently.
 SelectionExclusion = Literal[
     "routing_off",
@@ -712,7 +712,7 @@ def _judge(
     quality = _quality(rep, agent_id=agent.id, built_in=built_in, now=now)
 
     exclusion: SelectionExclusion | None = None
-    if not built_in and not settings.planner_route_external:
+    if not built_in and settings.routing_mode == "off":
         exclusion = "routing_off"
     elif price is None:
         exclusion = "unpriced"

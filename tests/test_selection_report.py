@@ -149,7 +149,7 @@ def test_every_role_is_reported_with_its_shortlist() -> None:
     assert [c.agent_id for c in copy.shortlisted] == ["agt_01h8"]
     assert copy.shortlisted[0].metrics.dispatches == 12
     assert "reachability: not evaluated offline" in text
-    assert "planner_route_external=False" in text
+    assert "routing_mode=off" in text
     assert "floor_bps=5500" in text
 
 

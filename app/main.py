@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import AsyncIterator
@@ -49,6 +50,7 @@ from .routers import (
     tasks,
     trace,
 )
+from .routers import selection as selection_routes
 from .routers.agents import NEXT_CURSOR_HEADER, REGISTRY_COUNT_HEADER, REGISTRY_SYNCED_HEADER, TOTAL_COUNT_HEADER
 from .routers.health import HealthResponse, health_payload
 from .routers.health import router as health_router
@@ -83,6 +85,7 @@ from .services import (
     registry_sync,
     reputation_svc,
     selection,
+    selection_store,
     snapshots,
     task_persistence,
     task_warmup,
@@ -216,6 +219,26 @@ def _report_cold_start_routability() -> None:
     )
 
 
+# The setting ROUTING_MODE replaced (S2-24). Settings ignores unknown keys, so
+# without this line a value left in the dashboard would be dropped in silence.
+RETIRED_ROUTING_KEY = "PLANNER_ROUTE_EXTERNAL"
+
+
+def _warn_on_retired_routing_key() -> None:
+    """Warn once, at boot, when the environment still sets the retired PLANNER_ROUTE_EXTERNAL.
+
+    Ignored, never refused: a refused boot on Render is an outage, and the
+    value no longer decides anything. Its value is never printed. The mode in
+    force is on `/readiness.selection.routing_mode`.
+    """
+    if RETIRED_ROUTING_KEY in os.environ:
+        logger.warning(
+            "%s is retired and ignored; routing follows ROUTING_MODE=%s. Delete it from the dashboard.",
+            RETIRED_ROUTING_KEY,
+            settings.routing_mode,
+        )
+
+
 # How long boot holds the first request for the bound-id set (see lifespan).
 BOOT_BINDING_LOAD_BUDGET_SECONDS = 3.0
 
@@ -269,6 +292,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # line and /readiness's `cold_start`, which has to be asked — so it is
     # stated before anything else can bury it.
     _report_cold_start_routability()
+    # A dashboard that still sets the switch ROUTING_MODE replaced (S2-24).
+    _warn_on_retired_routing_key()
     # Resolve the dispute store now, so its line (postgres, or the in-memory
     # fallback at WARNING) is in the boot log rather than inside whichever
     # request first touches a settlement or a dispute — on a quiet instance
@@ -443,6 +468,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # admission probes that note liveness stopped at the top of the shutdown.
     await drain_outcomes()
     await close_metrics_store()
+    # The selection record store's pool (S2-24); a no-op in memory. Rows a
+    # failed write left queued are counted in the log, not retried here.
+    await selection_store.close_selection_store()
     # The dispute store's pool, on the same terms: also a no-op in-memory, and
     # also the one place its Postgres connections are handed back — a settlement
     # is written on the execution path, so this store is live on any deployment
@@ -776,6 +804,7 @@ app.include_router(agents.router, prefix="/api", responses=_ERROR_RESPONSES)
 # shaped so they cannot collide with GET /agents/{agent_id} at any position.
 app.include_router(binding.router, prefix="/api", responses=_ERROR_RESPONSES)
 app.include_router(admission.router, prefix="/api", responses=_ERROR_RESPONSES)
+app.include_router(selection_routes.router, prefix="/api", responses=_ERROR_RESPONSES)
 app.include_router(orchestrator.router, prefix="/api", responses=_ERROR_RESPONSES)
 app.include_router(tasks.router, prefix="/api", responses=_ERROR_RESPONSES)
 # After tasks.router, which owns the other `/tasks/{task_id}/...` reads. Order
@@ -1103,6 +1132,9 @@ class SelectionReadiness(BaseModel):
     one role; `roles` the roles with at least one agent shortlisted. Counts
     only: no agent id reaches this unauthenticated route. All zero, and
     `computed_at` null, until a decompose has scored since boot.
+
+    `routing_mode` is the ROUTING_MODE in force (S2-24): what an owner reads
+    after each flip, and after an undo, to see which one the process took.
     """
 
     computed_at: float | None
@@ -1111,13 +1143,20 @@ class SelectionReadiness(BaseModel):
     ranked: int
     roles: int
     excluded_by_reason: dict[str, int]
+    routing_mode: Literal["off", "admitted"]
 
 
 def _selection_readiness() -> SelectionReadiness:
     got = selection.coverage()
     if got is None:
         return SelectionReadiness(
-            computed_at=None, routable=0, with_metrics=0, ranked=0, roles=0, excluded_by_reason={}
+            computed_at=None,
+            routable=0,
+            with_metrics=0,
+            ranked=0,
+            roles=0,
+            excluded_by_reason={},
+            routing_mode=settings.routing_mode,
         )
     return SelectionReadiness(
         computed_at=got.computed_at,
@@ -1126,6 +1165,7 @@ def _selection_readiness() -> SelectionReadiness:
         ranked=got.ranked,
         roles=got.roles,
         excluded_by_reason=dict(got.excluded_by_reason),
+        routing_mode=settings.routing_mode,
     )
 
 

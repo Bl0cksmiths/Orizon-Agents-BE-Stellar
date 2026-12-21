@@ -27,7 +27,7 @@ HOUR = 3_600.0
 
 @pytest.fixture(autouse=True)
 def routing_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(settings, "planner_route_external", True)
+    monkeypatch.setattr(settings, "routing_mode", "admitted")
 
 
 def _ext(agent_id: str = "ext_a") -> Agent:
