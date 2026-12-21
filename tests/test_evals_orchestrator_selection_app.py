@@ -207,3 +207,14 @@ def test_a_selection_run_keeps_its_own_spend_ledger(live):
     PlannerPipeline(live=live)
     after = spend.get_ledger()
     assert after is not before and isinstance(after.store, spend.InMemorySpendStore)
+
+
+def test_a_call_that_breaks_the_harness_is_an_error_row_and_the_run_goes_on(shipped, fake_claude):
+    fixtures, cases = shipped
+    picked = [_case(cases, "bs-001")]
+    fake_claude.fail(RuntimeError("a bug in the harness"), purpose="planner")
+    fake_claude.respond_with(lambda request: best_scored_plan(request.system, request.user), purpose="planner")
+    result = asyncio.run(run(picked, fixtures, PlannerPipeline(live=True), reps=3, max_usd=8.0, concurrency=1))
+    graded = grade(picked, result.observations)
+    assert [e.error for e in graded.errors] == ["harness_error:RuntimeError"]
+    assert len(graded.singles) == 2 and result.stopped is None
