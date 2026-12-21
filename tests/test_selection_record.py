@@ -25,7 +25,7 @@ from app.config import settings
 from app.llm.testing import FakeClaude, FakeJev, choice, score
 from app.schemas import Agent, DecomposeResponse, Plan, PlanStep
 from app.seed import seed_registry
-from app.services import binding_registry, orchestrator_svc, reputation_svc, selection
+from app.services import binding_registry, orchestrator_svc, reputation_svc, selection, selection_store
 from app.services.orchestrator_svc import LEGACY_REASON, SELECTION_EXCLUDED_CAP
 from app.services.prompt_improver import SpecDraft
 from app.services.reputation_svc import RepInfo
@@ -326,3 +326,36 @@ def test_the_record_round_trips_through_json(registry, monkeypatch):
     again = DecomposeResponse.model_validate(json.loads(resp.model_dump_json()))
 
     assert again.steps[0].selection == resp.steps[0].selection
+
+
+# ── the 90-day table ───────────────────────────────────────────
+
+
+def _stored_rows(plan_id: str) -> list[selection_store.SelectionRow]:
+    async def go() -> list[selection_store.SelectionRow]:
+        await selection_store.flush()
+        return await selection_store.get_selection_store().plan_rows(plan_id)
+
+    return asyncio.run(go())
+
+
+def test_every_served_step_gets_a_row(registry, monkeypatch):
+    resp = _legacy(monkeypatch, OUTSIDE, "agt_11c0")
+
+    rows = _stored_rows(resp.plan_id)
+
+    assert [(r.step_index, r.plan_steps, r.chosen, r.path) for r in rows] == [
+        (0, 2, OUTSIDE, "legacy"),
+        (1, 2, "agt_11c0", "legacy"),
+    ]
+    (outside,) = [c for c in rows[0].candidates if c["agent_id"] == OUTSIDE]
+    assert (outside["owner"], outside["executor"], "agent_name" in outside) == (OWNER, "external", False)
+
+
+def test_every_kit_step_gets_a_row(registry):
+    resp = asyncio.run(orchestrator_svc.decompose(KIT_INTENT))
+
+    rows = _stored_rows(resp.plan_id)
+
+    assert [r.chosen for r in rows] == [s.agent_id for s in resp.steps]
+    assert {r.path for r in rows} == {"kit"}
