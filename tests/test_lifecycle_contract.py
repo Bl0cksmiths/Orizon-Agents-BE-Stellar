@@ -14,9 +14,11 @@ import time
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 from stellar_sdk import Keypair
 
 import app.stellar.client as sc
+from app.config import settings
 from app.main import app
 from app.services import execution_svc
 from app.services import external_binding as eb
@@ -77,6 +79,13 @@ def test_every_route_the_harness_reads_exists() -> None:
         ("/readiness", "get"),
     ]:
         assert method in paths[path], path
+
+
+def test_the_selection_answers_the_harness_reads_are_the_backends_own(client: TestClient) -> None:
+    """The fake world's `/readiness.selection.routing_mode` and its 404 code, held to the real routes."""
+    assert client.get("/readiness").json()["selection"]["routing_mode"] == settings.routing_mode
+    missing = client.get("/api/plans/pln_00000000/selection")
+    assert (missing.status_code, missing.json()["error"]["code"]) == (404, "plan_selection_not_found")
 
 
 def test_the_headers_the_harness_sends_are_the_ones_the_routes_read() -> None:
