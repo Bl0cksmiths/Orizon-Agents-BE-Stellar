@@ -20,7 +20,7 @@ from ..agents.model_factory import claude_workers
 from ..agents.orchestrator import draft_plan, orchestrator_agent
 from ..agents.registry import get_worker
 from ..agents.role_cards import card_for
-from ..agents.roles import BUILT_IN_ROLE, GENERAL_ROLE, ROLES, roles_for
+from ..agents.roles import BUILD_ROLES, BUILT_IN_ROLE, GENERAL_ROLE, ROLES, roles_for
 from ..agents.workers.base import ModelWorker
 from ..agents.workers.claude_only import ClaudeOnlyWorker
 from ..agents.workers.context import CODE_GEN as CODE_GEN_ROLE
@@ -1824,55 +1824,94 @@ _DEPLOY_ID = "agt_08j2"
 _OCR_ID = "agt_06q4"
 _TRANSLATE_ID = "agt_10b6"
 
-# A step dropped unless the plan holds at least one of these, with what the
-# buyer is told it lacked. code.critic reviews code.gen's single-file HTML
-# only: it declines a code.next project (`code_critic_worker.UNSUPPORTED_ARTIFACT`),
-# so code.next alone gives it nothing to review. deploy.v0 seals either build.
-_NEEDS_ONE_OF: dict[str, tuple[frozenset[str], str]] = {
-    _CRITIC_ID: (frozenset({"agt_11c0"}), "there is no code.gen build to review (it does not review code.next)"),
-    _DEPLOY_ID: (_CODE_BUILDER_IDS, "there is no build to seal"),
-}
+# The critic is dropped unless the plan holds code.gen, and the buyer told why:
+# it reviews code.gen's single-file HTML only, and declines a code.next project
+# (`code_critic_worker.UNSUPPORTED_ARTIFACT`), so code.next alone gives it
+# nothing to review. The seal needs a build of any kind (`_is_build`).
+_CRITIC_NEEDS = "agt_11c0"
+_NO_CRITIC_INPUT = "there is no code.gen build to review (it does not review code.next)"
+_NO_DEPLOY_INPUT = "there is no build to seal"
 
-# A step moved after every one of these the plan holds: the critic after the
-# draft it reviews, the seal after the build it seals and the review of it.
-_RUNS_AFTER: dict[str, frozenset[str]] = {
-    _CRITIC_ID: _CODE_BUILDER_IDS,
-    _DEPLOY_ID: _CODE_BUILDER_IDS | {_CRITIC_ID},
-}
+# The order work flows in, by role: what a step reads comes from roles before
+# it. Images and contracts are read first; findings feed the brief, the brief
+# the copy, the copy the design, ads and translations; all of it feeds a build,
+# which is reviewed and then sealed. An outside agent in no role (only the
+# legacy planner offers one) sits with the content work, before any build.
+_FLOW: tuple[str, ...] = (
+    "image_text",
+    "contract_audit",
+    "research",
+    "brand_brief",
+    "copy",
+    "design",
+    "ads",
+    "translate",
+    GENERAL_ROLE,
+    "build_web",
+    "build_react",
+    "code_review",
+    "deploy",
+)
+_FLOW_RANK: dict[str, int] = {role: i for i, role in enumerate(_FLOW)}
 
 
-def _handoff_order(steps: list[PlanStep]) -> list[PlanStep]:
-    """`steps` reordered so each runs after what `_RUNS_AFTER` says it reads.
+def _is_build(agent_id: str, role: str) -> bool:
+    """Whether a step builds something deploy can seal: a built-in builder's,
+    or an outside agent's under a build role (`_with_inputs` hands deploy the
+    latest build of either)."""
+    return agent_id in _CODE_BUILDER_IDS or (role in BUILD_ROLES and _is_external(agent_id))
 
-    A stable topological sort: at every position, the earliest step (in the
-    model's order) whose producers are all placed goes next, so a plan that
-    already flows forward comes back unchanged and any other moves only the
-    steps it must. Always total: the edges only point from builders to the
-    critic and from both to the seal, so there is no cycle to stall on.
+
+def _reads(reader: _Kept, producer: _Kept) -> bool:
+    """Whether `reader` must run after `producer`: the critic after the
+    builders, the seal after every build and the review of it."""
+    if reader.step.agent_id == _CRITIC_ID:
+        return producer.step.agent_id in _CODE_BUILDER_IDS
+    if reader.step.agent_id == _DEPLOY_ID:
+        return producer.step.agent_id == _CRITIC_ID or _is_build(producer.step.agent_id, producer.role)
+    return False
+
+
+def _handoff_order(kept: list[_Kept]) -> list[_Kept]:
+    """`kept` in one order, whatever order the planner proposed it in (OD-C12, F-027).
+
+    A topological sort: at every position, of the steps whose producers
+    (`_reads`) are all placed, the one earliest in the flow goes next — by
+    role (`_FLOW`), then agent id, then the planner's own order, which only
+    ever separates two steps by the same agent in the same role. Every edge
+    points down the flow, so the sort is total and never stalls; it keeps
+    the edges anyway, so the handoffs hold whatever the flow says.
     """
-    waiting = list(range(len(steps)))
-    after = [
-        {j for j in waiting if steps[j].agent_id in _RUNS_AFTER.get(steps[i].agent_id, frozenset())} for i in waiting
-    ]
+    waiting = list(range(len(kept)))
+    after = [{j for j in waiting if j != i and _reads(kept[i], kept[j])} for i in waiting]
     placed: set[int] = set()
-    order: list[PlanStep] = []
+    order: list[_Kept] = []
     while waiting:
-        nxt = next(i for i in waiting if after[i] <= placed)
+        nxt = min(
+            (i for i in waiting if after[i] <= placed),
+            key=lambda i: (_FLOW_RANK.get(kept[i].role, _FLOW_RANK[GENERAL_ROLE]), kept[i].step.agent_id, i),
+        )
         waiting.remove(nxt)
         placed.add(nxt)
-        order.append(steps[nxt])
+        order.append(kept[nxt])
     return order
 
 
 class _Composed(NamedTuple):
-    steps: list[PlanStep]
+    # The kept steps, held to their handoffs and in flow order, with the
+    # role and reason each was kept with.
+    kept: list[_Kept]
     # One notice per agent whose proposed steps were dropped for want of their
     # input (`no_image_input`, `no_step_input`), in id order — the buyer is
     # told, as for an agent found unreachable mid-plan.
     notices: list[PlanFloorNotice]
 
+    @property
+    def steps(self) -> list[PlanStep]:
+        return [k.step for k in self.kept]
 
-def _missing_input(agent_id: str, present: set[str], intent: str) -> str | None:
+
+def _missing_input(agent_id: str, present: set[str], intent: str, *, build_present: bool) -> str | None:
     """What a proposed step on `agent_id` would lack — None when it has its input.
 
     Every check is one the run loop would otherwise make at dispatch, failing
@@ -1880,10 +1919,12 @@ def _missing_input(agent_id: str, present: set[str], intent: str) -> str | None:
     pure: `has_image_input` judges an image link without fetching it (and with
     no upload context, since decompose takes none), and the translation check
     is `request_signals.has_translation_target`, which only says no when sure.
+    `build_present` is whether the plan holds a build of any kind (`_is_build`).
     """
-    needs = _NEEDS_ONE_OF.get(agent_id)
-    if needs is not None and not needs[0] & present:
-        return needs[1]
+    if agent_id == _CRITIC_ID and _CRITIC_NEEDS not in present:
+        return _NO_CRITIC_INPUT
+    if agent_id == _DEPLOY_ID and not build_present:
+        return _NO_DEPLOY_INPUT
     if agent_id == _OCR_ID and not has_image_input(intent, None):
         return _NO_IMAGE
     if agent_id == _TRANSLATE_ID and not has_translation_target(intent):
@@ -1894,19 +1935,20 @@ def _missing_input(agent_id: str, present: set[str], intent: str) -> str | None:
 _NO_IMAGE = "no image"
 
 
-def _compose(steps: list[PlanStep], intent: str) -> _Composed:
+def _compose(steps: Sequence[_Kept], intent: str) -> _Composed:
     """The clamped plan held to its handoffs: steps with nothing to work on are
     dropped (and the buyer told), and steps that read another step's output
     run after it."""
-    present = {s.agent_id for s in steps}
-    kept: list[PlanStep] = []
+    present = {k.step.agent_id for k in steps}
+    build_present = any(_is_build(k.step.agent_id, k.role) for k in steps)
+    kept: list[_Kept] = []
     dropped: dict[str, str] = {}
-    for step in steps:
-        missing = _missing_input(step.agent_id, present, intent)
+    for k in steps:
+        missing = _missing_input(k.step.agent_id, present, intent, build_present=build_present)
         if missing is None:
-            kept.append(step)
+            kept.append(k)
         else:
-            dropped[step.agent_id] = missing
+            dropped[k.step.agent_id] = missing
     notices = []
     for agent_id, missing in sorted(dropped.items()):
         agent = state.agents.get(agent_id)
@@ -1932,7 +1974,7 @@ def _finish_free_form(
     request check, the understood request, the models, the stage lines); the
     legacy planner passes none and its answer is exactly what it always was.
     """
-    composed = _compose(clamped.steps, intent)
+    composed = _compose(clamped.kept, intent)
     cleaned = composed.steps
     # Whatever left `cleaned` empty — a planner that failed, or one whose every
     # step the clamp or the composition rules discarded — the steps served
