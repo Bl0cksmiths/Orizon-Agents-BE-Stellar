@@ -24,6 +24,13 @@ own history is a single id drifting on a single network, and a check that
 covered testnet alone would leave the identical trap armed on mainnet — which is
 where orizons.xyz actually points.
 
+The escrow the app uses is not always the book's `payment_escrow`. Escrow v2
+was deployed BESIDE v1 on testnet: the book records it as `payment_escrow_v2`
+and keeps v1's id under `payment_escrow` as history, while STELLAR_PAYMENT_ESCROW
+names v2, the escrow that settles (v1's `charge` never could, D-039). So each
+network says which book key stands for a contract where the two differ, and a
+testnet env still naming v1 is drift rather than agreement.
+
 Exit codes: 0 everything agrees, 1 drift found, 2 the check could not run (a
 source was missing or could not be attributed to a network). 2 is a FAILURE, not
 a skip: a check that quietly stops checking when its input disappears is the
@@ -63,6 +70,11 @@ NETWORKS: tuple[str, ...] = ("testnet", "mainnet")
 # (see app/stellar/client.py). They name one chain, so they fold together here
 # rather than being compared as if they were two.
 NETWORK_ALIASES: Mapping[str, str] = {"public": "mainnet"}
+
+# Contract name -> the canonical book key that holds its id, per network, where
+# the two differ. On testnet the app's escrow (STELLAR_PAYMENT_ESCROW) is v2; the
+# book keeps v1 under `payment_escrow` as history.
+CANONICAL_KEY: Mapping[str, Mapping[str, str]] = {"testnet": {"payment_escrow": "payment_escrow_v2"}}
 
 # Which canonical file carries which network. Stated rather than inferred, so a
 # testnet map copied over the mainnet one is caught instead of believed.
@@ -274,10 +286,12 @@ def parse_canonical(text: str, source: str) -> NetworkMap:
     declared = data.get("network")
     if not isinstance(declared, str) or not declared:
         raise DriftCheckError(f'{source} has no "network" key, so its ids cannot be attributed to a network')
+    network = _normalize_network(source, declared)
+    keys = {name: CANONICAL_KEY.get(network, {}).get(name, name) for name in CONTRACTS}
     # Absent contracts are left out rather than defaulted: compare() reports the
     # gap as drift, which is what an id disappearing from the deploy record is.
-    ids = {name: str(data[name]) for name in CONTRACTS if name in data}
-    return {_normalize_network(source, declared): ids}
+    ids = {name: str(data[key]) for name, key in keys.items() if key in data}
+    return {network: ids}
 
 
 def compare(sources: Mapping[str, NetworkMap]) -> Report:
