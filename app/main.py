@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import AsyncIterator
@@ -216,6 +217,26 @@ def _report_cold_start_routability() -> None:
     )
 
 
+# The setting ROUTING_MODE replaced (S2-24). Settings ignores unknown keys, so
+# without this line a value left in the dashboard would be dropped in silence.
+RETIRED_ROUTING_KEY = "PLANNER_ROUTE_EXTERNAL"
+
+
+def _warn_on_retired_routing_key() -> None:
+    """Warn once, at boot, when the environment still sets the retired PLANNER_ROUTE_EXTERNAL.
+
+    Ignored, never refused: a refused boot on Render is an outage, and the
+    value no longer decides anything. Its value is never printed. The mode in
+    force is on `/readiness.selection.routing_mode`.
+    """
+    if RETIRED_ROUTING_KEY in os.environ:
+        logger.warning(
+            "%s is retired and ignored; routing follows ROUTING_MODE=%s. Delete it from the dashboard.",
+            RETIRED_ROUTING_KEY,
+            settings.routing_mode,
+        )
+
+
 # How long boot holds the first request for the bound-id set (see lifespan).
 BOOT_BINDING_LOAD_BUDGET_SECONDS = 3.0
 
@@ -269,6 +290,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # line and /readiness's `cold_start`, which has to be asked — so it is
     # stated before anything else can bury it.
     _report_cold_start_routability()
+    # A dashboard that still sets the switch ROUTING_MODE replaced (S2-24).
+    _warn_on_retired_routing_key()
     # Resolve the dispute store now, so its line (postgres, or the in-memory
     # fallback at WARNING) is in the boot log rather than inside whichever
     # request first touches a settlement or a dispute — on a quiet instance
