@@ -80,6 +80,14 @@ class ChannelBusyError(sc.NotSubmittedError):
     """No channel account came free in time. Raised before anything is built."""
 
 
+class _Occupied(sc.NotSubmittedError):
+    """The network holds another transaction from this channel, or is in surge.
+
+    Internal: `invoke` backs the channel off and leases another, and a caller
+    only ever sees the plain `NotSubmittedError` it has always seen.
+    """
+
+
 @dataclass(eq=False)
 class Channel:
     """One sequence source. `keypair` is None for single mode's slot, which
@@ -125,6 +133,12 @@ class ChannelPool:
     @property
     def mode(self) -> Literal["pool", "single"]:
         return "pool" if self.fee_bump else "single"
+
+    @property
+    def max_switches(self) -> int:
+        """How often one submit may move to another channel: once past every
+        channel, and once more for a channel that freed up meanwhile."""
+        return len(self.channels) + 1
 
     def _take(self, now: float) -> Channel | None:
         """The next free channel in rotation, or None; a quarantine that has run out frees its channel."""
@@ -287,6 +301,7 @@ def send_on_channel(
     args: list[Any],
     *,
     op_signer: Keypair | None = None,
+    retry: Literal["occupied"] | None = None,
 ) -> tuple[str, float]:
     """Build, prepare, sign, fee-bump and send one call on the leased channel `ch`.
 
@@ -296,7 +311,7 @@ def send_on_channel(
     `NotSubmittedError` (a `ContractError` included) when nothing reached the
     network, `InFlightError` carrying the outer hash when it may have.
     `op_signer` is the operation's source and second inner signer; None is
-    the platform key.
+    the platform key. `retry` marks the span of a rebuild on another channel.
     """
     assert ch.keypair is not None, "single mode sends through client._send_server_signed"
     platform = sc._signer_keypair()
@@ -307,6 +322,8 @@ def send_on_channel(
     with sc._rpc_span("submit", label, slow_ms=sc.SLOW_SUBMIT_MS, notable=True) as span:
         span["signer"] = sc._short(signer.public_key)
         span["channel"] = sc._short(ch.keypair.public_key)
+        if retry is not None:
+            span["retry"] = retry
         resyncs_left = MAX_SEQ_RETRIES
         while True:
             if ch.next_seq is None:
@@ -340,7 +357,10 @@ def send_on_channel(
             if sent.status not in sc._SEND_REFUSED:
                 raise sc.InFlightError(f"submit failed: {sent.error_result_xdr}", tx_hash)
             # Refused: the network holds nothing of it, so rebuilding is safe.
-            if _refusal(sent.error_result_xdr) == "bad_seq":
+            refusal = _refusal(sent.status, sent.error_result_xdr)
+            if refusal == "occupied":
+                raise _Occupied(f"submit failed: {sent.error_result_xdr}")
+            if refusal == "bad_seq":
                 ch.next_seq = None
                 if resyncs_left:
                     resyncs_left -= 1
@@ -350,14 +370,23 @@ def send_on_channel(
             raise sc.NotSubmittedError(f"submit failed: {sent.error_result_xdr}")
 
 
-def _refusal(result_xdr: str | None) -> Literal["bad_seq", "final"]:
-    """What a refused send's `TransactionResult` says about the channel.
+def _refusal(status: SendTransactionStatus, result_xdr: str | None) -> Literal["bad_seq", "occupied", "final"]:
+    """What a refused send says about the channel (stellar-core v30's queue rules).
 
+    `occupied`: `TRY_AGAIN_LATER`, which carries no result, or
+    `txINSUFFICIENT_FEE`. The network queues one transaction per inner source,
+    and a channel with another process's transaction pending answers one of
+    those two (the second when the rebuild reuses the queued sequence number);
+    surge pricing answers them too. Back the channel off and lease another;
+    never raise the fee, which would replace the queued transaction.
     `bad_seq`: our sequence number is stale and nothing of the channel's is
-    queued, so a resync and a rebuild are safe. A fee bump reports its inner
-    transaction's code under `txFEE_BUMP_INNER_FAILED`, so both are read.
+    queued, so a resync and a rebuild are safe.
     `final`: anything else, an unreadable answer included; not retried.
+    A fee bump reports its inner transaction's code under
+    `txFEE_BUMP_INNER_FAILED`, so both codes are read.
     """
+    if status == SendTransactionStatus.TRY_AGAIN_LATER:
+        return "occupied"
     try:
         result = stellar_xdr.TransactionResult.from_xdr(result_xdr or "").result
     except Exception:
@@ -365,7 +394,11 @@ def _refusal(result_xdr: str | None) -> Literal["bad_seq", "final"]:
     codes = {result.code}
     if result.code == stellar_xdr.TransactionResultCode.txFEE_BUMP_INNER_FAILED and result.inner_result_pair:
         codes.add(result.inner_result_pair.result.result.code)
-    return "bad_seq" if stellar_xdr.TransactionResultCode.txBAD_SEQ in codes else "final"
+    if stellar_xdr.TransactionResultCode.txBAD_SEQ in codes:
+        return "bad_seq"
+    if stellar_xdr.TransactionResultCode.txINSUFFICIENT_FEE in codes:
+        return "occupied"
+    return "final"
 
 
 async def invoke(
@@ -390,33 +423,50 @@ async def invoke(
 
     Pool mode leases a channel from before the build until the poll ends; a
     channel whose transaction may still land (a timeout, a lost send or poll,
-    a cancelled caller) is quarantined until it cannot. Single mode sends
+    a cancelled caller) is quarantined until it cannot, and a channel the
+    network reports occupied is backed off for another, at most
+    `pool.max_switches` times. Single mode sends
     today's envelope from the platform account, one submit at a time.
     """
     pool = get_pool()
     deadline = time.monotonic() + LEASE_WAIT_SECONDS
     if not pool.fee_bump:
         return await _invoke_single(pool, deadline, contract_id, function_name, args, auth_signer)
-    async with pool.lease(deadline) as ch:
-        send = asyncio.ensure_future(
-            asyncio.to_thread(send_on_channel, ch, contract_id, function_name, args, op_signer=auth_signer)
-        )
-        try:
-            tx_hash, built_at = await _sent(pool, ch, send)
-        except sc.InFlightError:
-            pool.quarantine(ch, time.time())  # built before now, so this outlasts it
-            raise
-        try:
-            result = await sc._poll_final(tx_hash, sc._finalize_invoke)
-        except asyncio.CancelledError:
-            pool.quarantine(ch, built_at)
-            raise
-        except Exception as e:
-            pool.quarantine(ch, built_at)
-            raise sc.InFlightError(f"poll failed: {e}", tx_hash) from e
-        if result.get("status") == "timeout":
-            pool.quarantine(ch, built_at)
-        return result
+    switches = 0
+    retry: Literal["occupied"] | None = None
+    while True:
+        async with pool.lease(deadline) as ch:
+            send = asyncio.ensure_future(
+                asyncio.to_thread(
+                    send_on_channel, ch, contract_id, function_name, args, op_signer=auth_signer, retry=retry
+                )
+            )
+            try:
+                tx_hash, built_at = await _sent(pool, ch, send)
+            except _Occupied as e:
+                # Nothing of ours is held: back this channel off and try another,
+                # inside the same lease deadline.
+                pool.back_off(ch)
+                if switches == pool.max_switches:
+                    raise sc.NotSubmittedError(str(e)) from e
+                switches += 1
+                pool.switches += 1
+                retry = "occupied"
+                continue
+            except sc.InFlightError:
+                pool.quarantine(ch, time.time())  # built before now, so this outlasts it
+                raise
+            try:
+                result = await sc._poll_final(tx_hash, sc._finalize_invoke)
+            except asyncio.CancelledError:
+                pool.quarantine(ch, built_at)
+                raise
+            except Exception as e:
+                pool.quarantine(ch, built_at)
+                raise sc.InFlightError(f"poll failed: {e}", tx_hash) from e
+            if result.get("status") == "timeout":
+                pool.quarantine(ch, built_at)
+            return result
 
 
 async def _invoke_single(
