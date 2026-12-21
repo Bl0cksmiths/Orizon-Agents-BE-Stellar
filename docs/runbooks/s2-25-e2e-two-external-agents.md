@@ -175,24 +175,38 @@ settled outside jobs and no upheld dispute (S2-11, counting v2 settles per
 R-11). If it does not, stop. Run 4 cannot prove merit for an agent still in
 canary.
 
-## Before run 4: the shortlist check (owner, read-only)
+## Before run 4: the shortlist check (QA, GET only)
 
-Read the copy shortlist the deployed backend would score now:
+Read how the deployed backend itself scores the copy role. Its own records
+carry the real admission state and the declared roles. These are the inputs
+the planner will see:
 
 ```bash
-python scripts/selection_report.py --api https://<testnet-be> --json "$PRIV/shortlist-before-run-4.json"
+. "$PRIV/ids.env"
+curl -s "https://<testnet-be>/api/agents/$OP_A/admission" > "$PRIV/admission-before-run-4-$OP_A.json"
+curl -s "https://<testnet-be>/api/agents/$OP_A/selection" > "$PRIV/selection-summary-before-run-4-$OP_A.json"
+jq '.steps[] | select(.selection.role == "copy") | .selection.candidates
+    | map({agent_id, admission, score, lower_bound, rank, exploration, chosen})' \
+  "$PRIV/run-3/selection.json" > "$PRIV/copy-shortlist-at-run-3.json"
 ```
 
-The owner runs it with `DATABASE_URL` already in their own environment. The
-report opens its own read-only connection, runs one bare SELECT, and exits 2
-on any fault. An agent session never fetches, prints or passes the DSN.
+- The admission record must read `admitted`.
+- The copy candidates from run 3's record show op A's score and lower bound
+  next to the built-in's, as the backend scored them for run 3. Run 3's own
+  job has been counted since then, so op A now reads slightly higher. The
+  agent summary's `not_chosen_reasons` (`outscored`, `fit`, `exploration`)
+  shows how op A has lost so far.
+- If op A is level with or ahead of the built-in, or has a fit edge for the
+  run-4 intent (its card's specialty), go ahead.
+- If op A is clearly outscored by a built-in with a longer record and has no
+  fit edge, stop. Report the merit bullet as a **shortfall**, with these files
+  as the reason. A few jobs cannot outrank a long record by design (SOW
+  §7.1). That is the lower bound working, not a fault to work around.
 
-- If op A is in the copy shortlist, `admitted`, and either leads on score or
-  has a fit edge for the run-4 intent (its card's specialty), go ahead.
-- If op A is outscored by a built-in with a longer record and has no fit edge,
-  stop and report the merit bullet as a **shortfall**, with this file as the
-  reason. A few jobs cannot outrank a long record by design (SOW §7.1). That
-  is the lower bound working, not a fault to work around.
+`scripts/selection_report.py` does not fit this check. It evaluates offline,
+without admission rows or stored manifests. Under `ROUTING_MODE=admitted`
+(which needs `ADMISSION_ENABLED`), it therefore lists every outside agent as
+`not_admitted`, and under `off` as `routing_off`.
 
 ## Run 4: the merit run (registered team buyer, harness)
 
@@ -256,13 +270,23 @@ backend by comparing the steps of every served plan with the rows in
 
 So the coverage count can only be taken **daily**. A weekly query would find
 most of the week's plans already pruned and would measure only the last day.
-The owner runs it once a day, at the same time each day, for the 24 hours
-ending at the run. Each day's output is kept in the private folder.
+The owner runs it once a day. Each run starts where the last one ended, so
+no plan is counted twice, and a run that comes late shows the gap instead of
+hiding it. Each day's output is kept in the private folder.
 
 ```bash
-UNTIL=$(date -u +%s); SINCE=$((UNTIL - 86400))
-PGOPTIONS='-c default_transaction_read_only=on' psql "$DATABASE_URL" -X -A -t -F ' ' \
-  -v since="$SINCE" -v until="$UNTIL" -f - > "$ORIZON_PRIVATE_DIR/selection-coverage/$(date -u +%F).txt" <<'SQL'
+COV="$ORIZON_PRIVATE_DIR/selection-coverage"; mkdir -p "$COV" && chmod 700 "$COV"
+UNTIL=$(date -u +%s)
+SINCE=$(cat "$COV/last-until" 2>/dev/null || echo $((UNTIL - 86400)))
+if [ $((UNTIL - SINCE)) -gt 86400 ]; then
+  # Plans older than a day are already pruned: count what is left, and record the gap.
+  echo "$SINCE $((UNTIL - 86400))" >> "$COV/gaps"
+  SINCE=$((UNTIL - 86400))
+fi
+OUT="$COV/$(date -u +%F)-$UNTIL.txt"
+echo "window $SINCE $UNTIL" > "$OUT"
+PGOPTIONS='-c default_transaction_read_only=on' psql "$DATABASE_URL" -X -A -t -F ' ' -v ON_ERROR_STOP=1 \
+  -v since="$SINCE" -v until="$UNTIL" -f - >> "$OUT" <<'SQL' && echo "$UNTIL" > "$COV/last-until"
 WITH plans AS (
   SELECT plan_id, jsonb_array_length((body::jsonb) -> 'plan' -> 'steps') AS steps
     FROM stored_plans
@@ -289,9 +313,10 @@ SQL
   counts the same thing by excluding the 12 built-in ids (`roles.BUILT_IN_ROLE`).
   If the two differ, a stored record is wrong: report it, and do not pick
   whichever looks better.
-- A missed day is a gap. That day's plans are pruned, so the gap is stated in
-  the weekly report and never estimated. Two windows must never overlap, or
-  plans are counted twice.
+- `last-until` moves only when the query succeeds, so a failed run is
+  simply repeated. Each line in `gaps` is a stretch whose plans were pruned
+  before they were counted. The weekly report states every gap, and a gap
+  is never estimated.
 
 Once a week, the distinct outside agents chosen comes from
 `selection_records` alone, because it does not need the plans:
@@ -330,7 +355,7 @@ built-ins, and its production section is the counts above.
 | Manifests | `$PRIV/manifest-*.json` | number of manifests accepted, their roles |
 | Plan and selection per run | `$PRIV/run-N/selection.json`, harness `run-4/` | per run: steps, steps with a record, steps chosen from outside agents, whether the op A step was in exploration, the reason's basis (score, fit or exploration) |
 | Settle and payout | `$PRIV/run-N/payout-*.txt` | PASS count per run. Hashes and links only if OD-C13 allows |
-| Shortlist before run 4 | `$PRIV/shortlist-before-run-4.json` | op A's rank and score bucket in the copy role, no ids |
+| Shortlist before run 4 | `$PRIV/copy-shortlist-at-run-3.json`, `$PRIV/*-before-run-4-*.json` | op A's admission state, rank and score bucket in the copy role, no ids |
 | Daily coverage | `$ORIZON_PRIVATE_DIR/selection-coverage/` | the folded week in the report |
 
 The committed copy goes to the FE repo, in a **separate FE PR**:
