@@ -128,12 +128,19 @@ class PlannedStep(BaseModel):
     Lean on purpose: price, name and reputation are registry facts the clamp
     stamps from its own snapshot, so the model is not asked for them, and a
     field it is not asked for is one it cannot get wrong.
+
+    `role` is the ROLE heading the agent was listed under, which the clamp
+    holds the pick to (S2-23). `reason` is the buyer's record of why this
+    agent was chosen over the others in its role; it is never dispatched, so
+    it cannot change what the worker is told, which is `rationale`'s job.
     """
 
     model_config = ConfigDict(extra="forbid")
 
+    role: str = ""
     agent_id: str
     rationale: str
+    reason: str = ""
     est_eta_seconds: float
     tier: Tier
 
