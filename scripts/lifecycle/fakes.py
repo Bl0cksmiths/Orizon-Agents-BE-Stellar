@@ -428,12 +428,12 @@ class FakeWorld:
         }
 
     def _candidate(self, agent_id: str, name: str, role: str, *, rank: int, chosen: bool) -> dict[str, Any]:
-        """One candidate as S2-24 stores it: `Candidate.to_record()`, then shortlisted, chosen, executor, name."""
+        """One candidate as S2-24's API serves it: `Candidate.to_record()` less `owner` (the stored
+        record keeps it, the API never sends it), then shortlisted, chosen, executor and the agent's name."""
         external = agent_id in (AGENT, AGENT_2)
         return {
             "agent_id": agent_id,
             "role": role,
-            "owner": self.owners().get(agent_id, "treasury"),
             "admission": "admitted" if external else "built_in",
             "score": 6900 - 300 * rank,
             "lower_bound": 5677,
