@@ -118,7 +118,8 @@ route and the register route take arbitrary floats. Test
 **P8 — No platform agent can be paid on the live escrow.** The registry the
 escrow reads holds no `agt_*` id (table above), and ADR 0010 D2 leaves such a
 step unpaid rather than revert every other payout. With plans now routed to
-in-platform agents only (`PLANNER_ROUTE_EXTERNAL` false), **every paid run
+in-platform agents only (`PLANNER_ROUTE_EXTERNAL` false; retired since by
+`ROUTING_MODE=off`, ADR 0019), **every paid run
 returns its whole authorization**: `settled + returned = authorized` holds,
 and every step's receipt says planned P, charged 0, returned P,
 `unpaid_reason: no_onchain_owner`. "Each delivered step settles its price"
