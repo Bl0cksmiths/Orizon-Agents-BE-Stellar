@@ -292,6 +292,12 @@ class _RegistrySnapshot(NamedTuple):
     # Built-in agents that run on Claude only, held out while the workers are
     # not on Claude (`_needs_absent_provider`).
     off_provider: tuple[Agent, ...] = ()
+    # Under `ROUTING_MODE=admitted`: the outside agents in `external`, each
+    # with the admission state that kept it out, read once here so the notice
+    # names the state the routable set was cut on. Empty until the admission
+    # mirror has loaded: before then every agent reads `bound`, and naming
+    # them all would be wrong (they are still kept out, fail closed).
+    not_admitted: tuple[tuple[Agent, str], ...] = ()
 
 
 def _with_executor(step: PlanStep) -> PlanStep:
@@ -427,14 +433,17 @@ def _snapshot_registry() -> _RegistrySnapshot:
     agents = tuple(state.list_agents())
     dispatchable = [a for a in agents if _is_listed(a) and is_dispatchable(a.id)]
     eligible = [a for a in dispatchable if plannable(a)]
+    external = tuple(a for a in dispatchable if _is_external(a.id) and not plannable(a))
+    admitted_mode = settings.routing_mode == "admitted"
     return _RegistrySnapshot(
         agents,
         tuple(a for a in eligible if not reachability.is_failing(a.id)),
         tuple(a for a in eligible if reachability.is_failing(a.id)),
         tuple(a for a in dispatchable if _is_simulated(a.id)),
-        tuple(a for a in dispatchable if _is_external(a.id) and not plannable(a)),
-        settings.routing_mode == "admitted",
+        external,
+        admitted_mode,
         tuple(a for a in dispatchable if not _is_simulated(a.id) and _needs_absent_provider(a.id)),
+        tuple((a, admission.state_of(a.id)) for a in external) if admitted_mode and admission.mirror_loaded() else (),
     )
 
 
