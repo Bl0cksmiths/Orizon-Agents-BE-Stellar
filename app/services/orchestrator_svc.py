@@ -2155,7 +2155,15 @@ def _finish_free_form(
     legacy planner passes none and its answer is exactly what it always was.
     """
     composed = _compose(clamped.kept, intent)
-    cleaned = composed.steps
+    # Stamped here, after the clamp and the flow order, so each record sits on
+    # the step it explains at the index the plan serves it at.
+    path: SelectionPath = "planner" if pipeline is not None else "legacy"
+    cleaned = [
+        _with_selection(
+            k.step, role=k.role, reason=k.reason, path=path, exploration=k.exploration, roles=shortlist.roles
+        )
+        for k in composed.kept
+    ]
     # Whatever left `cleaned` empty — a planner that failed, or one whose every
     # step the clamp or the composition rules discarded — the steps served
     # from here on are not the model's plan, and the response has to say so.
