@@ -28,12 +28,15 @@ from evals.orchestrator.contract import PipelineUnavailable, StageCall
 from evals.orchestrator.runner import RunRefused
 from evals.orchestrator.selection_dataset import Fixture, SelCase, load, load_fixtures
 from evals.orchestrator.selection_eval import (
+    Job,
     PlanAnswer,
     best_scored_plan,
+    call_cost,
     estimate,
     grade,
     jobs,
     listed,
+    prefix_tokens,
     run,
 )
 
@@ -333,6 +336,30 @@ def test_each_cached_prefix_is_written_by_one_call_before_the_rest_read_it(shipp
     asyncio.run(run(cases, fixtures, pipeline, reps=3, max_usd=1_000.0, concurrency=4))
     assert len(pipeline.cold) == estimate(cases, fixtures, reps=3).prefixes
     assert set(pipeline.cold.values()) == {1}
+
+
+class _AtEstimate(_Billing):
+    """Bills each call what the estimate expects of it, the first on each prefix its cache write too."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.written: set[tuple[str, str]] = set()
+
+    async def plan(self, case: SelCase, fixture: Fixture, *, intent: str, order: str) -> PlanAnswer:
+        self.cost_usd = call_cost(Job(case, 0, 0, intent, order), fixture)[0]
+        if (fixture.name, order) not in self.written:
+            self.written.add((fixture.name, order))
+            self.cost_usd += prefix_tokens(fixture, order) * spend.price_for(planner_model()).cache_write / 1_000_000
+        return await super().plan(case, fixture, intent=intent, order=order)
+
+
+def test_a_run_billed_at_its_estimate_finishes_under_the_weekly_cap(shipped):
+    # The meter holds back every call in flight at its ceiling, so a run stops
+    # short of the cap itself; at the estimate, the whole week still fits.
+    fixtures, cases = shipped
+    result = asyncio.run(run(cases, fixtures, _AtEstimate(), reps=3, max_usd=8.0, concurrency=4))
+    assert result.stopped is None and result.not_started == 0
+    assert result.spent_usd == pytest.approx(estimate(cases, fixtures, reps=3).expected_usd)
 
 
 def test_untrusted_reasons_are_held_to_one_escaped_cell(tmp_path, shipped):
