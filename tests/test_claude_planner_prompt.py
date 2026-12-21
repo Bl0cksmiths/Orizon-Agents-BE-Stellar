@@ -14,9 +14,10 @@ import asyncio
 import re
 
 import pytest
+from planned import planned
 
 from app.agents import orchestrator
-from app.agents.orchestrator import CLAUDE_INSTRUCTIONS, ModelPlan, PlannedStep, draft_plan
+from app.agents.orchestrator import CLAUDE_INSTRUCTIONS, ModelPlan, draft_plan
 from app.config import settings
 from app.llm.errors import LLMRefused
 from app.llm.testing import FakeClaude
@@ -25,7 +26,7 @@ from app.services.prompt_improver import Spec
 BLOCK = """AVAILABLE_AGENTS:
 - id=agt_11c0 name="code.gen" price=0.010 rep=4.50 skills=html,js"""
 
-PLAN = ModelPlan(steps=[PlannedStep(agent_id="agt_11c0", rationale="builds the page", est_eta_seconds=2.0, tier="low")])
+PLAN = ModelPlan(steps=[planned("agt_11c0", "builds the page", est_eta_seconds=2.0, tier="low")])
 
 SPEC = Spec(
     goal="Get a landing page for a bakery",
@@ -98,7 +99,7 @@ def test_a_spec_is_planned_from_alone_never_beside_the_raw_words(fake_claude: Fa
 def test_the_raw_plan_is_returned_unclamped(fake_claude: FakeClaude) -> None:
     # Evals measure validity on what the model proposed, so draft_plan holds
     # the plan to nothing: an id outside the block comes back as written.
-    invented = ModelPlan(steps=[PlannedStep(agent_id="agt_99zz", rationale="x", est_eta_seconds=9.0, tier="complex")])
+    invented = ModelPlan(steps=[planned("agt_99zz", "x", role="copy", est_eta_seconds=9.0, tier="complex")])
     fake_claude.reply(invented, purpose="planner")
 
     result = asyncio.run(draft_plan("anything at all", tier="low", agents_block=BLOCK))
