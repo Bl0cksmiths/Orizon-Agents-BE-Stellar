@@ -260,12 +260,49 @@ def fresh_selection():
     selection.reset()
 
 
+@pytest.fixture(autouse=True)
+def fresh_selection_records():
+    """Every test starts with no queued selection record, no writer, no store and no cached read (S2-24).
+
+    The queue, the in-memory store and the two routes' caches live for the
+    process, so one test's plans would otherwise be the next test's answers.
+    """
+    from app.routers import selection as selection_routes
+    from app.services import selection_store
+
+    selection_store.reset()
+    selection_routes.clear_caches()
+    yield
+    selection_store.reset()
+    selection_routes.clear_caches()
+
+
 @pytest.fixture
-def pre_pipeline_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+def admitted_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`ROUTING_MODE=admitted`, with every bound outside agent read as admitted (S2-24).
+
+    Admission itself stays OFF. Turning it on would also switch on the
+    execute gate's store reads, the canary caps and the decompose's admission
+    wait, and would read every row-less outside agent as `bound` — so every
+    suite that is not about admission would be testing admission instead.
+    Patching the mirror's `routable_state` lets outside agents compete under
+    the floor, the selection score and the reachability check, exactly as
+    before the gate; the admission suites turn the gate on themselves.
+    `monkeypatch.setattr` skips the boot validator that refuses this pair.
+    """
+    from app.config import settings
+    from app.services import admission
+
+    monkeypatch.setattr(settings, "routing_mode", "admitted")
+    monkeypatch.setattr(admission, "routable_state", lambda agent_id: True)
+
+
+@pytest.fixture
+def pre_pipeline_routing(admitted_routing: None, monkeypatch: pytest.MonkeyPatch) -> None:
     """Routing policy as it stood before the agent-pipelines work.
 
-    External operator agents compete on merit (`PLANNER_ROUTE_EXTERNAL` on),
-    the seeded catalog's simulated workers count as real, and its Claude-only
+    External operator agents compete on merit (`admitted_routing`), the
+    seeded catalog's simulated workers count as real, and its Claude-only
     workers count as available on whatever provider the test runs. For suites whose
     subject is the floor, delisting, binding or reachability rules rather than
     the policy, so they keep testing those rules on the agents they were
@@ -273,9 +310,7 @@ def pre_pipeline_routing(monkeypatch: pytest.MonkeyPatch) -> None:
     workers. tests/test_routing_policy.py covers the policy itself.
     """
     from app.agents.workers.mock import MockWorker
-    from app.config import settings
 
-    monkeypatch.setattr(settings, "planner_route_external", True)
     monkeypatch.setattr(MockWorker, "real", True)
     from app.services import orchestrator_svc
 

@@ -434,6 +434,10 @@ def test_exclusion_reason_vocabulary_is_closed() -> None:
     followed: a vision.ocr step dropped because the request has no image; and
     `no_step_input`, any other proposed step dropped for want of its input;
     and `provider_unavailable`, a Claude-only agent while workers are off Claude.
+    Then, for routing on admission (S2-24): `not_admitted`, a bound outside
+    agent whose admission state is not routable, and `reputation_unavailable`,
+    an outside agent the selection score would not route on the prior while
+    its reputation read failed.
     """
     assert get_args(ExclusionReason) == (
         "below_floor",
@@ -445,6 +449,8 @@ def test_exclusion_reason_vocabulary_is_closed() -> None:
         "no_image_input",
         "no_step_input",
         "provider_unavailable",
+        "not_admitted",
+        "reputation_unavailable",
     )
 
     # And the model actually enforces it — a Literal that is never validated

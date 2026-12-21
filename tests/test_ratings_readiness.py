@@ -151,6 +151,7 @@ def test_a_scorer_deployment_reports_the_full_payload(client, monkeypatch):
             "ranked": 0,
             "roles": 0,
             "excluded_by_reason": {},
+            "routing_mode": "off",
         },
         # The channel pool (S2-22), from memory: single mode, so the one
         # account is the signing key's, shortened.

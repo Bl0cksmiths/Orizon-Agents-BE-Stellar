@@ -87,6 +87,7 @@ _SELECTION_UNSCORED = {
     "ranked": 0,
     "roles": 0,
     "excluded_by_reason": {},
+    "routing_mode": "off",
 }
 
 # The channel pool (S2-22), from memory: single mode as it ships, and no
@@ -252,6 +253,7 @@ def test_readiness_reports_the_last_decompose_s_selection_coverage(client):
         "ranked": 0,
         "roles": 0,
         "excluded_by_reason": {},
+        "routing_mode": "off",
     }
 
 

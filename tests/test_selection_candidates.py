@@ -96,7 +96,7 @@ def _one(by_role: dict[str, list[selection.Candidate]], agent_id: str) -> select
 
 @pytest.fixture
 def routing_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(settings, "planner_route_external", True)
+    monkeypatch.setattr(settings, "routing_mode", "admitted")
 
 
 @pytest.fixture

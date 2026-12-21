@@ -80,6 +80,32 @@ _NO_IMAGE_REASON = (
 )
 
 
+# Not a verdict on the agent either: admission has not let it through yet.
+_NOT_ADMITTED_REASON = (
+    "its admission state is {state}, not canary or admitted, so plans do not route to it yet (an operator agent "
+    "becomes routable once it passes the admission probe)"
+)
+# The decompose's admission read failed or was late: outside agents fail
+# closed for this plan, whatever state they are really in.
+_ADMISSION_UNREAD_REASON = (
+    "its admission state could not be read just now, so it was held out of this plan rather than routed unchecked"
+)
+
+
+# The selection score's verdict on an outside agent whose reputation read
+# failed (OD-B5, W2-D1). The read served the prior, which clears the floor, so
+# the floor's numbers would claim a pass the plan did not act on: no number
+# is stamped, and the sentence says which reading the verdict stood on.
+_REPUTATION_CACHED_REASON = (
+    "its reputation could not be read just now, and its last reading (under a day old) was below the routing "
+    "floor, so it was held out of this plan rather than routed on an estimate"
+)
+_REPUTATION_MISSING_REASON = (
+    "its reputation could not be read just now and no recent reading was on hand, so it was held out of this "
+    "plan rather than routed on an estimate"
+)
+
+
 _PROVIDER_REASON = (
     "it runs on Claude only, and the platform's AI work is not running on Claude right now (so the planner "
     "passed it over)"
@@ -242,7 +268,7 @@ EXTERNAL_POLICY_ID = "*external"
 def external_policy_notice() -> PlanFloorNotice:
     """ONE notice that outside operators' agents are not routed, naming none of them.
 
-    The owner's routing policy (`PLANNER_ROUTE_EXTERNAL` off). The external set
+    The owner's routing policy (`ROUTING_MODE=off`). The external set
     is the permissionless registry — potentially thousands of agents — so a
     notice per agent would bury the plan card in names the buyer never asked
     about, and would publish operators' ids on every plan. The card says the
@@ -255,6 +281,48 @@ def external_policy_notice() -> PlanFloorNotice:
         agent_name=None,
         reason=_EXTERNAL_REASON,
         reason_code="external_not_routed",
+        lower_bound_bps=None,
+        floor_bps=settings.reputation_floor_bps,
+    )
+
+
+def not_admitted_exclusion(agent: Agent, state: str) -> PlanFloorNotice:
+    """A bound outside agent left out under `ROUTING_MODE=admitted`: its admission state is not routable (S2-24).
+
+    `state` is the admission state the routing read (`registered`, `bound`,
+    `probing` or `demoted`), named in the sentence so the operator knows the
+    next step; `unknown` (selection's label for a failed admission read) says
+    the read failed instead. Not a reputation verdict, so `lower_bound_bps`
+    stays None, as on the endpoint notices.
+    """
+    return PlanFloorNotice(
+        kind="excluded",
+        agent_id=agent.id,
+        agent_name=agent.name,
+        reason=_ADMISSION_UNREAD_REASON if state == "unknown" else _NOT_ADMITTED_REASON.format(state=state),
+        reason_code="not_admitted",
+        lower_bound_bps=None,
+        floor_bps=settings.reputation_floor_bps,
+    )
+
+
+def reputation_unavailable_exclusion(agent: Agent, *, last_reading_below_floor: bool) -> PlanFloorNotice:
+    """An outside agent held out while its reputation read failed (S2-24, W2-D1).
+
+    The selection score judges a failed read on the agent's last verdict from
+    a real read (under a day old) and, with none, holds an outside agent out
+    rather than score it on the prior (OD-B5). The floor, judging the prior,
+    would have passed it — so `lower_bound_bps`, `count` and the dispute rate
+    stay None: the only numbers on hand are the prior's, and printing them
+    beside this notice would state a pass that did not decide anything.
+    `last_reading_below_floor` picks the sentence.
+    """
+    return PlanFloorNotice(
+        kind="excluded",
+        agent_id=agent.id,
+        agent_name=agent.name,
+        reason=_REPUTATION_CACHED_REASON if last_reading_below_floor else _REPUTATION_MISSING_REASON,
+        reason_code="reputation_unavailable",
         lower_bound_bps=None,
         floor_bps=settings.reputation_floor_bps,
     )
@@ -378,6 +446,17 @@ def unbound_exclusions(agents: Iterable[Agent]) -> list[PlanFloorNotice]:
     """
     ordered = sorted(agents, key=lambda a: a.id)
     return [unbound_exclusion(a) for a in ordered[:UNBOUND_REPORT_CAP]]
+
+
+def not_admitted_exclusions(agents: Iterable[tuple[Agent, str]]) -> list[PlanFloorNotice]:
+    """Not-admitted notices for (agent, admission state) pairs, ordered by id and capped.
+
+    The same sort-then-cap as `unbound_exclusions`: every bound agent that has
+    not been probed is in this set, and which ones a plan names must be a
+    function of the input alone.
+    """
+    ordered = sorted(agents, key=lambda pair: pair[0].id)
+    return [not_admitted_exclusion(agent, state) for agent, state in ordered[:UNBOUND_REPORT_CAP]]
 
 
 def unreachable_exclusions(agents: Iterable[Agent]) -> list[PlanFloorNotice]:

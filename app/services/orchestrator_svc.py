@@ -45,13 +45,25 @@ from ..schemas import (
     PlanModels,
     PlanStage,
     PlanStep,
+    SelectionCandidate,
+    SelectionPath,
+    StepSelection,
     StoredPlan,
     TierModels,
     UnderstoodSpec,
 )
 from ..security import redact_secrets
 from ..state import state
-from . import admission, agent_manifest, intent_screening, manifest_store, reachability, reputation_svc, selection
+from . import (
+    admission,
+    agent_manifest,
+    intent_screening,
+    manifest_store,
+    reachability,
+    reputation_svc,
+    selection,
+    selection_store,
+)
 from .agent_metrics import AgentMetrics
 from .binding_registry import is_dispatchable
 from .plan_notices import (
@@ -59,8 +71,11 @@ from .plan_notices import (
     external_policy_notice,
     no_image_exclusion,
     no_input_exclusion,
+    not_admitted_exclusion,
+    not_admitted_exclusions,
     provider_exclusion,
     relaxation,
+    reputation_unavailable_exclusion,
     simulated_exclusion,
     substitution,
     unbound_exclusions,
@@ -278,18 +293,32 @@ class _RegistrySnapshot(NamedTuple):
     routable: tuple[Agent, ...]
     unreachable: tuple[Agent, ...] = ()
     # Listed and dispatchable, but held out by routing policy before anything
-    # else judged them (`_plannable`): built-in agents whose worker only
-    # simulates its output, and — while `PLANNER_ROUTE_EXTERNAL` is off —
-    # external operator agents. No backstop re-admits either: relaxing the
-    # floor cannot make a simulation real or reverse the owner's policy.
+    # else judged them (`plannable`): built-in agents whose worker only
+    # simulates its output, and external operator agents that
+    # `ROUTING_MODE` does not let in — every one while it is `off`, and
+    # those whose admission state is not canary or admitted while it is
+    # `admitted`. No backstop re-admits either: relaxing the floor cannot
+    # make a simulation real, reverse the owner's policy or admit an agent.
     simulated: tuple[Agent, ...] = ()
     external: tuple[Agent, ...] = ()
-    # `PLANNER_ROUTE_EXTERNAL` as this snapshot applied it, so the notices
-    # describe the same policy the routable set was cut with.
+    # Whether `ROUTING_MODE` let outside agents in as this snapshot applied
+    # it, so the notices describe the same policy the routable set was cut with.
     route_external: bool = False
     # Built-in agents that run on Claude only, held out while the workers are
     # not on Claude (`_needs_absent_provider`).
     off_provider: tuple[Agent, ...] = ()
+    # Under `ROUTING_MODE=admitted`: the outside agents in `external`, each
+    # with the admission state that kept it out, read once here so the notice
+    # names the state the routable set was cut on. Empty until the admission
+    # mirror has loaded: before then every agent reads `bound`, and naming
+    # them all would be wrong (they are still kept out, fail closed).
+    not_admitted: tuple[tuple[Agent, str], ...] = ()
+    # Outside agents the selection score did not shortlist in any role, held
+    # out of `routable` after the decompose's selection (W2-D1,
+    # `_held_by_selection`), and the notices that say why — built there,
+    # where the reputation snapshot is in hand. Empty before selection runs.
+    held: tuple[Agent, ...] = ()
+    held_notices: tuple[PlanFloorNotice, ...] = ()
 
 
 def _with_executor(step: PlanStep) -> PlanStep:
@@ -355,9 +384,12 @@ def plannable(agent: Agent, *, on_claude: bool | None = None) -> bool:
         planned — a buyer must never be charged for simulated work;
       * a built-in agent that runs on Claude only is not planned while the
         workers are off Claude — its step could not run;
-      * an external operator agent is planned only while
-        `PLANNER_ROUTE_EXTERNAL` is on (owner decision: plans use the
-        platform's own agents).
+      * an external operator agent is planned only under
+        `ROUTING_MODE=admitted`, and then only while its admission state is
+        canary or admitted (S2-24, CANON §5). The state is read from the
+        admission mirror in memory, never from Postgres, because the clamp
+        and the kit's point-of-use check ask this again after the planning
+        call. A demoted agent leaves plans with no owner action.
 
     Public so the evals harness offers the planner exactly the set decompose
     would; `on_claude` lets it ask as the Claude pipeline would, whatever
@@ -365,7 +397,9 @@ def plannable(agent: Agent, *, on_claude: bool | None = None) -> bool:
     """
     if _is_simulated(agent.id) or _needs_absent_provider(agent.id, on_claude):
         return False
-    return not _is_external(agent.id) or settings.planner_route_external
+    if not _is_external(agent.id):
+        return True
+    return settings.routing_mode == "admitted" and admission.routable_state(agent.id)
 
 
 def _role(agent_id: str) -> str:
@@ -420,14 +454,17 @@ def _snapshot_registry() -> _RegistrySnapshot:
     agents = tuple(state.list_agents())
     dispatchable = [a for a in agents if _is_listed(a) and is_dispatchable(a.id)]
     eligible = [a for a in dispatchable if plannable(a)]
+    external = tuple(a for a in dispatchable if _is_external(a.id) and not plannable(a))
+    admitted_mode = settings.routing_mode == "admitted"
     return _RegistrySnapshot(
         agents,
         tuple(a for a in eligible if not reachability.is_failing(a.id)),
         tuple(a for a in eligible if reachability.is_failing(a.id)),
         tuple(a for a in dispatchable if _is_simulated(a.id)),
-        tuple(a for a in dispatchable if _is_external(a.id) and not plannable(a)),
-        settings.planner_route_external,
+        external,
+        admitted_mode,
         tuple(a for a in dispatchable if not _is_simulated(a.id) and _needs_absent_provider(a.id)),
+        tuple((a, admission.state_of(a.id)) for a in external) if admitted_mode and admission.mirror_loaded() else (),
     )
 
 
@@ -749,12 +786,22 @@ def _registry_notices(registry: _RegistrySnapshot) -> list[PlanFloorNotice]:
 
     Built-in agents whose worker only simulates its output come first, under
     `simulated_worker`, then Claude-only agents while the workers are off
-    Claude, under `provider_unavailable` — whichever way the external switch is
-    set. With the
-    switch OFF, ONE `external_not_routed` notice states the policy whenever
-    any outside agent is listed — naming none of them (the set is the whole
-    permissionless registry; the ids go to the log) — and no unbound or
-    unreachable notice is given, since the policy is why they are absent.
+    Claude, under `provider_unavailable` — whatever `ROUTING_MODE` says. With
+    the mode `off`, ONE `external_not_routed` notice states the policy
+    whenever any outside agent is listed — naming none of them (the set is
+    the whole permissionless registry; the ids go to the log) — and no
+    unbound or unreachable notice is given, since the policy is why they are
+    absent.
+
+    With the mode `admitted`, a bound outside agent whose admission state is
+    not routable is named under `not_admitted` (sorted and capped, like the
+    unbound group), after the unreachable ones. It is bound, so it is never
+    called unbound: the unbound group is the listed on-chain agents the
+    snapshot found no binding for, never one it held out on admission —
+    even before the mirror has loaded, when none is named at all. An outside
+    agent the selection score held out (`held`) is reported by the notice
+    selection built for it, before the not-admitted group, and is never
+    called unbound either.
     """
     simulated = [simulated_exclusion(a) for a in registry.simulated]
     simulated += [provider_exclusion(a) for a in registry.off_provider]
@@ -767,13 +814,14 @@ def _registry_notices(registry: _RegistrySnapshot) -> list[PlanFloorNotice]:
         # The card says the policy once; which agents it covered is ops detail.
         logger.info("external routing is off: %d listed outside agent(s) not offered: %s", len(outside), outside[:50])
         return [*simulated, external_policy_notice()]
-    unreachable = {a.id for a in registry.unreachable}
-    routable = {a.id for a in registry.routable} | unreachable
+    accounted = {a.id for a in (*registry.routable, *registry.unreachable, *registry.external, *registry.held)}
     return (
         simulated
         + unreachable_exclusions(registry.unreachable)
+        + list(registry.held_notices)
+        + not_admitted_exclusions(registry.not_admitted)
         + unbound_exclusions(
-            a for a in registry.agents if a.source == "onchain" and _is_listed(a) and a.id not in routable
+            a for a in registry.agents if a.source == "onchain" and _is_listed(a) and a.id not in accounted
         )
     )
 
@@ -1376,6 +1424,7 @@ async def _build_kit_plan(
     pipeline: _PipelineFacts | None = None,
     *,
     scores: Mapping[str, int] | None = None,
+    roles: Mapping[str, selection.RoleShortlist] | None = None,
 ) -> DecomposeResponse:
     """Deterministic 6-step plan for a curated demo intent. No LLM call.
 
@@ -1396,11 +1445,16 @@ async def _build_kit_plan(
     A short randomized sleep up front mimics orchestrator "thinking time" so
     the Decompose UX feels like real LLM planning instead of a hardcoded dict
     being unpacked. It changes timing only, never plan content.
+
+    `roles` is the decompose's selection (`_select`), which every step's
+    selection record is read from; without one, the registry is shortlisted
+    on the reputation snapshot alone, as `scores` is.
     """
     # Snapshot before the pause, not after: an agent that lands during it was
     # never covered by the reputation read this plan is judged on.
     registry = registry or _snapshot_registry()
     book = scores if scores is not None else _score_book(registry, reps)
+    lists = roles if roles is not None else selection.shortlists(registry.routable, reps)
     routable = {a.id for a in registry.routable}
     by_id = {a.id: a for a in registry.agents}
     plan_tier = pipeline.screening.tier if pipeline is not None else None
@@ -1456,7 +1510,9 @@ async def _build_kit_plan(
     # path used to report none, so a demo intent showed a marketplace with
     # agents its plan card never accounted for.
     notices += _registry_notices(registry)
-    steps = _with_inputs([_with_executor(step) for _, step in sorted(placed, key=lambda p: p[0])], kit=True)
+    steps = _with_inputs(
+        [_with_executor(_with_kit_selection(step, lists)) for _, step in sorted(placed, key=lambda p: p[0])], kit=True
+    )
 
     plan_id = f"pln_{secrets.token_hex(4)}"
     total_eta = sum(s.est_eta_seconds for s in steps)
@@ -1476,6 +1532,7 @@ async def _build_kit_plan(
         stages=pipeline.stages_with(False) if pipeline else [],
     )
     state.add_plan(stored)
+    _record_selection(stored, lists)
 
     return DecomposeResponse(
         plan_id=plan_id,
@@ -1488,6 +1545,25 @@ async def _build_kit_plan(
         floor_bps=settings.reputation_floor_bps,
         reputation_degraded=_reputation_degraded(reps),
         **(pipeline.response_fields(False) if pipeline else {}),
+    )
+
+
+def _with_kit_selection(step: PlanStep, roles: Mapping[str, selection.RoleShortlist]) -> PlanStep:
+    """A kit step stamped with its selection record: the role of the kit agent it fills, and why it holds it."""
+    designated = step.substituted_for or step.agent_id
+    if step.substituted_for is not None:
+        reason = _SUBSTITUTE_REASON
+    elif step.degraded:
+        reason = _BACKSTOP_REASON
+    else:
+        reason = _KIT_REASON
+    return _with_selection(
+        step,
+        role=BUILT_IN_ROLE.get(designated, GENERAL_ROLE),
+        reason=reason,
+        path="kit",
+        exploration=False,
+        roles=roles,
     )
 
 
@@ -2010,6 +2086,106 @@ def _compose(steps: Sequence[_Kept], intent: str) -> _Composed:
     return _Composed(_handoff_order(kept), notices)
 
 
+# ── The selection record (S2-24) ──────────────────────────────────────────
+#
+# Every served step carries how its agent was selected: its role, the reason,
+# the path, and the candidates selection weighed for that role — built from
+# the decompose's own role shortlists (`_select`), never scored again, so the
+# record shows exactly the numbers the plan was ranked on.
+
+# The most excluded candidates one step's record lists; `excluded_more` counts the rest.
+SELECTION_EXCLUDED_CAP = 16
+_KIT_REASON = "the curated kit's agent for this role"
+_SUBSTITUTE_REASON = "stands in for the kit's agent for this role, which is below the reputation floor"
+_BACKSTOP_REASON = "the kit's agent for this role, kept below the reputation floor so the plan stays workable"
+_FALLBACK_REASON = "the planner returned no usable step, so the top-ranked offered agent takes it"
+
+
+def _scored_as(agent_id: str, role: str, roles: Mapping[str, selection.RoleShortlist]) -> selection.Candidate | None:
+    """The chosen agent's candidate: in the step's role, else in the first role it was scored in.
+
+    A kit substitute fills a role it may not have; it is recorded with the
+    numbers selection gave it in a role of its own, never re-scored.
+    """
+    ordered = [roles[role]] if role in roles else []
+    ordered += [listed for name, listed in roles.items() if name != role]
+    for listed in ordered:
+        for c in (*listed.shortlisted, *listed.excluded):
+            if c.agent_id == agent_id:
+                return c
+    return None
+
+
+def _record_candidate(c: selection.Candidate, *, shortlisted: bool, chosen: bool) -> SelectionCandidate:
+    """`c` as a plan step lists it: S2-13's record less `owner`, plus the four facts the card reads."""
+    record = c.to_record()
+    del record["owner"]
+    agent = state.agents.get(c.agent_id)
+    return SelectionCandidate.model_validate(
+        {
+            **record,
+            "shortlisted": shortlisted,
+            "chosen": chosen,
+            # `_with_executor`'s rule: a local worker is ours, anything else an operator's endpoint.
+            "executor": "built_in" if get_worker(c.agent_id) is not None else "external",
+            "agent_name": agent.name if agent is not None else c.agent_id,
+        }
+    )
+
+
+def _record_selection(stored: StoredPlan, roles: Mapping[str, selection.RoleShortlist]) -> None:
+    """Queue the served plan's selection records for the 90-day table; never blocks or fails the plan.
+
+    The owners come from selection's own candidates: the plan steps leave them
+    out, and the table keeps them for the operator's view.
+    """
+    owners = {c.agent_id: c.owner for listed in roles.values() for c in (*listed.shortlisted, *listed.excluded)}
+    selection_store.record_soon(stored.id, stored.plan.steps, owners, at=stored.created_at)
+
+
+def _with_selection(
+    step: PlanStep,
+    *,
+    role: str,
+    reason: str,
+    path: SelectionPath,
+    exploration: bool,
+    roles: Mapping[str, selection.RoleShortlist],
+) -> PlanStep:
+    """`step` stamped with its role and the record of how its agent was selected.
+
+    The candidates: the role's shortlist in selection's order; the chosen
+    agent, if it was not on it (a kit substitute, a backstop built-in or a
+    fallback); then the role's excluded candidates in selection's order, the
+    chosen one left out, at most SELECTION_EXCLUDED_CAP of them. The chosen
+    agent is listed exactly once and never cut. An agent selection never
+    scored (which no path routes to) is recorded with no candidate row, and
+    logged, rather than given made-up numbers.
+    """
+    listed = roles.get(role)
+    on_list = {(name, c.agent_id) for name, sl in roles.items() for c in sl.shortlisted}
+    chosen = _scored_as(step.agent_id, role, roles)
+    if chosen is None:
+        logger.warning("selection record: %s was not scored in any role; step recorded without it", step.agent_id)
+    rows = list(listed.shortlisted) if listed is not None else []
+    if chosen is not None and all(c.agent_id != chosen.agent_id for c in rows):
+        rows.append(chosen)
+    excluded = [c for c in (listed.excluded if listed is not None else ()) if c.agent_id != step.agent_id]
+    rows += excluded[:SELECTION_EXCLUDED_CAP]
+    record = StepSelection(
+        role=role,
+        reason=reason,
+        path=path,
+        exploration=exploration,
+        candidates=[
+            _record_candidate(c, shortlisted=(c.role, c.agent_id) in on_list, chosen=c.agent_id == step.agent_id)
+            for c in rows
+        ],
+        excluded_more=max(0, len(excluded) - SELECTION_EXCLUDED_CAP),
+    )
+    return step.model_copy(update={"role": role, "selection": record})
+
+
 def _finish_free_form(
     intent: str,
     shortlist: _Shortlist,
@@ -2026,7 +2202,15 @@ def _finish_free_form(
     legacy planner passes none and its answer is exactly what it always was.
     """
     composed = _compose(clamped.kept, intent)
-    cleaned = composed.steps
+    # Stamped here, after the clamp and the flow order, so each record sits on
+    # the step it explains at the index the plan serves it at.
+    path: SelectionPath = "planner" if pipeline is not None else "legacy"
+    cleaned = [
+        _with_selection(
+            k.step, role=k.role, reason=k.reason, path=path, exploration=k.exploration, roles=shortlist.roles
+        )
+        for k in composed.kept
+    ]
     # Whatever left `cleaned` empty — a planner that failed, or one whose every
     # step the clamp or the composition rules discarded — the steps served
     # from here on are not the model's plan, and the response has to say so.
@@ -2059,6 +2243,17 @@ def _finish_free_form(
                 **_rep_fields(info),
             )
         ]
+        # Recorded in the agent's first role, as a legacy step is.
+        cleaned = [
+            _with_selection(
+                cleaned[0],
+                role=roles_for(fallback)[0],
+                reason=_FALLBACK_REASON,
+                path="fallback",
+                exploration=False,
+                roles=shortlist.roles,
+            )
+        ]
 
     cleaned = _with_inputs([_with_executor(step) for step in cleaned])
     notices = (
@@ -2083,6 +2278,7 @@ def _finish_free_form(
         stages=pipeline.stages_with(planner_fallback) if pipeline else [],
     )
     state.add_plan(stored)
+    _record_selection(stored, shortlist.roles)
 
     return DecomposeResponse(
         plan_id=plan_id,
@@ -2197,10 +2393,84 @@ def _read_metrics(registry: _RegistrySnapshot) -> asyncio.Task[dict[str, AgentMe
 
 
 class _Selection(NamedTuple):
-    """One decompose's selection: the score book every ranking site sorts by, and every role's shortlist."""
+    """One decompose's selection: the score book every ranking site sorts by, every role's shortlist,
+    and the registry snapshot narrowed to the outside agents selection shortlisted (`_held_by_selection`)."""
 
     scores: Mapping[str, int]
     roles: Mapping[str, selection.RoleShortlist]
+    registry: _RegistrySnapshot
+
+
+# The selection gates that are a verdict a buyer is told about when they hold
+# an outside agent out. The rest — no price, the canary allowance spent, the
+# owner's share taken, a place below the cut — are routing arithmetic, as a
+# plan that simply did not choose an agent is (ADR 0006 D3).
+_REPUTATION_GATES = frozenset({"below_floor", "evidence_unavailable"})
+_ADMISSION_GATES = frozenset({"not_admitted", "demoted"})
+
+
+def _gate_of(agent_id: str, lists: Mapping[str, selection.RoleShortlist]) -> selection.Candidate | None:
+    """The candidate a gate stopped for `agent_id`, if one did. Gates are per agent, so any role's will do."""
+    for listed in lists.values():
+        for c in listed.excluded:
+            if c.agent_id == agent_id and c.exclusion not in (None, "owner_cap", "not_shortlisted"):
+                return c
+    return None
+
+
+def _held_notice(
+    agent: Agent, gate: selection.Candidate | None, info: reputation_svc.RepInfo | None
+) -> PlanFloorNotice | None:
+    """What the buyer is told about an outside agent selection held out; None when it is not a verdict.
+
+    Below the floor on the numbers in hand, it is the floor's own notice, as
+    before routing followed selection. Passing the floor on a failed read's
+    prior while the score held it out (a sub-floor last reading, or none), it
+    is `reputation_unavailable`, with no number. Admission states read for
+    this decompose that are not routable are `not_admitted`.
+    """
+    if not reputation_svc.passes_floor(info):
+        return below_floor_exclusion(agent, info)
+    if gate is None:
+        return None
+    if gate.exclusion in _REPUTATION_GATES:
+        return reputation_unavailable_exclusion(agent, last_reading_below_floor=gate.exclusion == "below_floor")
+    if gate.exclusion in _ADMISSION_GATES:
+        return not_admitted_exclusion(agent, gate.admission)
+    return None
+
+
+def _held_by_selection(
+    registry: _RegistrySnapshot,
+    lists: Mapping[str, selection.RoleShortlist],
+    reps: dict[str, reputation_svc.RepInfo],
+) -> _RegistrySnapshot:
+    """`registry` with every outside agent selection did not shortlist held out of `routable` (W2-D1).
+
+    One rule for outside agents on every path: they follow the selection
+    score. The Claude planner is offered the role shortlists already; this
+    holds the same line at the sites that draw from `routable` instead — the
+    legacy planner's floor-cleared list and its starvation backstop, the kit
+    floor substitute and the fallback — so none of them can bring in an
+    outside agent selection did not shortlist, whatever the floor says of the
+    prior a failed read served. Built-ins keep the floor: an RPC blip must not
+    empty every plan of our own agents.
+
+    Narrows only, like every point-of-use check on the snapshot. Each held
+    agent gets the notice `_held_notice` builds, in id order, and none is ever
+    reported as unbound.
+    """
+    shortlisted = {c.agent_id for listed in lists.values() for c in listed.shortlisted}
+    held = tuple(a for a in registry.routable if _is_external(a.id) and a.id not in shortlisted)
+    if not held:
+        return registry
+    held_ids = {a.id for a in held}
+    notices = (_held_notice(a, _gate_of(a.id, lists), reps.get(a.id)) for a in sorted(held, key=lambda a: a.id))
+    return registry._replace(
+        routable=tuple(a for a in registry.routable if a.id not in held_ids),
+        held=held,
+        held_notices=tuple(n for n in notices if n is not None),
+    )
 
 
 async def _select(
@@ -2219,7 +2489,8 @@ async def _select(
     Also asks S2-12 to refresh, in the background, the rows this decompose
     found missing or a day old — never after a failed read, which says
     nothing about the rows and would only hammer a store that is down — and
-    records coverage for `/readiness`.
+    records coverage for `/readiness`. Returns the registry narrowed to the
+    outside agents it shortlisted, which every later stage plans on.
     """
     read = await metering
     rows = read if read is not None else {}
@@ -2237,7 +2508,7 @@ async def _select(
         selection.schedule_upkeep(ids, rows, now=now)
     selection.record_coverage(lists, ids, rows, now=now)
     scores = selection.book({role: (*sl.shortlisted, *sl.excluded) for role, sl in lists.items()})
-    return _Selection(MappingProxyType(scores), MappingProxyType(lists))
+    return _Selection(MappingProxyType(scores), MappingProxyType(lists), _held_by_selection(registry, lists, reps))
 
 
 async def decompose(intent: str, *, spec: UnderstoodSpec | None = None) -> DecomposeResponse:
@@ -2280,7 +2551,9 @@ async def _decompose_claude(intent: str, user_spec: UnderstoodSpec | None) -> De
             pipeline = _PipelineFacts(screening=screening, plan_stage=f"Curated demo plan: {kit.brand.name}")
             reps = await reading
             selected = await _select(registry, reps, metering, admitting)
-            return await _build_kit_plan(intent, kit, reps, registry, pipeline, scores=selected.scores)
+            return await _build_kit_plan(
+                intent, kit, reps, selected.registry, pipeline, scores=selected.scores, roles=selected.roles
+            )
         return await asyncio.wait_for(
             _screen_and_plan(intent, user_spec, registry, reading, admitting, metering),
             timeout=settings.decompose_timeout_seconds,
@@ -2308,8 +2581,8 @@ async def _screen_and_plan(
         assert tier is not None
         reps = await reading
         selected = await _select(registry, reps, metering, admitting)
-        floor = _routable_registry(reps, registry, scores=selected.scores)
-        shortlist = _offer_role_shortlists(floor, selected.roles, registry, reps)
+        floor = _routable_registry(reps, selected.registry, scores=selected.scores)
+        shortlist = _offer_role_shortlists(floor, selected.roles, selected.registry, reps)
         if not shortlist.offered:
             raise NoRoutableAgentsError(_NO_ROUTABLE_AGENTS)
         shortlist = _with_canary(shortlist, await admitting)
@@ -2395,10 +2668,10 @@ async def _plan_legacy(
     # deterministic 6-step pipeline. Reliable for live demos; no LLM cost.
     kit = detect_kit(intent)
     if kit is not None:
-        return await _build_kit_plan(intent, kit, reps, registry, scores=selected.scores)
+        return await _build_kit_plan(intent, kit, reps, selected.registry, scores=selected.scores, roles=selected.roles)
 
     # ── Free-form path: LLM orchestrator decides the plan ──────────────────
-    shortlist = _routable_registry(reps, registry, scores=selected.scores)
+    shortlist = _routable_registry(reps, selected.registry, scores=selected.scores)
     if not shortlist.offered:
         # Checked before the gate, not after the call: an empty AVAILABLE_AGENTS
         # block can only produce steps the clamp discards, so the LLM call would

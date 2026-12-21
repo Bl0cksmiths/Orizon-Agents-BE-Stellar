@@ -33,7 +33,7 @@ OPERATOR = "op_copy_ace"
 @pytest.fixture(autouse=True)
 def externals_on(monkeypatch: pytest.MonkeyPatch) -> None:
     """Outside agents compete, and admission is on, so a canary is a canary."""
-    monkeypatch.setattr(settings, "planner_route_external", True)
+    monkeypatch.setattr(settings, "routing_mode", "admitted")
     monkeypatch.setattr(settings, "admission_enabled", True)
 
 

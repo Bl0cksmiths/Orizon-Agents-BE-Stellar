@@ -79,9 +79,10 @@ def _card(role: str, **fields: str) -> dict[str, str]:
 
 
 @pytest.fixture
-def claude_on(fake_claude: FakeClaude, fake_jev: FakeJev, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def claude_on(
+    fake_claude: FakeClaude, fake_jev: FakeJev, admitted_routing: None, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
     monkeypatch.setattr(settings, "orchestrator_provider", "anthropic")
-    monkeypatch.setattr(settings, "planner_route_external", True)
     saved = dict(state.agents)
     state.agents.clear()
     seed_registry()
