@@ -11,7 +11,9 @@ after it, fails here:
     request has none;
   * a step that reads another step's output runs after it: the critic after
     the builders, the seal after the builders and the critic;
-  * nothing else moves, and nothing is ever added.
+  * the served order is the flow order, by role (`_handoff_order`), so it
+    never depends on the order the model proposed the steps in (F-027);
+  * nothing is ever added.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import pytest
 from planned import planned
 
 from app.agents.orchestrator import ModelPlan
+from app.agents.roles import BUILT_IN_ROLE
 from app.config import settings
 from app.llm.testing import FakeClaude, FakeJev, choice, score
 from app.schemas import DecomposeResponse, Plan, PlanStep
@@ -85,6 +88,11 @@ def _decompose(intent: str = INTENT) -> DecomposeResponse:
 
 def _ids(resp: DecomposeResponse) -> list[str]:
     return [s.agent_id for s in resp.steps]
+
+
+def _kept(step: PlanStep, role: str | None = None) -> orchestrator_svc._Kept:
+    """`step` as the clamp keeps it: a built-in in its own role unless `role` says otherwise."""
+    return orchestrator_svc._Kept(step, role or BUILT_IN_ROLE[step.agent_id], "the best fit", False)
 
 
 @pytest.mark.parametrize(
@@ -185,8 +193,8 @@ def test_a_review_and_seal_planned_before_the_build_are_moved_after_it(
 ) -> None:
     _plan_of(fake_claude, fake_jev, DEPLOY, CRITIC, DESIGN, GEN, COPY)
 
-    # Only the two that read the build move; design and copy keep their order.
-    assert _ids(_decompose()) == [DESIGN, GEN, CRITIC, DEPLOY, COPY]
+    # The flow order: copy and design before the build, the seal last.
+    assert _ids(_decompose()) == [COPY, DESIGN, GEN, CRITIC, DEPLOY]
 
 
 def test_the_seal_follows_the_review_of_the_build(claude_on: None, fake_claude: FakeClaude, fake_jev: FakeJev) -> None:
@@ -292,7 +300,7 @@ def test_composition_only_drops_or_reorders_never_adds(proposed: list[str]) -> N
         for i, a in enumerate(proposed)
     ]
 
-    out = orchestrator_svc._compose(steps, "no image here").steps
+    out = orchestrator_svc._compose([_kept(s) for s in steps], "no image here").steps
 
     kept = [s.rationale for s in out]
     assert len(set(kept)) == len(kept)
