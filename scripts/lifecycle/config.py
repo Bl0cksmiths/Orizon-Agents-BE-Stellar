@@ -64,6 +64,7 @@ EXIT_UNKNOWN_OUTCOME = 6  # sent, outcome unknown: state read back, run stopped
 EXIT_VERIFY_FAILED = 7  # the chain does not show what the API says happened
 EXIT_TIMED_OUT = 8  # waited the full budget for a state that never came
 EXIT_RESUME_CONFLICT = 9  # the evidence dir holds a run this invocation would clobber
+EXIT_SELECTION_MISSING = 10  # a selection record does not hold, or routing is off for an outside pick; nothing signed
 
 
 @dataclass(frozen=True)
@@ -101,6 +102,12 @@ class RunConfig:
     # Every --agent, in the order given, `agent` first. Empty means `agent`
     # alone. The plan must route to all of them (order does not matter).
     agents: tuple[str, ...] = ()
+    # --expect-selection: every step must carry its selection record (S2-24),
+    # read back from GET /api/plans/{id}/selection, before anything is signed.
+    expect_selection: bool = False
+    # --expect-external-chosen N: at least N of those records chose an outside
+    # agent. Any N above 0 checks the records too.
+    expect_external_chosen: int = 0
 
     @property
     def all_agents(self) -> tuple[str, ...]:

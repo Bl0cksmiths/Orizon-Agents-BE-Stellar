@@ -55,6 +55,11 @@ AGENT_2 = "ext_faulty"
 AGENT_2_NAME = "Faulty Agent"
 SEEDED = "agt_writer"
 SEEDED_NAME = "Writer"
+# The built-in each planned agent was chosen over, in every step's selection record.
+RUNNER_UP = "agt_runner_up"
+RUNNER_UP_NAME = "Runner Up"
+# Each planned agent's role, as S2-13 places it.
+ROLE_OF = {AGENT: "build_web", AGENT_2: "code_review", SEEDED: "copy"}
 FEE = 100
 
 
@@ -95,6 +100,11 @@ class FakeWorld:
     agent_price: float = 0.05
     seeded_price: float = 0.02
     polls_to_finish: int = 2
+    # S2-24's selection records: recorded on every step and stored (the default),
+    # absent (an older backend), mismatch (the first step's record chose
+    # another agent), unstored (the route holds one step fewer) or not_found
+    # (the route has no rows for the plan).
+    selection_mode: str = "recorded"
 
     # failure knobs
     health_failures: int = 0
@@ -116,6 +126,8 @@ class FakeWorld:
     withheld: int = 0  # stroops the v2 settle keeps back from the buyer's remainder
     crash_on: str | None = None  # a route that raises inside the transport
     readiness_reachable: bool = True  # False: the frontend proxy, which forwards /api/* only
+    # /readiness.selection.routing_mode (S2-24); None: an older backend that reports no mode.
+    routing_mode: str | None = "admitted"
     events_forgotten: bool = False  # getEvents refuses: the settle is past the RPC's retention
 
     # ledger
@@ -332,15 +344,19 @@ class FakeWorld:
         """GET /readiness: root-level, so the frontend's proxy (which forwards /api/* only) answers 404."""
         if not self.readiness_reachable:
             return httpx.Response(404, text="<html>not found</html>")
-        return _json(
-            200,
-            {"status": "ready", "ratings": {"writer": "scorer", "signer": self.settler, "scorer": self.settler}},
-        )
+        report: dict[str, Any] = {
+            "status": "ready",
+            "ratings": {"writer": "scorer", "signer": self.settler, "scorer": self.settler},
+        }
+        if self.routing_mode is not None:
+            report["selection"] = {"routing_mode": self.routing_mode}
+        return _json(200, report)
 
     def api_by_id(self, path: str, headers: httpx.Headers) -> httpx.Response:
         """The API's routes with an id in the path, matched in order; any other path is not found."""
         routes: tuple[tuple[str, str, Callable[[str], httpx.Response]], ...] = (
             ("/api/stellar/agent/", "", lambda _agent_id: _err(404, "agent_read_failed")),
+            ("/api/plans/", "/selection", self.plan_selection),
             ("/api/tasks/", "/disputes", lambda task_id: self.task_disputes(task_id, headers)),
             ("/api/tasks/", "", lambda task_id: self.task(task_id, headers)),
             ("/api/trace/", "", lambda task_id: self.trace(task_id, headers)),
@@ -373,6 +389,9 @@ class FakeWorld:
             )
         for s in steps:
             s["price_stroops"] = usdc_to_stroops(s["est_price_usdc"])
+            if self.selection_mode != "absent":
+                s["selection"] = self._selection(s["agent_id"], s["agent_name"], first=s is steps[0])
+                s["role"] = s["selection"]["role"]
         total_stroops = sum(s["price_stroops"] for s in steps)
         self.plan = {
             "plan_id": "pln_0a1b2c3d",
@@ -382,6 +401,72 @@ class FakeWorld:
             "total_usdc": total_stroops / 10_000_000,
         }
         return _json(200, {**self.plan, "total_eta": 10.0, "notices": [], "floor_bps": 5500})
+
+    def plan_selection(self, plan_id: str) -> httpx.Response:
+        """GET /api/plans/{id}/selection (S2-24): the plan's stored records, one per step."""
+        if self.selection_mode == "absent":
+            return _err(404, "not_found")  # an older backend has no such route
+        if self.plan is None or plan_id != self.plan["plan_id"] or self.selection_mode == "not_found":
+            return _err(404, "plan_selection_not_found")
+        steps = [
+            {"step_index": i, "agent_id": s["agent_id"], "selection": s["selection"]}
+            for i, s in enumerate(self.plan["steps"])
+        ]
+        if self.selection_mode == "unstored":
+            steps = steps[:-1]
+        return _json(200, {"plan_id": plan_id, "steps": steps})
+
+    def _selection(self, agent_id: str, name: str, *, first: bool) -> dict[str, Any]:
+        """S2-24's record for one step: the planned agent, and the built-in runner-up it was chosen over."""
+        role = ROLE_OF[agent_id]
+        chosen = RUNNER_UP if self.selection_mode == "mismatch" and first else agent_id
+        return {
+            "role": role,
+            "reason": f"{name} fits the {role} step and has the better record",
+            "path": "planner",
+            "exploration": False,
+            "candidates": [
+                self._candidate(agent_id, name, role, rank=1, chosen=chosen == agent_id),
+                self._candidate(RUNNER_UP, RUNNER_UP_NAME, role, rank=2, chosen=chosen == RUNNER_UP),
+            ],
+            "excluded_more": 0,
+        }
+
+    def _candidate(self, agent_id: str, name: str, role: str, *, rank: int, chosen: bool) -> dict[str, Any]:
+        """One candidate as S2-24's API serves it: `Candidate.to_record()` less `owner` (the stored
+        record keeps it, the API never sends it), then shortlisted, chosen, executor and the agent's name."""
+        external = agent_id in (AGENT, AGENT_2)
+        return {
+            "agent_id": agent_id,
+            "role": role,
+            "admission": "admitted" if external else "built_in",
+            "score": 6900 - 300 * rank,
+            "lower_bound": 5677,
+            "metrics": {
+                "dispatches": 12,
+                "delivered": 11,
+                "counted_failures": 1,
+                "delivered_bps": 9166,
+                "p90_ms": 8000,
+                "upheld_disputes": 0,
+                "settled_jobs": 10,
+                "settled_stroops": "5000000",
+                "dispute_ub_bps": 1902,
+                "quality_lb_bps": 5677,
+                "reliability_lb_bps": 6511,
+                "speed_bps": 6133,
+                "value_bps": 10000,
+                "verdict": "fresh",
+            },
+            "eligible": True,
+            "exclusion": None,
+            "exploration": False,
+            "rank": rank,
+            "shortlisted": True,
+            "chosen": chosen,
+            "executor": "external" if external else "built_in",
+            "agent_name": name,
+        }
 
     def build_authorize(self, body: dict[str, Any]) -> httpx.Response:
         expires_at = 1_900_000_000 + int(body["ttl_seconds"])

@@ -39,6 +39,7 @@ from .config import (
     EXIT_PLAN_MISSING_AGENT,
     EXIT_REFUSED,
     EXIT_RESUME_CONFLICT,
+    EXIT_SELECTION_MISSING,
     EXIT_STAGE_FAILED,
     EXIT_TIMED_OUT,
     EXIT_UNKNOWN_OUTCOME,
@@ -131,6 +132,36 @@ def wanted_ratings(lines: list[dict[str, Any]], names: dict[str, str]) -> list[t
         if u:
             wanted.append((u.group("prefix"), names.get(u.group("name"), u.group("name")), None, False))
     return wanted
+
+
+def selection_problem(step: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+    """(what is wrong with `step`'s selection record, or None; its chosen candidate when it holds).
+
+    S2-24's record: a role (the step's own, when the step names one), the
+    planner's reason, and the candidates it chose among, exactly one of them
+    marked chosen, and that one the agent the step routes to.
+    """
+    record = step.get("selection")
+    if not isinstance(record, dict):
+        return "no selection record", None
+    role, reason = record.get("role"), record.get("reason")
+    if not isinstance(role, str) or not role.strip():
+        return "the record names no role", None
+    if step.get("role") is not None and step.get("role") != role:
+        return f"the step's role {step.get('role')!r} is not its record's {role!r}", None
+    if not isinstance(reason, str) or not reason.strip():
+        return "the record gives no reason", None
+    candidates = record.get("candidates")
+    chosen = (
+        [c for c in candidates if isinstance(c, dict) and c.get("chosen") is True]
+        if isinstance(candidates, list)
+        else []
+    )
+    if len(chosen) != 1:
+        return f"{len(chosen)} candidates are marked chosen, not exactly one", None
+    if chosen[0].get("agent_id") != step.get("agent_id"):
+        return f"the record chose {chosen[0].get('agent_id')}, the step routes to {step.get('agent_id')}", None
+    return None, chosen[0]
 
 
 def check_mark(ok: bool | None) -> str:
@@ -335,6 +366,7 @@ class Runner:
         if readiness is not None:
             self.say(f"readiness: {readiness.get('status')} · ratings {readiness.get('ratings')}")
         records = self.agent_records(agents, start)
+        self.check_routing_mode(readiness, start)
 
         if not self.cfg.dry_run:
             self.save()
@@ -380,6 +412,31 @@ class Runner:
                     raise Stop(EXIT_REFUSED, message)
                 self.blockers.append(f"{message}: a real run refuses it before decompose (exit {EXIT_REFUSED})")
         return records
+
+    def check_routing_mode(self, readiness: dict[str, Any] | None, start: str) -> None:
+        """With --expect-external-chosen, the backend must route to outside agents at all.
+
+        `/readiness.selection.routing_mode` (S2-24) names the mode in force. Under
+        `off` no plan can choose an outside agent, so a fresh run stops here with
+        exit 10 instead of after a decompose. Not reported (behind the frontend's
+        proxy, or an older backend): said, and left to the selection check after
+        decompose, which signs nothing either way.
+        """
+        if self.cfg.expect_external_chosen == 0 or start != "decompose":
+            return
+        selection = (readiness or {}).get("selection")
+        mode = selection.get("routing_mode") if isinstance(selection, dict) else None
+        if not isinstance(mode, str):
+            self.say("routing mode: not reported by /readiness; the selection check after decompose decides")
+            return
+        self.say(f"routing mode: {mode}")
+        if mode == "admitted":
+            return
+        message = f"ROUTING_MODE is {mode!r} on this backend, so no plan can choose an outside agent"
+        if self.cfg.dry_run:
+            self.blockers.append(f"{message}: a real run stops before decompose (exit {EXIT_SELECTION_MISSING})")
+            return
+        raise Stop(EXIT_SELECTION_MISSING, f"{message}; nothing was planned or signed.")
 
     def read_escrow_version(self, chain: ChainReader) -> tuple[int, str]:
         """(version, how it was decided) of the escrow this run's money goes through."""
@@ -534,7 +591,7 @@ class Runner:
         self.say("DRY RUN — nothing was built, signed or submitted. The plan:")
         steps = {
             "decompose": f"POST /api/orchestrator/decompose {{intent}}; "
-            f"refuse unless the plan routes to {self.agents_label}",
+            f"refuse unless the plan routes to {self.agents_label}{self.selection_note()}",
             "authorize": (
                 f"POST /api/stellar/build/authorize {{payer: {buyer}, "
                 f"agent_id: {authorize_label(self.state.escrow_version or 1, '<plan_id>')}, "
@@ -561,6 +618,17 @@ class Runner:
         for name in stages:
             self.say(f"  {name:<10} {steps[name]}")
         self.say(f"evidence would be appended to {self.log.jsonl}")
+
+    def selection_note(self) -> str:
+        """The dry run's words for the selection checks; empty when they are off."""
+        if not self.cfg.expect_selection:
+            return ""
+        wanted = self.cfg.expect_external_chosen
+        external = f", at least {wanted} chosen from outside agents" if wanted else ""
+        return (
+            "; check every step's selection record and GET /api/plans/{plan_id}/selection"
+            f"{external} (exit {EXIT_SELECTION_MISSING})"
+        )
 
     # ── reputation snapshots ────────────────────────────────────
     def snapshot(self, label: str) -> dict[str, Any] | None:
@@ -630,6 +698,8 @@ class Runner:
                     else "Reword --intent toward the agent's skills."
                 ),
             )
+        if self.cfg.expect_selection:
+            self.check_selection(plan)
         self.state.plan = {
             "plan_id": plan.get("plan_id"),
             "total_usdc": plan.get("total_usdc"),
@@ -647,6 +717,66 @@ class Runner:
             floor_bps=plan.get("floor_bps"),
         )
         self.balances_before(routed)
+
+    def check_selection(self, plan: dict[str, Any]) -> None:
+        """Every step's selection record, and the stored copy of it, before anything is signed.
+
+        A step's record must hold on its own (`selection_problem`), the backend
+        must have stored one for every step (GET /api/plans/{id}/selection), and
+        with --expect-external-chosen N at least N must have chosen an outside
+        agent. Anything less stops the run with exit 10.
+        """
+        plan_id = plan.get("plan_id")
+        steps = [s for s in plan.get("steps") or [] if isinstance(s, dict)]
+        problems: list[str] = []
+        evidence: list[dict[str, Any]] = []
+        for i, step in enumerate(steps):
+            problem, chosen = selection_problem(step)
+            if problem is not None or chosen is None:
+                problems.append(f"step {i} ({step.get('agent_id')}): {problem}")
+                continue
+            record = step["selection"]
+            evidence.append(
+                {
+                    "step_index": i,
+                    "agent_id": step.get("agent_id"),
+                    "role": record["role"],
+                    "reason": record["reason"],
+                    "path": record.get("path"),
+                    "exploration": record.get("exploration"),
+                    "executor": chosen.get("executor"),
+                    "candidates": len(record["candidates"]),
+                }
+            )
+        if not problems:
+            try:
+                stored = len(self.api.plan_selection(str(plan_id)).get("steps") or [])
+            except ApiError as exc:
+                problems.append(f"GET /api/plans/{plan_id}/selection answered {exc.status} {exc.code}")
+            else:
+                if stored != len(steps):
+                    problems.append(f"GET /api/plans/{plan_id}/selection holds {stored} step(s), the plan {len(steps)}")
+        external = sum(1 for e in evidence if e["executor"] == "external")
+        wanted = self.cfg.expect_external_chosen
+        if not problems and external < wanted:
+            problems.append(
+                f"{external} step(s) chosen from outside agents, not the {wanted} --expect-external-chosen asks for"
+            )
+        if problems:
+            self.note("decompose", "selection_missing", "; ".join(problems), plan_id=plan_id, problems=problems)
+            raise Stop(
+                EXIT_SELECTION_MISSING,
+                f"the plan's selection records do not hold: {'; '.join(problems)}; nothing was signed.",
+            )
+        self.say(f"  selection: every step carries its record; {external} chosen from outside agents")
+        self.note(
+            "decompose",
+            "selection",
+            f"plan {plan_id}: every step carries its selection record; {external} chosen from outside agents",
+            plan_id=plan_id,
+            steps=evidence,
+            external_chosen=external,
+        )
 
     def balances_before(self, agent_ids: list[str]) -> None:
         """Owners and SAC balances before any money moves, for the v2 deltas."""

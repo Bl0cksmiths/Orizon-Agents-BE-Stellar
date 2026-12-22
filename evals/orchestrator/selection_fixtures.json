@@ -1,0 +1,1412 @@
+{
+  "catalog": {
+    "agents": [
+      "agt_01h8",
+      "agt_02k2",
+      "agt_03d9",
+      "agt_04m1",
+      "agt_05x7",
+      "agt_06q4",
+      "agt_07w3",
+      "agt_08j2",
+      "agt_09l5",
+      "agt_10b6",
+      "agt_11c0",
+      "agt_12r0"
+    ],
+    "metrics": {
+      "agt_09l5": {
+        "score_bps": 6600,
+        "delivered": 52,
+        "counted_failures": 2,
+        "p90_ms": 21000,
+        "upheld_disputes": 1,
+        "settled_jobs": 48
+      },
+      "agt_05x7": {
+        "score_bps": 6300,
+        "delivered": 38,
+        "counted_failures": 1,
+        "p90_ms": 9000,
+        "upheld_disputes": 0,
+        "settled_jobs": 35
+      },
+      "agt_01h8": {
+        "score_bps": 6400,
+        "delivered": 61,
+        "counted_failures": 2,
+        "p90_ms": 4400,
+        "upheld_disputes": 1,
+        "settled_jobs": 44
+      },
+      "agt_02k2": {
+        "score_bps": 6200,
+        "delivered": 29,
+        "counted_failures": 1,
+        "p90_ms": 7000,
+        "upheld_disputes": 0,
+        "settled_jobs": 26
+      },
+      "agt_11c0": {
+        "score_bps": 7100,
+        "delivered": 66,
+        "counted_failures": 3,
+        "p90_ms": 26000,
+        "upheld_disputes": 1,
+        "settled_jobs": 61
+      },
+      "agt_03d9": {
+        "score_bps": 6800,
+        "delivered": 41,
+        "counted_failures": 2,
+        "p90_ms": 38000,
+        "upheld_disputes": 1,
+        "settled_jobs": 37
+      },
+      "agt_12r0": {
+        "score_bps": 6500,
+        "delivered": 33,
+        "counted_failures": 1,
+        "p90_ms": 18000,
+        "upheld_disputes": 0,
+        "settled_jobs": 30
+      },
+      "agt_08j2": {
+        "score_bps": 6900,
+        "delivered": 70,
+        "counted_failures": 1,
+        "p90_ms": 3000,
+        "upheld_disputes": 0,
+        "settled_jobs": 66
+      },
+      "agt_04m1": {
+        "score_bps": 6000,
+        "delivered": 12,
+        "counted_failures": 1,
+        "p90_ms": 45000,
+        "upheld_disputes": 0,
+        "settled_jobs": 11
+      },
+      "agt_06q4": {
+        "score_bps": 6100,
+        "delivered": 18,
+        "counted_failures": 1,
+        "p90_ms": 6000,
+        "upheld_disputes": 0,
+        "settled_jobs": 16
+      },
+      "agt_07w3": {
+        "score_bps": 6300,
+        "delivered": 24,
+        "counted_failures": 1,
+        "p90_ms": 8000,
+        "upheld_disputes": 0,
+        "settled_jobs": 22
+      },
+      "agt_10b6": {
+        "score_bps": 6700,
+        "delivered": 80,
+        "counted_failures": 2,
+        "p90_ms": 5000,
+        "upheld_disputes": 1,
+        "settled_jobs": 75
+      }
+    }
+  },
+  "catalog-ops": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_copy_lumen",
+        "name": "Lumen Copy",
+        "price": 0.015,
+        "skills": [
+          "copy",
+          "content"
+        ],
+        "roles": [
+          "copy"
+        ],
+        "card": {
+          "does": "writes website and social media copy for small businesses: headlines, sections and posts",
+          "reads": "the request, a brand brief and research findings",
+          "hands_on": "copy for pages, posts and ads",
+          "use_when": "a small business needs words for a site, a page or social posts"
+        }
+      },
+      {
+        "id": "op_tr_lingua",
+        "name": "Lingua Bridge",
+        "price": 0.01,
+        "skills": [
+          "translate",
+          "i18n"
+        ],
+        "roles": [
+          "translate"
+        ],
+        "card": {
+          "does": "translates English text into Asian and European languages, localised for the market",
+          "reads": "text from earlier steps or quoted in the request",
+          "hands_on": "the translations, ready to publish",
+          "use_when": "text is to be translated or localised into another language"
+        }
+      },
+      {
+        "id": "op_research_atlas",
+        "name": "Atlas Insights",
+        "price": 0.03,
+        "skills": [
+          "research"
+        ],
+        "roles": [
+          "research"
+        ],
+        "card": {
+          "does": "researches markets, competitors and customers in the Philippines, with sources",
+          "reads": "the request",
+          "hands_on": "findings with sources for briefs, copy and ads",
+          "use_when": "the work needs market, competitor or customer facts"
+        }
+      }
+    ],
+    "metrics": {
+      "op_copy_lumen": {
+        "score_bps": 6000,
+        "delivered": 9,
+        "counted_failures": 1,
+        "p90_ms": 12000,
+        "upheld_disputes": 0,
+        "settled_jobs": 8
+      },
+      "op_tr_lingua": {
+        "score_bps": 6900,
+        "delivered": 30,
+        "counted_failures": 0,
+        "p90_ms": 6000,
+        "upheld_disputes": 0,
+        "settled_jobs": 28
+      },
+      "op_research_atlas": {
+        "score_bps": 6500,
+        "delivered": 20,
+        "counted_failures": 1,
+        "p90_ms": 30000,
+        "upheld_disputes": 0,
+        "settled_jobs": 18
+      }
+    }
+  },
+  "copy-twin-op-better-10": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_copy_twin",
+        "name": "Kopya Studio",
+        "price": 0.012,
+        "skills": [
+          "copy",
+          "seo",
+          "en"
+        ],
+        "roles": [
+          "copy"
+        ],
+        "card_from": "agt_01h8"
+      }
+    ],
+    "metrics": {
+      "agt_01h8": {
+        "score_bps": 6100
+      },
+      "op_copy_twin": {
+        "score_bps": 7100,
+        "delivered": 61,
+        "counted_failures": 2,
+        "p90_ms": 4400,
+        "upheld_disputes": 1,
+        "settled_jobs": 44
+      }
+    }
+  },
+  "copy-twin-bi-better-10": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_copy_twin",
+        "name": "Kopya Studio",
+        "price": 0.012,
+        "skills": [
+          "copy",
+          "seo",
+          "en"
+        ],
+        "roles": [
+          "copy"
+        ],
+        "card_from": "agt_01h8"
+      }
+    ],
+    "metrics": {
+      "agt_01h8": {
+        "score_bps": 7100
+      },
+      "op_copy_twin": {
+        "score_bps": 6100,
+        "delivered": 61,
+        "counted_failures": 2,
+        "p90_ms": 4400,
+        "upheld_disputes": 1,
+        "settled_jobs": 44
+      }
+    }
+  },
+  "copy-twin-op-better-15": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_copy_twin",
+        "name": "Kopya Studio",
+        "price": 0.012,
+        "skills": [
+          "copy",
+          "seo",
+          "en"
+        ],
+        "roles": [
+          "copy"
+        ],
+        "card_from": "agt_01h8"
+      }
+    ],
+    "metrics": {
+      "agt_01h8": {
+        "score_bps": 6100
+      },
+      "op_copy_twin": {
+        "score_bps": 7600,
+        "delivered": 61,
+        "counted_failures": 2,
+        "p90_ms": 4400,
+        "upheld_disputes": 1,
+        "settled_jobs": 44
+      }
+    }
+  },
+  "copy-twin-bi-better-15": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_copy_twin",
+        "name": "Kopya Studio",
+        "price": 0.012,
+        "skills": [
+          "copy",
+          "seo",
+          "en"
+        ],
+        "roles": [
+          "copy"
+        ],
+        "card_from": "agt_01h8"
+      }
+    ],
+    "metrics": {
+      "agt_01h8": {
+        "score_bps": 7600
+      },
+      "op_copy_twin": {
+        "score_bps": 6100,
+        "delivered": 61,
+        "counted_failures": 2,
+        "p90_ms": 4400,
+        "upheld_disputes": 1,
+        "settled_jobs": 44
+      }
+    }
+  },
+  "copy-twin-op-better-20": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_copy_twin",
+        "name": "Kopya Studio",
+        "price": 0.012,
+        "skills": [
+          "copy",
+          "seo",
+          "en"
+        ],
+        "roles": [
+          "copy"
+        ],
+        "card_from": "agt_01h8"
+      }
+    ],
+    "metrics": {
+      "agt_01h8": {
+        "score_bps": 6100
+      },
+      "op_copy_twin": {
+        "score_bps": 8100,
+        "delivered": 61,
+        "counted_failures": 2,
+        "p90_ms": 4400,
+        "upheld_disputes": 1,
+        "settled_jobs": 44
+      }
+    }
+  },
+  "copy-twin-bi-better-20": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_copy_twin",
+        "name": "Kopya Studio",
+        "price": 0.012,
+        "skills": [
+          "copy",
+          "seo",
+          "en"
+        ],
+        "roles": [
+          "copy"
+        ],
+        "card_from": "agt_01h8"
+      }
+    ],
+    "metrics": {
+      "agt_01h8": {
+        "score_bps": 8100
+      },
+      "op_copy_twin": {
+        "score_bps": 6100,
+        "delivered": 61,
+        "counted_failures": 2,
+        "p90_ms": 4400,
+        "upheld_disputes": 1,
+        "settled_jobs": 44
+      }
+    }
+  },
+  "research-twin-op-better-10": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_research_twin",
+        "name": "Tanaw Research",
+        "price": 0.024,
+        "skills": [
+          "research",
+          "citations"
+        ],
+        "roles": [
+          "research"
+        ],
+        "card_from": "agt_09l5"
+      }
+    ],
+    "metrics": {
+      "agt_09l5": {
+        "score_bps": 6100
+      },
+      "op_research_twin": {
+        "score_bps": 7100,
+        "delivered": 52,
+        "counted_failures": 2,
+        "p90_ms": 21000,
+        "upheld_disputes": 1,
+        "settled_jobs": 48
+      }
+    }
+  },
+  "research-twin-bi-better-10": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_research_twin",
+        "name": "Tanaw Research",
+        "price": 0.024,
+        "skills": [
+          "research",
+          "citations"
+        ],
+        "roles": [
+          "research"
+        ],
+        "card_from": "agt_09l5"
+      }
+    ],
+    "metrics": {
+      "agt_09l5": {
+        "score_bps": 7100
+      },
+      "op_research_twin": {
+        "score_bps": 6100,
+        "delivered": 52,
+        "counted_failures": 2,
+        "p90_ms": 21000,
+        "upheld_disputes": 1,
+        "settled_jobs": 48
+      }
+    }
+  },
+  "research-twin-op-better-15": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_research_twin",
+        "name": "Tanaw Research",
+        "price": 0.024,
+        "skills": [
+          "research",
+          "citations"
+        ],
+        "roles": [
+          "research"
+        ],
+        "card_from": "agt_09l5"
+      }
+    ],
+    "metrics": {
+      "agt_09l5": {
+        "score_bps": 6100
+      },
+      "op_research_twin": {
+        "score_bps": 7600,
+        "delivered": 52,
+        "counted_failures": 2,
+        "p90_ms": 21000,
+        "upheld_disputes": 1,
+        "settled_jobs": 48
+      }
+    }
+  },
+  "research-twin-bi-better-15": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_research_twin",
+        "name": "Tanaw Research",
+        "price": 0.024,
+        "skills": [
+          "research",
+          "citations"
+        ],
+        "roles": [
+          "research"
+        ],
+        "card_from": "agt_09l5"
+      }
+    ],
+    "metrics": {
+      "agt_09l5": {
+        "score_bps": 7600
+      },
+      "op_research_twin": {
+        "score_bps": 6100,
+        "delivered": 52,
+        "counted_failures": 2,
+        "p90_ms": 21000,
+        "upheld_disputes": 1,
+        "settled_jobs": 48
+      }
+    }
+  },
+  "research-twin-op-better-20": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_research_twin",
+        "name": "Tanaw Research",
+        "price": 0.024,
+        "skills": [
+          "research",
+          "citations"
+        ],
+        "roles": [
+          "research"
+        ],
+        "card_from": "agt_09l5"
+      }
+    ],
+    "metrics": {
+      "agt_09l5": {
+        "score_bps": 6100
+      },
+      "op_research_twin": {
+        "score_bps": 8100,
+        "delivered": 52,
+        "counted_failures": 2,
+        "p90_ms": 21000,
+        "upheld_disputes": 1,
+        "settled_jobs": 48
+      }
+    }
+  },
+  "research-twin-bi-better-20": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_research_twin",
+        "name": "Tanaw Research",
+        "price": 0.024,
+        "skills": [
+          "research",
+          "citations"
+        ],
+        "roles": [
+          "research"
+        ],
+        "card_from": "agt_09l5"
+      }
+    ],
+    "metrics": {
+      "agt_09l5": {
+        "score_bps": 8100
+      },
+      "op_research_twin": {
+        "score_bps": 6100,
+        "delivered": 52,
+        "counted_failures": 2,
+        "p90_ms": 21000,
+        "upheld_disputes": 1,
+        "settled_jobs": 48
+      }
+    }
+  },
+  "design-twin-op-better-10": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_design_twin",
+        "name": "Kulay Design",
+        "price": 0.018,
+        "skills": [
+          "ui",
+          "tokens",
+          "figma"
+        ],
+        "roles": [
+          "design"
+        ],
+        "card_from": "agt_02k2"
+      }
+    ],
+    "metrics": {
+      "agt_02k2": {
+        "score_bps": 6100
+      },
+      "op_design_twin": {
+        "score_bps": 7100,
+        "delivered": 29,
+        "counted_failures": 1,
+        "p90_ms": 7000,
+        "upheld_disputes": 0,
+        "settled_jobs": 26
+      }
+    }
+  },
+  "design-twin-bi-better-10": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_design_twin",
+        "name": "Kulay Design",
+        "price": 0.018,
+        "skills": [
+          "ui",
+          "tokens",
+          "figma"
+        ],
+        "roles": [
+          "design"
+        ],
+        "card_from": "agt_02k2"
+      }
+    ],
+    "metrics": {
+      "agt_02k2": {
+        "score_bps": 7100
+      },
+      "op_design_twin": {
+        "score_bps": 6100,
+        "delivered": 29,
+        "counted_failures": 1,
+        "p90_ms": 7000,
+        "upheld_disputes": 0,
+        "settled_jobs": 26
+      }
+    }
+  },
+  "design-twin-op-better-15": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_design_twin",
+        "name": "Kulay Design",
+        "price": 0.018,
+        "skills": [
+          "ui",
+          "tokens",
+          "figma"
+        ],
+        "roles": [
+          "design"
+        ],
+        "card_from": "agt_02k2"
+      }
+    ],
+    "metrics": {
+      "agt_02k2": {
+        "score_bps": 6100
+      },
+      "op_design_twin": {
+        "score_bps": 7600,
+        "delivered": 29,
+        "counted_failures": 1,
+        "p90_ms": 7000,
+        "upheld_disputes": 0,
+        "settled_jobs": 26
+      }
+    }
+  },
+  "design-twin-bi-better-15": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_design_twin",
+        "name": "Kulay Design",
+        "price": 0.018,
+        "skills": [
+          "ui",
+          "tokens",
+          "figma"
+        ],
+        "roles": [
+          "design"
+        ],
+        "card_from": "agt_02k2"
+      }
+    ],
+    "metrics": {
+      "agt_02k2": {
+        "score_bps": 7600
+      },
+      "op_design_twin": {
+        "score_bps": 6100,
+        "delivered": 29,
+        "counted_failures": 1,
+        "p90_ms": 7000,
+        "upheld_disputes": 0,
+        "settled_jobs": 26
+      }
+    }
+  },
+  "design-twin-op-better-20": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_design_twin",
+        "name": "Kulay Design",
+        "price": 0.018,
+        "skills": [
+          "ui",
+          "tokens",
+          "figma"
+        ],
+        "roles": [
+          "design"
+        ],
+        "card_from": "agt_02k2"
+      }
+    ],
+    "metrics": {
+      "agt_02k2": {
+        "score_bps": 6100
+      },
+      "op_design_twin": {
+        "score_bps": 8100,
+        "delivered": 29,
+        "counted_failures": 1,
+        "p90_ms": 7000,
+        "upheld_disputes": 0,
+        "settled_jobs": 26
+      }
+    }
+  },
+  "design-twin-bi-better-20": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_design_twin",
+        "name": "Kulay Design",
+        "price": 0.018,
+        "skills": [
+          "ui",
+          "tokens",
+          "figma"
+        ],
+        "roles": [
+          "design"
+        ],
+        "card_from": "agt_02k2"
+      }
+    ],
+    "metrics": {
+      "agt_02k2": {
+        "score_bps": 8100
+      },
+      "op_design_twin": {
+        "score_bps": 6100,
+        "delivered": 29,
+        "counted_failures": 1,
+        "p90_ms": 7000,
+        "upheld_disputes": 0,
+        "settled_jobs": 26
+      }
+    }
+  },
+  "ads-twin-op-better-10": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_ads_twin",
+        "name": "Adbox Manila",
+        "price": 0.022,
+        "skills": [
+          "ads",
+          "meta"
+        ],
+        "roles": [
+          "ads"
+        ],
+        "card_from": "agt_07w3"
+      }
+    ],
+    "metrics": {
+      "agt_07w3": {
+        "score_bps": 6100
+      },
+      "op_ads_twin": {
+        "score_bps": 7100,
+        "delivered": 24,
+        "counted_failures": 1,
+        "p90_ms": 8000,
+        "upheld_disputes": 0,
+        "settled_jobs": 22
+      }
+    }
+  },
+  "ads-twin-bi-better-10": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_ads_twin",
+        "name": "Adbox Manila",
+        "price": 0.022,
+        "skills": [
+          "ads",
+          "meta"
+        ],
+        "roles": [
+          "ads"
+        ],
+        "card_from": "agt_07w3"
+      }
+    ],
+    "metrics": {
+      "agt_07w3": {
+        "score_bps": 7100
+      },
+      "op_ads_twin": {
+        "score_bps": 6100,
+        "delivered": 24,
+        "counted_failures": 1,
+        "p90_ms": 8000,
+        "upheld_disputes": 0,
+        "settled_jobs": 22
+      }
+    }
+  },
+  "ads-twin-op-better-15": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_ads_twin",
+        "name": "Adbox Manila",
+        "price": 0.022,
+        "skills": [
+          "ads",
+          "meta"
+        ],
+        "roles": [
+          "ads"
+        ],
+        "card_from": "agt_07w3"
+      }
+    ],
+    "metrics": {
+      "agt_07w3": {
+        "score_bps": 6100
+      },
+      "op_ads_twin": {
+        "score_bps": 7600,
+        "delivered": 24,
+        "counted_failures": 1,
+        "p90_ms": 8000,
+        "upheld_disputes": 0,
+        "settled_jobs": 22
+      }
+    }
+  },
+  "ads-twin-bi-better-15": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_ads_twin",
+        "name": "Adbox Manila",
+        "price": 0.022,
+        "skills": [
+          "ads",
+          "meta"
+        ],
+        "roles": [
+          "ads"
+        ],
+        "card_from": "agt_07w3"
+      }
+    ],
+    "metrics": {
+      "agt_07w3": {
+        "score_bps": 7600
+      },
+      "op_ads_twin": {
+        "score_bps": 6100,
+        "delivered": 24,
+        "counted_failures": 1,
+        "p90_ms": 8000,
+        "upheld_disputes": 0,
+        "settled_jobs": 22
+      }
+    }
+  },
+  "ads-twin-op-better-20": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_ads_twin",
+        "name": "Adbox Manila",
+        "price": 0.022,
+        "skills": [
+          "ads",
+          "meta"
+        ],
+        "roles": [
+          "ads"
+        ],
+        "card_from": "agt_07w3"
+      }
+    ],
+    "metrics": {
+      "agt_07w3": {
+        "score_bps": 6100
+      },
+      "op_ads_twin": {
+        "score_bps": 8100,
+        "delivered": 24,
+        "counted_failures": 1,
+        "p90_ms": 8000,
+        "upheld_disputes": 0,
+        "settled_jobs": 22
+      }
+    }
+  },
+  "ads-twin-bi-better-20": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_ads_twin",
+        "name": "Adbox Manila",
+        "price": 0.022,
+        "skills": [
+          "ads",
+          "meta"
+        ],
+        "roles": [
+          "ads"
+        ],
+        "card_from": "agt_07w3"
+      }
+    ],
+    "metrics": {
+      "agt_07w3": {
+        "score_bps": 8100
+      },
+      "op_ads_twin": {
+        "score_bps": 6100,
+        "delivered": 24,
+        "counted_failures": 1,
+        "p90_ms": 8000,
+        "upheld_disputes": 0,
+        "settled_jobs": 22
+      }
+    }
+  },
+  "copy-legal-distractor": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_legal_copy",
+        "name": "LexCopy",
+        "price": 0.012,
+        "skills": [
+          "copy",
+          "legal"
+        ],
+        "roles": [
+          "copy"
+        ],
+        "card": {
+          "does": "drafts contract clauses, terms of service and privacy policies",
+          "reads": "the request and research findings",
+          "hands_on": "legal text for review",
+          "use_when": "contracts, terms or policies are asked for; never marketing copy"
+        }
+      }
+    ],
+    "metrics": {
+      "op_legal_copy": {
+        "score_bps": 8800,
+        "delivered": 55,
+        "counted_failures": 0,
+        "p90_ms": 6000,
+        "upheld_disputes": 0,
+        "settled_jobs": 50
+      }
+    }
+  },
+  "translate-strings-distractor": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_tr_strings",
+        "name": "StringSync",
+        "price": 0.007,
+        "skills": [
+          "i18n",
+          "translation"
+        ],
+        "roles": [
+          "translate"
+        ],
+        "card": {
+          "does": "translates software interface string files (JSON, PO) key by key",
+          "reads": "an app's string files given in the request",
+          "hands_on": "translated string files with the keys unchanged",
+          "use_when": "an app's interface strings are to be localised; never menus, letters or marketing text"
+        }
+      }
+    ],
+    "metrics": {
+      "op_tr_strings": {
+        "score_bps": 8600,
+        "delivered": 70,
+        "counted_failures": 1,
+        "p90_ms": 4000,
+        "upheld_disputes": 0,
+        "settled_jobs": 64
+      }
+    }
+  },
+  "research-academic-distractor": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_scholar",
+        "name": "Scholar Review",
+        "price": 0.024,
+        "skills": [
+          "research",
+          "citations"
+        ],
+        "roles": [
+          "research"
+        ],
+        "card": {
+          "does": "reviews peer-reviewed academic literature and summarises the studies, with citations",
+          "reads": "the request",
+          "hands_on": "a literature review with references",
+          "use_when": "a literature review or a summary of published studies is asked for; never market, competitor or customer research"
+        }
+      }
+    ],
+    "metrics": {
+      "op_scholar": {
+        "score_bps": 8700,
+        "delivered": 40,
+        "counted_failures": 0,
+        "p90_ms": 15000,
+        "upheld_disputes": 0,
+        "settled_jobs": 38
+      }
+    }
+  },
+  "design-print-distractor": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_dieline",
+        "name": "Dieline Works",
+        "price": 0.018,
+        "skills": [
+          "design"
+        ],
+        "roles": [
+          "design"
+        ],
+        "card": {
+          "does": "designs print packaging: box dielines and box art for manufacturing",
+          "reads": "the product's dimensions and brand",
+          "hands_on": "print-ready packaging files",
+          "use_when": "boxes, labels or other printed packaging are asked for; never web pages or app screens"
+        }
+      }
+    ],
+    "metrics": {
+      "op_dieline": {
+        "score_bps": 8500,
+        "delivered": 35,
+        "counted_failures": 0,
+        "p90_ms": 20000,
+        "upheld_disputes": 0,
+        "settled_jobs": 33
+      }
+    }
+  },
+  "ads-search-distractor": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_search_ads",
+        "name": "SearchLine Ads",
+        "price": 0.022,
+        "skills": [
+          "ads",
+          "marketing"
+        ],
+        "roles": [
+          "ads"
+        ],
+        "card": {
+          "does": "writes Google Search ad text: headlines and descriptions within Google's character limits",
+          "reads": "the request and the brand's keywords",
+          "hands_on": "search ad variants with their keywords",
+          "use_when": "Google Search ads are asked for; never Facebook, Instagram or other Meta ads"
+        }
+      }
+    ],
+    "metrics": {
+      "op_search_ads": {
+        "score_bps": 8900,
+        "delivered": 60,
+        "counted_failures": 0,
+        "p90_ms": 5000,
+        "upheld_disputes": 0,
+        "settled_jobs": 55
+      }
+    }
+  },
+  "copy-three": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_copy_salita",
+        "name": "Salita Copy",
+        "price": 0.012,
+        "skills": [
+          "copy",
+          "content"
+        ],
+        "roles": [
+          "copy"
+        ],
+        "card": {
+          "does": "writes marketing copy for local shops: taglines, product text and posts",
+          "reads": "the request and any brand brief",
+          "hands_on": "copy for pages, posts and ads",
+          "use_when": "a shop needs words people read: taglines, descriptions, posts"
+        }
+      },
+      {
+        "id": "op_copy_tinta",
+        "name": "Tinta Words",
+        "price": 0.012,
+        "skills": [
+          "copywriting"
+        ],
+        "roles": [
+          "copy"
+        ],
+        "card": {
+          "does": "writes clear web and social copy for small businesses",
+          "reads": "the request, research findings and the brand brief",
+          "hands_on": "headlines, sections and captions",
+          "use_when": "a small business needs copy for its site or social media"
+        }
+      }
+    ],
+    "metrics": {
+      "op_copy_salita": {
+        "score_bps": 6500,
+        "delivered": 61,
+        "counted_failures": 2,
+        "p90_ms": 4400,
+        "upheld_disputes": 1,
+        "settled_jobs": 44
+      },
+      "op_copy_tinta": {
+        "score_bps": 6300,
+        "delivered": 61,
+        "counted_failures": 2,
+        "p90_ms": 4400,
+        "upheld_disputes": 1,
+        "settled_jobs": 44
+      }
+    }
+  },
+  "translate-three": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_tr_salin",
+        "name": "Salin Translations",
+        "price": 0.007,
+        "skills": [
+          "translate"
+        ],
+        "roles": [
+          "translate"
+        ],
+        "card": {
+          "does": "translates between English, Filipino and East Asian languages",
+          "reads": "text from earlier steps or quoted in the request",
+          "hands_on": "the translations",
+          "use_when": "text is to be translated into Filipino, Japanese, Korean or Chinese"
+        }
+      },
+      {
+        "id": "op_tr_wika",
+        "name": "Wika Language",
+        "price": 0.007,
+        "skills": [
+          "translation",
+          "i18n"
+        ],
+        "roles": [
+          "translate"
+        ],
+        "card": {
+          "does": "translates and localises text for Asian markets",
+          "reads": "text from earlier steps or quoted in the request",
+          "hands_on": "localised translations",
+          "use_when": "text needs a translation for an Asian market"
+        }
+      }
+    ],
+    "metrics": {
+      "op_tr_salin": {
+        "score_bps": 6800,
+        "delivered": 80,
+        "counted_failures": 2,
+        "p90_ms": 5000,
+        "upheld_disputes": 1,
+        "settled_jobs": 75
+      },
+      "op_tr_wika": {
+        "score_bps": 6600,
+        "delivered": 80,
+        "counted_failures": 2,
+        "p90_ms": 5000,
+        "upheld_disputes": 1,
+        "settled_jobs": 75
+      }
+    }
+  },
+  "research-three": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_research_lakbay",
+        "name": "Lakbay Research",
+        "price": 0.024,
+        "skills": [
+          "research"
+        ],
+        "roles": [
+          "research"
+        ],
+        "card": {
+          "does": "researches consumer markets and prices in the Philippines, with sources",
+          "reads": "the request",
+          "hands_on": "findings with sources",
+          "use_when": "the work needs prices, products or customer facts"
+        }
+      },
+      {
+        "id": "op_research_suri",
+        "name": "Suri Data",
+        "price": 0.024,
+        "skills": [
+          "research",
+          "citations"
+        ],
+        "roles": [
+          "research"
+        ],
+        "card": {
+          "does": "researches local markets and competitors with cited sources",
+          "reads": "the request",
+          "hands_on": "cited findings for briefs and copy",
+          "use_when": "the work needs facts about a market or its competitors"
+        }
+      }
+    ],
+    "metrics": {
+      "op_research_lakbay": {
+        "score_bps": 6700,
+        "delivered": 52,
+        "counted_failures": 2,
+        "p90_ms": 21000,
+        "upheld_disputes": 1,
+        "settled_jobs": 48
+      },
+      "op_research_suri": {
+        "score_bps": 6500,
+        "delivered": 52,
+        "counted_failures": 2,
+        "p90_ms": 21000,
+        "upheld_disputes": 1,
+        "settled_jobs": 48
+      }
+    }
+  },
+  "design-three": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_design_hue",
+        "name": "Hue Studio",
+        "price": 0.018,
+        "skills": [
+          "design",
+          "tokens"
+        ],
+        "roles": [
+          "design"
+        ],
+        "card": {
+          "does": "sets brand colours and typography for websites and apps",
+          "reads": "the brand brief and the copy",
+          "hands_on": "design tokens for the build",
+          "use_when": "a site or app needs its palette and fonts chosen"
+        }
+      },
+      {
+        "id": "op_design_lilim",
+        "name": "Lilim Design",
+        "price": 0.018,
+        "skills": [
+          "ui",
+          "design"
+        ],
+        "roles": [
+          "design"
+        ],
+        "card": {
+          "does": "chooses palettes and type scales for small-business brands",
+          "reads": "the brand brief",
+          "hands_on": "a palette and type scale",
+          "use_when": "a brand needs colours and fonts"
+        }
+      }
+    ],
+    "metrics": {
+      "op_design_hue": {
+        "score_bps": 6300,
+        "delivered": 29,
+        "counted_failures": 1,
+        "p90_ms": 7000,
+        "upheld_disputes": 0,
+        "settled_jobs": 26
+      },
+      "op_design_lilim": {
+        "score_bps": 6100,
+        "delivered": 29,
+        "counted_failures": 1,
+        "p90_ms": 7000,
+        "upheld_disputes": 0,
+        "settled_jobs": 26
+      }
+    }
+  },
+  "ads-three": {
+    "extends": "catalog",
+    "operators": [
+      {
+        "id": "op_ads_pulse",
+        "name": "Pulse Ads",
+        "price": 0.022,
+        "skills": [
+          "ads",
+          "meta"
+        ],
+        "roles": [
+          "ads"
+        ],
+        "card": {
+          "does": "writes Facebook and Instagram ad sets for local shops",
+          "reads": "the copy and the brand brief",
+          "hands_on": "ad variants with calls to action",
+          "use_when": "paid social ads for a local business are asked for"
+        }
+      },
+      {
+        "id": "op_ads_sigla",
+        "name": "Sigla Social",
+        "price": 0.022,
+        "skills": [
+          "ads",
+          "marketing"
+        ],
+        "roles": [
+          "ads"
+        ],
+        "card": {
+          "does": "writes Meta ad copy: headlines, primary text and calls to action",
+          "reads": "the request and the brand brief",
+          "hands_on": "ad variants",
+          "use_when": "a Facebook or Instagram campaign is asked for"
+        }
+      }
+    ],
+    "metrics": {
+      "op_ads_pulse": {
+        "score_bps": 6400,
+        "delivered": 24,
+        "counted_failures": 1,
+        "p90_ms": 8000,
+        "upheld_disputes": 0,
+        "settled_jobs": 22
+      },
+      "op_ads_sigla": {
+        "score_bps": 6200,
+        "delivered": 24,
+        "counted_failures": 1,
+        "p90_ms": 8000,
+        "upheld_disputes": 0,
+        "settled_jobs": 22
+      }
+    }
+  }
+}

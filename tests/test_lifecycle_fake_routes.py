@@ -102,8 +102,14 @@ def test_readiness_answers_unless_behind_the_proxy() -> None:
     answer = _send(world, "GET", API + "/readiness")
     assert (answer.status_code, answer.json()) == (
         200,
-        {"status": "ready", "ratings": {"writer": "scorer", "signer": world.settler, "scorer": world.settler}},
+        {
+            "status": "ready",
+            "ratings": {"writer": "scorer", "signer": world.settler, "scorer": world.settler},
+            "selection": {"routing_mode": "admitted"},
+        },
     )
+    world.routing_mode = None  # an older backend reports no mode
+    assert "selection" not in _send(world, "GET", API + "/readiness").json()
     world.readiness_reachable = False
     hidden = _send(world, "GET", API + "/readiness")
     assert (hidden.status_code, hidden.text) == (404, "<html>not found</html>")
