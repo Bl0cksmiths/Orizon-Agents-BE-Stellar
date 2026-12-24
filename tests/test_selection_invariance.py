@@ -107,7 +107,7 @@ def test_forced_ties_are_broken_by_smoothed_then_id_whatever_the_order() -> None
 
 @pytest.fixture
 def routing_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(settings, "planner_route_external", True)
+    monkeypatch.setattr(settings, "routing_mode", "admitted")
 
 
 def _agents(rnd: random.Random) -> list[Agent]:

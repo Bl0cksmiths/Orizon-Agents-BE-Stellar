@@ -151,6 +151,19 @@ def test_a_scorer_deployment_reports_the_full_payload(client, monkeypatch):
             "ranked": 0,
             "roles": 0,
             "excluded_by_reason": {},
+            "routing_mode": "off",
+        },
+        # The channel pool (S2-22), from memory: single mode, so the one
+        # account is the signing key's, shortened.
+        "channels": {
+            "mode": "single",
+            "size": 1,
+            "free": 1,
+            "busy": 0,
+            "quarantined": 0,
+            "resyncs_total": 0,
+            "switches_total": 0,
+            "accounts": [f"{SIGNER[:6]}…{SIGNER[-4:]}"],
         },
         # No Claude or jev key in the hermetic suite (app/llm/testing.py).
         "orchestrator": offline_readiness(),

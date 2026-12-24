@@ -131,8 +131,9 @@ the routes answer 503 `admission_disabled` and the status read says
   most the 8 bound agents; the operator guide documents the health answer.
   Undo: revert that commit.
 - With the flag on, every bound external agent reads `routable: todo` until it
-  is probed. External routing stays off (`PLANNER_ROUTE_EXTERNAL=false`), so
-  nothing is routed differently in Week 1.
+  is probed. External routing stays off (`PLANNER_ROUTE_EXTERNAL=false`, since
+  replaced by `ROUTING_MODE=off`, ADR 0019), so nothing is routed differently
+  in Week 1.
 - Reference agent v1 cannot pass yet: it answers health JSON on every GET path,
   so its stellar.toml is invalid (OD-B4).
 - Cooldown, single-flight and the probe counter are per process and reset on a
@@ -465,7 +466,8 @@ external agent takes every role its declared skills match. A skill
 longer than 32 characters (never a registry Symbol) is ignored.
 
 **Gates**, in order; the first that holds is the candidate's exclusion:
-`routing_off` (external while `PLANNER_ROUTE_EXTERNAL` is off), `unpriced`,
+`routing_off` (external while `ROUTING_MODE` is `off`; it replaced
+`PLANNER_ROUTE_EXTERNAL`, ADR 0019), `unpriced`,
 `not_admitted`, `demoted`, `canary_cap` (no canary slot left today, UTC, from
 the decompose's admission read), `unreachable`, `evidence_unavailable`,
 `below_floor`. An excluded candidate is still scored, so the report can show
@@ -532,7 +534,9 @@ registered agent. `tests/test_selection_listing_neutral.py` holds
   still judges a degraded read on the prior, while the score uses the cached
   verdict. A degraded external with no cached verdict has no score and ranks
   as 0. Ties fall to the degraded smoothed value. This needs the owner's
-  review before S2-24 routes on shortlists.
+  review before S2-24 routes on shortlists. Ruled in Week 2 (W2-D1, ADR
+  0019): the score decides for outside agents at every site, and the floor
+  keeps deciding for built-ins.
 - **Speed is one reference for every role.** A slow role, such as a build,
   is held to the same 100 s as a fast one. The term is 0.10 of the score and
   shrinks to 0 without evidence.

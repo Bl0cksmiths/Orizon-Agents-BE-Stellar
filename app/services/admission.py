@@ -8,9 +8,9 @@ through the CANON §7 state machine:
 
     registered → bound → probing → canary → admitted, and → demoted
 
-Passing the gate puts an agent in `canary`. Nothing routes on it this week:
-`PLANNER_ROUTE_EXTERNAL` still decides whether any external agent is planned,
-and S2-24 makes canary/admitted agents routable in Week 2.
+Passing the gate puts an agent in `canary`. Under `ROUTING_MODE=admitted` a
+canary or admitted agent may be planned (S2-24), read from this module's
+in-memory mirror (`routable_state`); under `off`, the default, none is.
 
 This module holds the two durable tables and their stores. The state is
 ADDITIVE: no row here ever deletes, delists or resets a registered agent, and

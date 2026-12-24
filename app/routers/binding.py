@@ -25,16 +25,17 @@ from __future__ import annotations
 import base64
 import logging
 import secrets
+import time
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Header, HTTPException, Path, Query
+from fastapi import APIRouter, Header, HTTPException, Path, Query, Request
 from pydantic import BaseModel, Field
 
 from ..config import settings
 from ..schemas import AGENT_ID_PATTERN
 from ..security import ErrorEnvelope
-from ..services import admission, external_binding, operator_readiness
+from ..services import admission, agent_manifest, external_binding, manifest_store, operator_readiness
 from ..services.binding_registry import note_bound, note_unbound
 from ..services.binding_store import STORE_NAME, get_binding_store
 from ..services.endpoint_policy import EndpointPolicyError, resolve_and_check, validate_endpoint_url
@@ -607,3 +608,162 @@ async def readiness(agent_id: str = Path(..., pattern=AGENT_ID_PATTERN)) -> Read
             for step in result.steps
         ],
     )
+
+
+# ── signed role-card manifests (S2-23) ────────────────────────────────────
+#
+# An outside agent's owner declares the roles it plays and a card for each
+# (`app/services/agent_manifest.py`). Like `bind`, the owner's signature is the
+# credential: the manifest carries it, checked against the owner the registry
+# names live. So the PUT is public, and every PUT costs one `owner_of` read,
+# which the `manifest` rate-limit budget bounds.
+
+
+class ManifestRoleCard(BaseModel):
+    role: str
+    does: str
+    reads: str
+    hands_on: str
+    use_when: str
+
+
+class ManifestResponse(BaseModel):
+    agent_id: str
+    signer: str
+    roles: list[ManifestRoleCard]
+    issued_at: int
+    expires_at: int
+    source: Literal["upload", "well_known"]
+    # The hex sha256 of the manifest's canonical bytes: what the owner signed.
+    sha256: str
+    verified_at: float
+    # The document exactly as signed, so anyone can verify it again. The
+    # cards are public claims; nothing in it is secret.
+    manifest: dict[str, Any]
+
+
+def _manifest_response(stored: manifest_store.StoredManifest) -> ManifestResponse:
+    return ManifestResponse(
+        agent_id=stored.agent_id,
+        signer=stored.signer,
+        roles=[ManifestRoleCard(**card._asdict()) for card in stored.roles],
+        issued_at=stored.issued_at,
+        expires_at=stored.expires_at,
+        source=stored.source,
+        sha256=stored.sha256,
+        verified_at=stored.verified_at,
+        manifest=stored.document,
+    )
+
+
+async def _manifest_body(request: Request) -> bytes:
+    """The request body, read no further than one byte past the manifest cap.
+
+    Read as a stream, so an oversized upload is refused at 8 KiB + 1 rather
+    than buffered whole first (the app-wide body limit is 1 MiB).
+    """
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > agent_manifest.MAX_MANIFEST_BYTES:
+            raise HTTPException(422, "manifest_too_large")
+    return bytes(body)
+
+
+@router.put(
+    "/{agent_id}/manifest",
+    summary="Publish an agent's signed role-card manifest",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "description": "The signed manifest JSON, at most 8 KiB (docs/operators/manifest.md).",
+            "content": {"application/json": {"schema": {"type": "object"}}},
+        }
+    },
+    responses=with_store_outage(
+        {
+            401: {
+                "model": ErrorEnvelope,
+                "description": "`manifest_not_owner` — the signer is not the agent's owner on-chain, or the "
+                "signature does not verify.",
+            },
+            409: {
+                "model": ErrorEnvelope,
+                "description": "`manifest_stale` — a manifest issued later (or a different one issued at the "
+                "same time) is already stored.",
+            },
+            422: {
+                "model": ErrorEnvelope,
+                "description": "`manifest_too_large`, `manifest_malformed`, `manifest_wrong_agent`, "
+                "`manifest_wrong_network`, `manifest_not_yet_valid`, `manifest_expired`, "
+                "`manifest_validity_too_long`, `manifest_unknown_role`, `manifest_field_too_long` or "
+                "`manifest_field_shape`.",
+            },
+            503: {
+                "model": ErrorEnvelope,
+                "description": "`registry_unavailable` — the owner could not be read on-chain. Retry.",
+            },
+        },
+        manifest_store.STORE_NAME,
+    ),
+)
+async def put_manifest(request: Request, agent_id: str = Path(..., pattern=AGENT_ID_PATTERN)) -> ManifestResponse:
+    """Verify a manifest against the agent's live owner and store it, newest first.
+
+    Every check that needs no chain read runs before the one that does, so a
+    malformed upload costs no RPC. Nothing is stored unless every check
+    passes. A wrong owner and a bad signature answer the same 401, as `bind`
+    does, so the answer never says which half of a forgery was right.
+    """
+    raw = await _manifest_body(request)
+    try:
+        verified = await agent_manifest.verify_manifest(raw, agent_id=agent_id)
+    except agent_manifest.ManifestError as e:
+        logger.warning("manifest refused: agent_id=%s reason=%s", agent_id, e.code)
+        if e.code in ("manifest_not_owner", "manifest_bad_signature"):
+            raise HTTPException(401, "manifest_not_owner") from None
+        if e.code == "registry_unavailable":
+            raise HTTPException(503, "registry_unavailable") from None
+        raise HTTPException(422, e.code) from None
+    m = verified.manifest
+    stored = manifest_store.StoredManifest(
+        agent_id=agent_id,
+        document=verified.document,
+        signer=m.signer,
+        issued_at=m.issued_at,
+        expires_at=m.expires_at,
+        source="upload",
+        sha256=verified.sha256,
+        verified_at=time.time(),
+    )
+    if not await manifest_store.save(stored):
+        logger.warning("manifest refused: agent_id=%s reason=manifest_stale", agent_id)
+        raise HTTPException(409, "manifest_stale")
+    logger.info(
+        "manifest stored: agent_id=%s signer=%s roles=%s sha256=%s",
+        agent_id,
+        m.signer,
+        ",".join(card.role for card in m.roles),
+        verified.sha256,
+    )
+    return _manifest_response(stored)
+
+
+@router.get(
+    "/{agent_id}/manifest",
+    summary="Read an agent's stored manifest",
+    responses=with_store_outage(
+        {404: {"model": ErrorEnvelope, "description": "`manifest_not_found` — no manifest is stored for this agent."}},
+        manifest_store.STORE_NAME,
+    ),
+)
+async def read_manifest(agent_id: str = Path(..., pattern=AGENT_ID_PATTERN)) -> ManifestResponse:
+    """The stored manifest, whether or not it counts now: public, like the cards it carries.
+
+    A manifest counts while it is unexpired and its signer still owns the
+    agent; one that does not is kept for audit and shown here as stored.
+    """
+    stored = await manifest_store.get_manifest_store().get(agent_id)
+    if stored is None:
+        raise HTTPException(404, "manifest_not_found")
+    return _manifest_response(stored)

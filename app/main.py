@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import AsyncIterator
@@ -49,6 +50,7 @@ from .routers import (
     tasks,
     trace,
 )
+from .routers import selection as selection_routes
 from .routers.agents import NEXT_CURSOR_HEADER, REGISTRY_COUNT_HEADER, REGISTRY_SYNCED_HEADER, TOTAL_COUNT_HEADER
 from .routers.health import HealthResponse, health_payload
 from .routers.health import router as health_router
@@ -76,12 +78,14 @@ from .services import (
     agent_metrics,
     chain_ingest,
     execution_svc,
+    manifest_store,
     platform_treasury,
     rating_writer,
     refund_reconcile,
     registry_sync,
     reputation_svc,
     selection,
+    selection_store,
     snapshots,
     task_persistence,
     task_warmup,
@@ -96,6 +100,7 @@ from .services.dispute_store import PostgresDisputeStore, close_dispute_store, g
 from .services.external_binding import ChallengeBudgetExhausted
 from .services.snapshot_store import close_snapshot_store
 from .services.store_errors import StoreUnavailable, store_health
+from .stellar import channels
 from .stellar import client as sc
 
 
@@ -214,6 +219,26 @@ def _report_cold_start_routability() -> None:
     )
 
 
+# The setting ROUTING_MODE replaced (S2-24). Settings ignores unknown keys, so
+# without this line a value left in the dashboard would be dropped in silence.
+RETIRED_ROUTING_KEY = "PLANNER_ROUTE_EXTERNAL"
+
+
+def _warn_on_retired_routing_key() -> None:
+    """Warn once, at boot, when the environment still sets the retired PLANNER_ROUTE_EXTERNAL.
+
+    Ignored, never refused: a refused boot on Render is an outage, and the
+    value no longer decides anything. Its value is never printed. The mode in
+    force is on `/readiness.selection.routing_mode`.
+    """
+    if RETIRED_ROUTING_KEY in os.environ:
+        logger.warning(
+            "%s is retired and ignored; routing follows ROUTING_MODE=%s. Delete it from the dashboard.",
+            RETIRED_ROUTING_KEY,
+            settings.routing_mode,
+        )
+
+
 # How long boot holds the first request for the bound-id set (see lifespan).
 BOOT_BINDING_LOAD_BUDGET_SECONDS = 3.0
 
@@ -230,6 +255,11 @@ async def _load_bindings() -> None:
 async def _load_admission_mirror() -> None:
     """The admission mirror's one boot SELECT (S2-10, R-06). A failure is retried lazily, never on a timer."""
     await admission_svc.load_mirror()
+
+
+async def _load_manifest_mirror() -> None:
+    """The manifest mirror's one boot SELECT (S2-23). A failure is retried lazily, never on a timer."""
+    await manifest_store.load_mirror()
 
 
 async def _warm_reputation() -> None:
@@ -262,6 +292,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # line and /readiness's `cold_start`, which has to be asked — so it is
     # stated before anything else can bury it.
     _report_cold_start_routability()
+    # A dashboard that still sets the switch ROUTING_MODE replaced (S2-24).
+    _warn_on_retired_routing_key()
     # Resolve the dispute store now, so its line (postgres, or the in-memory
     # fallback at WARNING) is in the boot log rather than inside whichever
     # request first touches a settlement or a dispute — on a quiet instance
@@ -344,6 +376,13 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         mirror = asyncio.get_running_loop().create_task(_load_admission_mirror(), name="boot-admission-mirror")
         _boot_tasks.add(mirror)
         mirror.add_done_callback(_boot_tasks.discard)
+    # The manifest mirror (S2-23): one SELECT of every stored manifest, in the
+    # background (in memory, an empty read). Boot never waits on it: until it
+    # lands, outside agents are placed by their skills, and the first
+    # decompose after a failed load retries it.
+    manifests = asyncio.get_running_loop().create_task(_load_manifest_mirror(), name="boot-manifest-mirror")
+    _boot_tasks.add(manifests)
+    manifests.add_done_callback(_boot_tasks.discard)
     # The registry sync's first pass and the reputation pre-warm that reads it,
     # in the background. The pre-warm waits, bounded, for the pass — started
     # above — so it reads the on-chain agents too; without that the pre-warm
@@ -362,6 +401,14 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     tasks_warmup = asyncio.get_running_loop().create_task(_warm_tasks(), name="boot-task-warmup")
     _boot_tasks.add(tasks_warmup)
     tasks_warmup.add_done_callback(_boot_tasks.discard)
+    # The channel accounts (S2-22): one ledger read per channel, in the
+    # background, so a channel the ledger does not hold is disabled before a
+    # submit leases it. Only with CHANNEL_ACCOUNT_SECRETS set; single mode has
+    # nothing to check.
+    if settings.channel_secret_list():
+        verify = asyncio.get_running_loop().create_task(channels.verify_on_ledger(), name="boot-channel-check")
+        _boot_tasks.add(verify)
+        verify.add_done_callback(_boot_tasks.discard)
     # The read snapshots behind the dashboard (overview, reputation batch,
     # adoption report): their keep-warm refresher, and the restore of the
     # last adoption report from the database. Background only.
@@ -412,6 +459,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # Admission's pool, handed back. A no-op when the flag was off, since
     # nothing built the store.
     await admission_svc.close_admission_store()
+    # The manifest store's pool (S2-23); a no-op in memory.
+    await manifest_store.close_manifest_store()
     # The selection metrics store's pool (S2-12): after the drain, so the runs'
     # last dispatch outcomes and the ingester's shutdown checkpoint are in,
     # and a no-op in memory like the two around it. The outcome writer is
@@ -419,6 +468,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # admission probes that note liveness stopped at the top of the shutdown.
     await drain_outcomes()
     await close_metrics_store()
+    # The selection record store's pool (S2-24); a no-op in memory. Rows a
+    # failed write left queued are counted in the log, not retried here.
+    await selection_store.close_selection_store()
     # The dispute store's pool, on the same terms: also a no-op in-memory, and
     # also the one place its Postgres connections are handed back — a settlement
     # is written on the execution path, so this store is live on any deployment
@@ -752,6 +804,7 @@ app.include_router(agents.router, prefix="/api", responses=_ERROR_RESPONSES)
 # shaped so they cannot collide with GET /agents/{agent_id} at any position.
 app.include_router(binding.router, prefix="/api", responses=_ERROR_RESPONSES)
 app.include_router(admission.router, prefix="/api", responses=_ERROR_RESPONSES)
+app.include_router(selection_routes.router, prefix="/api", responses=_ERROR_RESPONSES)
 app.include_router(orchestrator.router, prefix="/api", responses=_ERROR_RESPONSES)
 app.include_router(tasks.router, prefix="/api", responses=_ERROR_RESPONSES)
 # After tasks.router, which owns the other `/tasks/{task_id}/...` reads. Order
@@ -1079,6 +1132,9 @@ class SelectionReadiness(BaseModel):
     one role; `roles` the roles with at least one agent shortlisted. Counts
     only: no agent id reaches this unauthenticated route. All zero, and
     `computed_at` null, until a decompose has scored since boot.
+
+    `routing_mode` is the ROUTING_MODE in force (S2-24): what an owner reads
+    after each flip, and after an undo, to see which one the process took.
     """
 
     computed_at: float | None
@@ -1087,13 +1143,20 @@ class SelectionReadiness(BaseModel):
     ranked: int
     roles: int
     excluded_by_reason: dict[str, int]
+    routing_mode: Literal["off", "admitted"]
 
 
 def _selection_readiness() -> SelectionReadiness:
     got = selection.coverage()
     if got is None:
         return SelectionReadiness(
-            computed_at=None, routable=0, with_metrics=0, ranked=0, roles=0, excluded_by_reason={}
+            computed_at=None,
+            routable=0,
+            with_metrics=0,
+            ranked=0,
+            roles=0,
+            excluded_by_reason={},
+            routing_mode=settings.routing_mode,
         )
     return SelectionReadiness(
         computed_at=got.computed_at,
@@ -1102,7 +1165,29 @@ def _selection_readiness() -> SelectionReadiness:
         ranked=got.ranked,
         roles=got.roles,
         excluded_by_reason=dict(got.excluded_by_reason),
+        routing_mode=settings.routing_mode,
     )
+
+
+class ChannelsReadiness(BaseModel):
+    """The channel account pool (S2-22), from this process's memory alone.
+
+    `mode` is `pool` with CHANNEL_ACCOUNT_SECRETS set, `single` without (the
+    platform account, one submit at a time). The counts are this process's
+    channels by state, with a disabled one in none of them; `resyncs_total`
+    and `switches_total` count rebuilds after a stale sequence and moves off
+    an occupied channel. `accounts` are public keys, shortened. Reading it
+    builds no pool and reads no ledger: the boot check runs in the background.
+    """
+
+    mode: Literal["pool", "single"]
+    size: int
+    free: int
+    busy: int
+    quarantined: int
+    resyncs_total: int
+    switches_total: int
+    accounts: list[str]
 
 
 class ReadinessResponse(BaseModel):
@@ -1126,6 +1211,7 @@ class ReadinessResponse(BaseModel):
     admission: AdmissionReadiness  # informational, never gates readiness
     ingest: IngestReadiness  # informational, never gates readiness
     selection: SelectionReadiness  # informational, never gates readiness
+    channels: ChannelsReadiness  # informational, never gates readiness
     # Informational. Anyone: provider and planning active|paused (+ when a
     # pause lifts). With the operator X-API-Key: keys present, models, and
     # today's spend against the cap — numbers an abuser must not see.
@@ -1217,6 +1303,8 @@ async def readiness(
         ingest=_ingest_readiness(),
         # From memory: what the last decompose's selection covered (S2-13).
         selection=_selection_readiness(),
+        # From memory: the channel pool's mode and counts (S2-22).
+        channels=ChannelsReadiness(**channels.snapshot()),
         # A wrong or absent key is simply the public view: a probe never 401s.
         orchestrator=llm_provider.readiness(operator=header_secret_matches(x_api_key, settings.api_key)),
     )

@@ -2937,9 +2937,10 @@ async def _settle_v2(
 
 
 # ── seal reconciliation ─────────────────────────────────────────────────
-# The seal's validity window: `client._send_server_signed` builds every
-# server-signed transaction with `.set_timeout(30)`, so a seal can land no later
-# than the moment it was built plus this. A test holds the two together.
+# The seal's validity window: every server-signed transaction is built with a
+# 30 s timeout (`channels.INNER_TIMEOUT_SECONDS` on a channel, `.set_timeout(30)`
+# in `client._send_server_signed`), so a seal can land no later than the moment
+# it was built plus this. A test holds the numbers together.
 SEAL_TX_TIMEOUT_SECONDS = 30
 # How far past that last valid moment the ledger must be before a hash the RPC
 # cannot find is read as "never landed". Short, because being early costs one
@@ -2971,6 +2972,16 @@ class _SealSubmission:
     # not_sent: refused before it reached the network · already_sealed: the
     # contract refused it because the job is attested
     outcome: Literal["unconfirmed", "rejected", "not_sent", "already_sealed"]
+    # Our clock when the submit answered or raised, which is never before the
+    # build: a submit may first wait for a channel account, so the window is
+    # dated from here. None dates it from `submitted_at`.
+    answered_at: float | None = None
+
+    @property
+    def expired_at(self) -> float:
+        """Past this the seal cannot land: its last valid moment, plus the margin."""
+        built_by = self.answered_at if self.answered_at is not None else self.submitted_at
+        return built_by + SEAL_TX_TIMEOUT_SECONDS + SEAL_EXPIRY_MARGIN_SECONDS
 
 
 @dataclass
@@ -3032,19 +3043,22 @@ async def _submit_seal(args: list[Any]) -> tuple[str | None, _SealSubmission | N
         outcome: Literal["unconfirmed", "rejected", "not_sent", "already_sealed"] = (
             "already_sealed" if e.code == _ALREADY_SEALED else "not_sent"
         )
-        return None, _SealSubmission(None, submitted_at, outcome)
+        return None, _SealSubmission(None, submitted_at, outcome, time.time())
     except sc.NotSubmittedError:
-        return None, _SealSubmission(None, submitted_at, "not_sent")
+        return None, _SealSubmission(None, submitted_at, "not_sent", time.time())
     except sc.InFlightError as e:
-        return None, _SealSubmission(e.tx_hash, submitted_at, "unconfirmed")
+        return None, _SealSubmission(e.tx_hash, submitted_at, "unconfirmed", time.time())
     except Exception:
+        answered_at = time.time()
         logger.exception("seal submission failed in a way that does not say whether it was sent")
-        return None, _SealSubmission(None, submitted_at, "unconfirmed")
+        return None, _SealSubmission(None, submitted_at, "unconfirmed", answered_at)
+    answered_at = time.time()
     tx = seal.get("hash")
     status = str(seal.get("status") or "")
     if status == "SUCCESS" and tx:
         return tx, None
-    return None, _SealSubmission(tx or None, submitted_at, "rejected" if status == "FAILED" else "unconfirmed")
+    outcome = "rejected" if status == "FAILED" else "unconfirmed"
+    return None, _SealSubmission(tx or None, submitted_at, outcome, answered_at)
 
 
 async def _seal_verdict(submission: _SealSubmission) -> Literal["landed", "absent", "unknown"]:
@@ -3053,7 +3067,7 @@ async def _seal_verdict(submission: _SealSubmission) -> Literal["landed", "absen
 
     if submission.outcome == "not_sent":
         return "absent"
-    expired_at = submission.submitted_at + SEAL_TX_TIMEOUT_SECONDS + SEAL_EXPIRY_MARGIN_SECONDS
+    expired_at = submission.expired_at
     if submission.tx_hash is None:
         # No hash to ask about (or a contract refusal the registry read below
         # answers). Past its last valid moment by our clock, whatever it was

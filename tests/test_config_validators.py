@@ -558,6 +558,10 @@ LEAKY_SECRETS = {
     "database_url": "postgresql://user:fake-db-password-4e2a@db.example.com/orizon",
     "openai_api_key": "sk-fake-openai-key-8b6e",
     "orizon_dispatch_signing_key": "fake-dispatch-signing-key-1a5c",
+    # Two channel secrets, comma-joined as the dashboard holds them. Valid
+    # seeds, so the channel check passes and the refusal under test is the
+    # one each test provokes.
+    "channel_account_secrets": ",".join(Keypair.from_raw_ed25519_seed(bytes([n]) * 32).secret for n in (41, 42)),
 }
 
 

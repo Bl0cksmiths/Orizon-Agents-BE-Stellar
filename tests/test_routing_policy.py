@@ -6,10 +6,12 @@ path — the Claude planner, the legacy planner and the curated kits:
   * a built-in agent whose worker only SIMULATES its output is never planned,
     since a buyer must never be charged for simulated work — and it is named
     on the plan card under `simulated_worker`;
-  * an external operator agent is planned only while `PLANNER_ROUTE_EXTERNAL`
-    is on (owner decision, 2026-10-06: plans use the platform's own agents).
-    Off, it is named on the card under `external_not_routed` however good its
-    reputation; on, it competes under the floor exactly as before.
+  * an external operator agent is planned only under `ROUTING_MODE=admitted`,
+    and then only while its admission state is canary or admitted (S2-24).
+    Off (the default, owner decision 2026-10-06), it is named on the card under
+    `external_not_routed` however good its reputation; admitted, it competes
+    under the floor and the selection score. tests/test_routing_mode.py covers
+    the admission states; here every bound agent reads as admitted.
 
 The simulated agent here is installed by the test rather than taken from the
 seeded catalog, so these tests keep meaning the same thing as the catalog's
@@ -24,16 +26,17 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from planned import planned
 
 from app.agents import registry as worker_registry
-from app.agents.orchestrator import ModelPlan, PlannedStep
+from app.agents.orchestrator import ModelPlan
 from app.agents.workers.claude_only import ClaudeOnlyWorker
 from app.agents.workers.mock import MockWorker
 from app.config import settings
 from app.llm.testing import FakeClaude, FakeJev, choice, score
 from app.schemas import Agent, DecomposeResponse, Plan, PlanStep
 from app.seed import seed_registry
-from app.services import binding_registry, orchestrator_svc, reputation_svc
+from app.services import admission, binding_registry, orchestrator_svc, reputation_svc
 from app.services.plan_notices import EXTERNAL_POLICY_ID
 from app.services.prompt_improver import SpecDraft
 from app.services.reputation_svc import RepInfo
@@ -156,12 +159,13 @@ def _screened(fake_claude: FakeClaude, fake_jev: FakeJev, planner: Any) -> None:
         fake_claude.reply(planner, purpose="planner")
 
 
+# The roles the planner names for the agents that are not built in: the
+# external is listed under build_web (and design), the simulated agent under copy.
+_ROLES = {EXTERNAL: "build_web", UNBOUND: "build_web", SIMULATED: "copy"}
+
+
 def _plan(*agent_ids: str) -> ModelPlan:
-    return ModelPlan(
-        steps=[
-            PlannedStep(agent_id=a, rationale=f"step for {a}", est_eta_seconds=1.0, tier="moderate") for a in agent_ids
-        ]
-    )
+    return ModelPlan(steps=[planned(a, f"step for {a}", role=_ROLES.get(a)) for a in agent_ids])
 
 
 def _decompose(intent: str = INTENT) -> DecomposeResponse:
@@ -172,11 +176,17 @@ def _codes(resp: DecomposeResponse) -> dict[str, str]:
     return {n.agent_id: n.reason_code for n in resp.notices}
 
 
-# ── PLANNER_ROUTE_EXTERNAL off (the default) ───────────────────
+def _admit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`ROUTING_MODE=admitted`, every bound outside agent read as admitted (the `admitted_routing` fixture)."""
+    monkeypatch.setattr(settings, "routing_mode", "admitted")
+    monkeypatch.setattr(admission, "routable_state", lambda agent_id: True)
+
+
+# ── ROUTING_MODE off (the default) ─────────────────────────────
 
 
 def test_the_switch_defaults_off() -> None:
-    assert type(settings).model_fields["planner_route_external"].default is False
+    assert type(settings).model_fields["routing_mode"].default == "off"
 
 
 def test_a_top_rated_external_agent_is_never_offered_or_planned(
@@ -222,13 +232,13 @@ def test_the_clamp_holds_the_policy_if_the_switch_turns_off_mid_plan(
     fake_jev: FakeJev,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Offered under the switch ON; the switch is OFF by the time the plan
-    # comes back. The clamp asks again at the point of use.
-    monkeypatch.setattr(settings, "planner_route_external", True)
+    # Offered under `admitted`; the mode is `off` by the time the plan comes
+    # back. The clamp asks again at the point of use.
+    _admit(monkeypatch)
 
     def planner(request: Any) -> ModelPlan:
         assert f"id={EXTERNAL} " in request.system
-        monkeypatch.setattr(settings, "planner_route_external", False)
+        monkeypatch.setattr(settings, "routing_mode", "off")
         return _plan(EXTERNAL, "agt_11c0")
 
     _screened(fake_claude, fake_jev, planner)
@@ -264,7 +274,7 @@ def test_a_kit_never_promotes_an_external_agent_into_a_slot(
     registry: list[list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # code.gen falls below the floor; the external agent shares its skills and
-    # clears it, so with the switch ON it would stand in (test below).
+    # clears it, so under `admitted` it would stand in (the end of this test).
     monkeypatch.setattr(settings, "orchestrator_provider", "openai")
 
     async def fetch_reps(agent_ids: list[str], timeout_seconds: float | None = None) -> dict[str, RepInfo]:
@@ -278,7 +288,7 @@ def test_a_kit_never_promotes_an_external_agent_into_a_slot(
     assert all(n.replacement_id != EXTERNAL for n in resp.notices)
     assert _codes(resp)[EXTERNAL_POLICY_ID] == "external_not_routed"
 
-    monkeypatch.setattr(settings, "planner_route_external", True)
+    _admit(monkeypatch)
     resp = _decompose(KIT_INTENT)
 
     assert EXTERNAL in [s.agent_id for s in resp.steps]
@@ -287,17 +297,17 @@ def test_a_kit_never_promotes_an_external_agent_into_a_slot(
 def test_a_kit_holds_the_policy_if_the_switch_turns_off_during_its_pause(
     registry: list[list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Snapshot taken with the switch ON, so the external agent is in the
-    # substitute pool; the switch goes OFF during the kit's thinking pause,
+    # Snapshot taken under `admitted`, so the external agent is in the
+    # substitute pool; the mode goes `off` during the kit's thinking pause,
     # and the point-of-use check keeps it out of code.gen's slot.
     monkeypatch.setattr(settings, "orchestrator_provider", "openai")
-    monkeypatch.setattr(settings, "planner_route_external", True)
+    _admit(monkeypatch)
 
     async def fetch_reps(agent_ids: list[str], timeout_seconds: float | None = None) -> dict[str, RepInfo]:
         return {a: _rep(a, 100 if a == "agt_11c0" else 9900 if a == EXTERNAL else 8000) for a in agent_ids}
 
     async def switch_off() -> None:
-        settings.planner_route_external = False
+        settings.routing_mode = "off"
 
     monkeypatch.setattr(reputation_svc, "fetch_reps", fetch_reps)
     monkeypatch.setattr(orchestrator_svc, "_kit_thinking", switch_off)
@@ -336,7 +346,7 @@ def test_no_policy_notice_when_no_outside_agent_is_listed(registry: list[list[st
     assert all(n.reason_code != "external_not_routed" for n in shortlist.notices)
 
 
-# ── PLANNER_ROUTE_EXTERNAL on: today's behaviour ───────────────
+# ── ROUTING_MODE admitted: outside agents compete on merit ─────
 
 
 def test_with_the_switch_on_an_external_agent_competes_on_merit(
@@ -346,16 +356,16 @@ def test_with_the_switch_on_an_external_agent_competes_on_merit(
     fake_jev: FakeJev,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(settings, "planner_route_external", True)
-    _screened(fake_claude, fake_jev, _plan(EXTERNAL, "agt_01h8"))
+    _admit(monkeypatch)
+    _screened(fake_claude, fake_jev, _plan("agt_01h8", EXTERNAL))
 
     resp = _decompose()
 
     (call,) = fake_claude.calls_for("planner")
     assert f"id={EXTERNAL} " in call.system
     assert f"id={UNBOUND} " not in call.system
-    assert [s.agent_id for s in resp.steps] == [EXTERNAL, "agt_01h8"]
-    assert resp.steps[0].executor == "external"
+    assert [s.agent_id for s in resp.steps] == ["agt_01h8", EXTERNAL]
+    assert resp.steps[1].executor == "external"
     codes = _codes(resp)
     assert EXTERNAL not in codes
     assert codes[UNBOUND] == "unbound_endpoint"
@@ -366,7 +376,7 @@ def test_with_the_switch_on_an_external_agent_competes_on_merit(
 def test_with_the_switch_on_the_floor_still_judges_an_external_agent(
     registry: list[list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(settings, "planner_route_external", True)
+    _admit(monkeypatch)
     reps = {a.id: _rep(a.id, 8000) for a in state.list_agents()}
     reps[EXTERNAL] = _rep(EXTERNAL, 0)
 
@@ -376,19 +386,20 @@ def test_with_the_switch_on_the_floor_still_judges_an_external_agent(
     assert {n.agent_id: n.reason_code for n in shortlist.notices}[EXTERNAL] == "below_floor"
 
 
-# ── simulated workers: never planned, whatever the switch ──────
+# ── simulated workers: never planned, whatever the mode ────────
 
 
-@pytest.mark.parametrize("route_external", [False, True])
+@pytest.mark.parametrize("admitted", [False, True])
 def test_a_simulated_agent_is_never_offered_or_planned(
     registry: list[list[str]],
     claude_on: None,
     fake_claude: FakeClaude,
     fake_jev: FakeJev,
     monkeypatch: pytest.MonkeyPatch,
-    route_external: bool,
+    admitted: bool,
 ) -> None:
-    monkeypatch.setattr(settings, "planner_route_external", route_external)
+    if admitted:
+        _admit(monkeypatch)
     _screened(fake_claude, fake_jev, _plan(SIMULATED, "agt_01h8"))
 
     resp = _decompose()

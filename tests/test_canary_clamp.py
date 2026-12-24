@@ -4,7 +4,10 @@ The clamp is the last gate before a plan is stored, and both planners go
 through it, so the cap lives there. Which offered agents are canary comes from
 one admission read per decompose, taken beside the reputation read; a failed
 read caps every offered external the mirror does not show admitted (fail
-closed). The per-day cap is the execute gate's (tests/test_execute_gate.py).
+closed). On a planner's own decompose that read also feeds selection, which
+holds every outside agent out of the plan when it fails (W2-D1), so the cap's
+fail-closed rule is a backstop there. The per-day cap is the execute gate's
+(tests/test_execute_gate.py).
 
 The kit path is not capped here: it uses each substitute at most once
 (`taken`), so a canary agent never holds more than one kit step anyway.
@@ -19,8 +22,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from planned import planned
 
-from app.agents.orchestrator import ModelPlan, PlannedStep
+from app.agents.orchestrator import ModelPlan
 from app.config import settings
 from app.llm.testing import FakeClaude, FakeJev, choice, score
 from app.schemas import Agent, Plan, PlanStep
@@ -166,11 +170,13 @@ def _plan_returning(*agent_ids: str):
 def _legacy(monkeypatch: pytest.MonkeyPatch, *agent_ids: str) -> list[str]:
     monkeypatch.setattr(orchestrator_svc.orchestrator_agent, "arun", _plan_returning(*agent_ids))
     resp = asyncio.run(orchestrator_svc.decompose(INTENT))
+    # The served order is the flow order (`_handoff_order`): both externals are
+    # in build_web, so by id, `ext_admitted1` first.
     return [s.agent_id for s in resp.steps]
 
 
 def test_the_legacy_planner_caps_a_canary_agent(externals, monkeypatch):
-    assert _legacy(monkeypatch, CANARY, CANARY, ADMITTED, ADMITTED) == [CANARY, ADMITTED, ADMITTED]
+    assert _legacy(monkeypatch, CANARY, CANARY, ADMITTED, ADMITTED) == [ADMITTED, ADMITTED, CANARY]
 
 
 def test_the_cap_follows_the_database_not_a_stale_mirror(externals, monkeypatch):
@@ -181,25 +187,53 @@ def test_the_cap_follows_the_database_not_a_stale_mirror(externals, monkeypatch)
     assert _legacy(monkeypatch, CANARY, CANARY) == [CANARY, CANARY]
 
 
-def test_a_failed_read_caps_every_external_the_mirror_does_not_show_admitted(externals, monkeypatch):
-    async def down(agent_ids: Any) -> None:
-        return None
+def test_a_failed_read_caps_every_offered_external_the_mirror_does_not_show_admitted(externals):
+    # The backstop on its own: selection holds outside agents out on a failed
+    # read before any shortlist reaches the cap.
+    marked = orchestrator_svc._with_canary(_shortlist(), None)
 
-    monkeypatch.setattr(admission, "plan_states", down)
-
-    assert _legacy(monkeypatch, CANARY, CANARY, ADMITTED, ADMITTED) == [CANARY, ADMITTED, ADMITTED]
+    assert marked.canary == frozenset({CANARY})
 
 
-def test_a_failed_read_with_the_mirror_unloaded_caps_every_external(externals, monkeypatch):
-    async def down(agent_ids: Any) -> None:
-        return None
-
-    monkeypatch.setattr(admission, "plan_states", down)
+def test_a_failed_read_with_the_mirror_unloaded_caps_every_offered_external(externals, monkeypatch):
     admission._mirror.clear()
     admission._mirror_loaded = False
     monkeypatch.setattr(admission, "ensure_mirror_loaded", lambda: None)
 
-    assert _legacy(monkeypatch, CANARY, CANARY, ADMITTED, ADMITTED) == [CANARY, ADMITTED]
+    marked = orchestrator_svc._with_canary(_shortlist(), None)
+
+    assert marked.canary == frozenset({CANARY, ADMITTED})
+
+
+def _failed_read_plan(monkeypatch: pytest.MonkeyPatch, *agent_ids: str) -> Any:
+    async def down(agent_ids: Any) -> None:
+        return None
+
+    monkeypatch.setattr(admission, "plan_states", down)
+    monkeypatch.setattr(orchestrator_svc.orchestrator_agent, "arun", _plan_returning(*agent_ids))
+    return asyncio.run(orchestrator_svc.decompose(INTENT))
+
+
+def test_a_failed_read_holds_every_external_out_of_the_legacy_plan(externals, monkeypatch):
+    resp = _failed_read_plan(monkeypatch, CANARY, CANARY, ADMITTED, ADMITTED)
+
+    assert {s.agent_id for s in resp.steps}.isdisjoint({CANARY, ADMITTED})
+    held = [n for n in resp.notices if n.agent_id in (CANARY, ADMITTED)]
+    assert [(n.agent_id, n.kind, n.reason_code, n.lower_bound_bps) for n in held] == [
+        (ADMITTED, "excluded", "not_admitted", None),
+        (CANARY, "excluded", "not_admitted", None),
+    ]
+    assert all("could not be read" in n.reason for n in held)
+
+
+def test_a_failed_read_with_the_mirror_unloaded_holds_every_external_out(externals, monkeypatch):
+    admission._mirror.clear()
+    admission._mirror_loaded = False
+    monkeypatch.setattr(admission, "ensure_mirror_loaded", lambda: None)
+
+    resp = _failed_read_plan(monkeypatch, CANARY, CANARY, ADMITTED, ADMITTED)
+
+    assert {s.agent_id for s in resp.steps}.isdisjoint({CANARY, ADMITTED})
 
 
 def test_nothing_is_read_or_capped_while_admission_is_disabled(externals, monkeypatch):
@@ -216,7 +250,7 @@ def test_nothing_is_read_or_capped_while_admission_is_disabled(externals, monkey
 def test_a_plan_with_no_external_agents_in_reach_reads_nothing(externals, monkeypatch):
     # External routing off and no watched mirror rows: the id set is empty,
     # and an empty set costs no query.
-    monkeypatch.setattr(settings, "planner_route_external", False)
+    monkeypatch.setattr(settings, "routing_mode", "off")
     admission._mirror.clear()
     asked: list[Any] = []
     real = admission.plan_states
@@ -288,7 +322,8 @@ def test_the_claude_planner_caps_a_canary_agent(externals, claude_on, fake_claud
     fake_jev.answer({"same_request": 0.92}, purpose="guard.spec.same")
     plan = ModelPlan(
         steps=[
-            PlannedStep(agent_id=a, rationale=f"part {i}", est_eta_seconds=1.0, tier="moderate")
+            # Both externals list `code` and `html`, so selection places them in build_web.
+            planned(a, f"part {i}", role="build_web")
             for i, a in enumerate([CANARY, CANARY, ADMITTED])
         ]
     )
@@ -296,7 +331,7 @@ def test_the_claude_planner_caps_a_canary_agent(externals, claude_on, fake_claud
 
     resp = asyncio.run(orchestrator_svc.decompose(INTENT))
 
-    assert [s.agent_id for s in resp.steps] == [CANARY, ADMITTED]
+    assert [s.agent_id for s in resp.steps] == [ADMITTED, CANARY]
 
 
 def test_a_failed_read_is_none_and_logged(externals, monkeypatch, caplog):

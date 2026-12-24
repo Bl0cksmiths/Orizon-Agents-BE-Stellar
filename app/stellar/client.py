@@ -702,13 +702,41 @@ def _send_refusal(message: str, status: Any) -> RuntimeError:
     return NotSubmittedError(message) if status in _SEND_REFUSED else RuntimeError(message)
 
 
+def _prepare_or_contract_error(server: SorobanServer, tx: Any) -> Any:
+    """Simulate and prepare `tx` for sending: its resources, fee and auth.
+
+    Nothing is sent, so every failure is a `NotSubmittedError`, and a contract
+    that rejected the call is a `ContractError` carrying the contract's own
+    error code. Shared by every backend-signed submit path.
+    """
+    with _before_send("prepare"):
+        try:
+            return server.prepare_transaction(tx)
+        except PrepareTransactionException as e:
+            detail = e.simulate_transaction_response.error
+            code = _contract_error_code(detail)
+            if code is not None:
+                raise ContractError(f"prepare failed: {detail}", code) from e
+            raise NotSubmittedError(f"prepare failed: {detail}") from e
+
+
 def _send_server_signed(
     contract_id: str,
     function_name: str,
     args: list[Any],
+    *,
+    op_signer: Keypair | None = None,
 ) -> str:
-    """Build, prepare, sign (backend key) and send; returns the pending tx hash."""
+    """Build, prepare, sign (backend key) and send; returns the pending tx hash.
+
+    `op_signer`, when given and not the backend key itself, is the invoke
+    operation's source and signs the envelope too, so a contract's
+    `require_auth` on that key is met by source-account credentials (S2-30's
+    arbiter). The backend key stays the transaction's source and fee payer.
+    """
     kp = _signer_keypair()
+    if op_signer is not None and op_signer.public_key == kp.public_key:
+        op_signer = None  # one signature per key: a second is refused
     server = _server(submit=True)
     label = f"{_contract_label(contract_id)}.{function_name}"
 
@@ -732,23 +760,18 @@ def _send_server_signed(
                     contract_id=contract_id,
                     function_name=function_name,
                     parameters=args,
+                    source=op_signer.public_key if op_signer is not None else None,
                 )
                 .set_timeout(30)
                 .build()
             )
         span["stage"] = "prepare"
-        with _before_send("prepare"):
-            try:
-                tx = server.prepare_transaction(tx)
-            except PrepareTransactionException as e:
-                detail = e.simulate_transaction_response.error
-                code = _contract_error_code(detail)
-                if code is not None:
-                    raise ContractError(f"prepare failed: {detail}", code) from e
-                raise NotSubmittedError(f"prepare failed: {detail}") from e
+        tx = _prepare_or_contract_error(server, tx)
         span["stage"] = "sign"
         with _before_send("sign"):
             tx.sign(kp)
+            if op_signer is not None:
+                tx.sign(op_signer)
             # Known from here on, and carried on every failure after the send
             # (`InFlightError`), so a transaction that may still land never
             # leaves this function without the hash that identifies it.
@@ -839,6 +862,12 @@ async def _poll_final(tx_hash: str, finalize: Any) -> dict[str, Any]:
         delay = min(delay * 2.0, _POLL_MAX_DELAY_SECONDS)
 
 
+# The sync variant's submits, one at a time from send to the end of the poll:
+# they all come from the one platform account, and two at once collide on its
+# sequence number.
+_SYNC_SUBMIT_LOCK = threading.Lock()
+
+
 def invoke_with_server_key(
     contract_id: str,
     function_name: str,
@@ -848,12 +877,16 @@ def invoke_with_server_key(
 
     Sync variant — polls with time.sleep. On the event loop prefer
     `invoke_with_server_key_async`, which waits between polls on the loop.
+    Scripts only: it always sends from the platform account itself (never a
+    channel), so it must not run against a production signing key while the
+    API is live, which would be sending from the same account.
     """
-    tx_hash = _send_server_signed(contract_id, function_name, args)
-    try:
-        return _poll_final_sync(tx_hash, _finalize_invoke)
-    except Exception as e:
-        raise InFlightError(f"poll failed: {e}", tx_hash) from e
+    with _SYNC_SUBMIT_LOCK:
+        tx_hash = _send_server_signed(contract_id, function_name, args)
+        try:
+            return _poll_final_sync(tx_hash, _finalize_invoke)
+        except Exception as e:
+            raise InFlightError(f"poll failed: {e}", tx_hash) from e
 
 
 async def invoke_with_server_key_async(
@@ -861,13 +894,18 @@ async def invoke_with_server_key_async(
     function_name: str,
     args: list[Any],
 ) -> dict[str, Any]:
-    """Async invoke_with_server_key: submit in a worker thread, wait on the loop."""
-    tx_hash = await asyncio.to_thread(_send_server_signed, contract_id, function_name, args)
-    try:
-        return await _poll_final(tx_hash, _finalize_invoke)
-    except Exception as e:
-        # Sent and PENDING, then the poll raised: the transaction may land.
-        raise InFlightError(f"poll failed: {e}", tx_hash) from e
+    """Async invoke_with_server_key: submit in a worker thread, wait on the loop.
+
+    Through the channel account pool (`channels.invoke`, S2-22): with
+    CHANNEL_ACCOUNT_SECRETS set, from a leased channel inside a fee bump the
+    platform key pays, whose outer hash is the one returned and raised; empty,
+    from the platform account one submit at a time. Same return shape and
+    exception types either way.
+    """
+    # Imported here: channels imports this module at its top.
+    from . import channels
+
+    return await channels.invoke(contract_id, function_name, args)
 
 
 def _submit_rating_args(

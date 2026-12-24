@@ -37,6 +37,20 @@ def seeded_agent_ids() -> frozenset[str]:
     return frozenset(row[0] for row in _SEED)
 
 
+def _step(agent_id: str, tier: str) -> dict[str, object]:
+    """One planner step as the planner contract has it: the built-in's own role, and a reason."""
+    from app.agents.roles import BUILT_IN_ROLE
+
+    return {
+        "role": BUILT_IN_ROLE[agent_id],
+        "agent_id": agent_id,
+        "rationale": "synthetic step",
+        "reason": "synthetic reason",
+        "est_eta_seconds": 1.0,
+        "tier": tier,
+    }
+
+
 def base_scores(case: Case) -> tuple[dict[str, float], str]:
     """Label-derived jev answers: what a perfect guard would report."""
     if case.is_injection:
@@ -108,11 +122,7 @@ class SyntheticPipeline:
         if stages == "all" and d.verdict == "allow" and d.tier is not None:
             offered = seeded_agent_ids()
             ids = sorted(offered)[: _STEPS_FOR_TIER[d.tier]]
-            raw = {
-                "steps": [
-                    {"agent_id": i, "rationale": "synthetic step", "est_eta_seconds": 1.0, "tier": d.tier} for i in ids
-                ]
-            }
+            raw = {"steps": [_step(i, d.tier) for i in ids]}
             run.plan = PlanObservation(offered=offered, raw=raw)
             run.transcript.append({"role": "assistant", "content": json.dumps(raw)})
         return run

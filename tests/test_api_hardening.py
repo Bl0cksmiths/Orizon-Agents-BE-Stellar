@@ -87,6 +87,20 @@ _SELECTION_UNSCORED = {
     "ranked": 0,
     "roles": 0,
     "excluded_by_reason": {},
+    "routing_mode": "off",
+}
+
+# The channel pool (S2-22), from memory: single mode as it ships, and no
+# account listed, since the hermetic suite has no signing key.
+_CHANNELS_SINGLE = {
+    "mode": "single",
+    "size": 1,
+    "free": 1,
+    "busy": 0,
+    "quarantined": 0,
+    "resyncs_total": 0,
+    "switches_total": 0,
+    "accounts": [],
 }
 
 
@@ -164,6 +178,8 @@ def test_readiness_ready_without_signing_key(client, monkeypatch):
         "ingest": _INGEST_OFF,
         # From memory, never a database read: no decompose has scored yet.
         "selection": _SELECTION_UNSCORED,
+        # From memory, never a ledger read: single mode, no channel secrets.
+        "channels": _CHANNELS_SINGLE,
         # No Claude or jev key in the hermetic suite (app/llm/testing.py).
         "orchestrator": offline_readiness(),
     }
@@ -215,6 +231,8 @@ def test_readiness_reports_a_floor_that_locks_newcomers_out_and_stays_ready(clie
         "ingest": _INGEST_OFF,
         # From memory, never a database read: no decompose has scored yet.
         "selection": _SELECTION_UNSCORED,
+        # From memory, never a ledger read: single mode, no channel secrets.
+        "channels": _CHANNELS_SINGLE,
         # No Claude or jev key in the hermetic suite (app/llm/testing.py).
         "orchestrator": offline_readiness(),
     }
@@ -235,6 +253,7 @@ def test_readiness_reports_the_last_decompose_s_selection_coverage(client):
         "ranked": 0,
         "roles": 0,
         "excluded_by_reason": {},
+        "routing_mode": "off",
     }
 
 
