@@ -94,3 +94,68 @@ def test_the_testnet_network_is_native(client, monkeypatch):
     monkeypatch.setattr(settings, "stellar_asset_sac", money.native_sac_id("Test SDF Network ; September 2015"))
 
     assert client.get("/api/stellar/network").json()["asset"] == "native"
+
+
+# The escrow v3 instances (S2-21) are reported under their address-book names,
+# so the FE live parity compares them with no mapping; absent until configured.
+# The two escrow ids are well-formed strkeys that name no deployed contract.
+V3_XLM = "CCR2HI5DUOR2HI5DUOR2HI5DUOR2HI5DUOR2HI5DUOR2HI5DUOR2GSCD"
+V3_USDC = "CC2LJNFUWS2LJNFUWS2LJNFUWS2LJNFUWS2LJNFUWS2LJNFUWS2LJBLF"
+USDC_SAC = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA"
+BASE_CONTRACTS = {"agent_registry", "reputation_ledger", "payment_escrow", "attestation_registry"}
+
+
+def test_v3_ids_absent_until_configured(client, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "escrow_v3_contract", "")
+    monkeypatch.setattr(settings, "escrow_v3_usdc_contract", "")
+    monkeypatch.setattr(settings, "stellar_usdc_sac", "")
+
+    body = client.get("/api/stellar/network").json()
+
+    # An empty id would read as a deployment the FE parity has to fail; absent
+    # keeps the row pending until the backend is configured for v3.
+    assert set(body["contracts"]) == BASE_CONTRACTS
+    assert body["usdc_sac"] is None
+
+
+def test_v3_ids_reported_under_book_names(client, monkeypatch):
+    from app.config import settings
+
+    # Padding is tolerated by the settings validator; the report strips it,
+    # because the FE parity compares ids for strict equality.
+    monkeypatch.setattr(settings, "escrow_v3_contract", f" {V3_XLM} ")
+    monkeypatch.setattr(settings, "escrow_v3_usdc_contract", V3_USDC)
+    monkeypatch.setattr(settings, "stellar_usdc_sac", USDC_SAC)
+
+    contracts = client.get("/api/stellar/network").json()["contracts"]
+
+    assert contracts["payment_escrow_v3_xlm"] == V3_XLM
+    assert contracts["payment_escrow_v3_usdc"] == V3_USDC
+    assert set(contracts) == BASE_CONTRACTS | {"payment_escrow_v3_xlm", "payment_escrow_v3_usdc"}
+
+
+def test_one_v3_instance_is_reported_alone(client, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "escrow_v3_contract", V3_XLM)
+    monkeypatch.setattr(settings, "escrow_v3_usdc_contract", "")
+
+    contracts = client.get("/api/stellar/network").json()["contracts"]
+
+    assert contracts["payment_escrow_v3_xlm"] == V3_XLM
+    assert "payment_escrow_v3_usdc" not in contracts
+
+
+def test_usdc_sac_top_level(client, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "stellar_usdc_sac", f"{USDC_SAC}  ")
+
+    body = client.get("/api/stellar/network").json()
+
+    # Beside `asset_sac`, where the book's other SAC is reported: a token, not
+    # an Orizon contract.
+    assert body["usdc_sac"] == USDC_SAC
+    assert "usdc_sac" not in body["contracts"]

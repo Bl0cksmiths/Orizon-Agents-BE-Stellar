@@ -18,8 +18,11 @@ import pytest
 
 from scripts.check_contract_drift import (
     _YAML_VALUE,
-    CONTRACTS,
+    BASE,
+    CONTRACTS_BY_NETWORK,
+    ENV_KEY,
     MISSING,
+    V3,
     DriftCheckError,
     NetworkMap,
     candidate_dirs,
@@ -32,8 +35,12 @@ from scripts.check_contract_drift import (
     parse_render_yaml,
 )
 
-TESTNET_IDS: dict[str, str] = {name: f"C{name.upper().replace('_', '')}TESTNET" for name in CONTRACTS}
-MAINNET_IDS: dict[str, str] = {name: f"C{name.upper().replace('_', '')}MAINNET" for name in CONTRACTS}
+TESTNET_IDS: dict[str, str] = {
+    name: f"C{name.upper().replace('_', '')}TESTNET" for name in CONTRACTS_BY_NETWORK["testnet"]
+}
+MAINNET_IDS: dict[str, str] = {
+    name: f"C{name.upper().replace('_', '')}MAINNET" for name in CONTRACTS_BY_NETWORK["mainnet"]
+}
 
 
 def _sources() -> dict[str, NetworkMap]:
@@ -52,11 +59,12 @@ def _sources() -> dict[str, NetworkMap]:
 def _env_example(live: tuple[str, Mapping[str, str]], commented: tuple[str, Mapping[str, str]]) -> str:
     """Render an env file the way .env.example is written: one network's ids
     live, the other's commented out, each block labelled by its own
-    STELLAR_NETWORK line."""
+    STELLAR_NETWORK line. Each id is written under its env name, which for
+    the v3 settings carries no STELLAR_ prefix."""
     lines = ["# Stellar", f"STELLAR_NETWORK={live[0]}"]
-    lines += [f"STELLAR_{name.upper()}={value}" for name, value in live[1].items()]
+    lines += [f"{ENV_KEY[name]}={value}" for name, value in live[1].items()]
     lines += ["", "# Uncomment to switch networks", f"# STELLAR_NETWORK={commented[0]}"]
-    lines += [f"# STELLAR_{name.upper()}={value}" for name, value in commented[1].items()]
+    lines += [f"# {ENV_KEY[name]}={value}" for name, value in commented[1].items()]
     return "\n".join(lines) + "\n"
 
 
@@ -75,14 +83,25 @@ def _render_yaml(ids: Mapping[str, str], network: str = "mainnet") -> str:
         '        value: "Public Global Stellar Network ; September 2015"',
     ]
     for name, value in ids.items():
-        lines += [f"      - key: STELLAR_{name.upper()}", f"        value: {value}"]
+        lines += [f"      - key: {ENV_KEY[name]}", f"        value: {value}"]
     return "\n".join(lines) + "\n"
+
+
+# Escrow v1's testnet id, which the book keeps under `payment_escrow` as history
+# once `make deploy-escrow-v2` records v2 beside it.
+TESTNET_ESCROW_V1 = "CPAYMENTESCROWV1TESTNET"
 
 
 def _canonical_json(network: str, ids: Mapping[str, str]) -> str:
     # Shaped like the real address book, extra keys and all, so the parser is
-    # exercised against a map it has to pick five values out of.
-    return json.dumps({"network": network, "admin": "GADMIN", "asset": "native", **ids}, indent=2)
+    # exercised against a map it has to pick five values out of. On testnet the
+    # escrow the app uses is v2, recorded beside v1 the way the deploy script
+    # writes it: v2 under `payment_escrow_v2`, v1 left under `payment_escrow`.
+    book: dict[str, str] = {"network": network, "admin": "GADMIN", "asset": "native", **ids}
+    if network == "testnet" and "payment_escrow" in ids:
+        book["payment_escrow_v2"] = book["payment_escrow"]
+        book["payment_escrow"] = TESTNET_ESCROW_V1
+    return json.dumps(book, indent=2)
 
 
 # ── comparison ───────────────────────────────────────────────────────────────
@@ -97,8 +116,8 @@ def test_sources_that_agree_pass_on_both_networks() -> None:
     assert set(report.checked) == {"testnet", "mainnet"}
     body = "\n".join(report.lines())
     assert "PASS" in body
-    assert "[OK]   testnet" in body
-    assert "[OK]   mainnet" in body
+    assert "[OK]   testnet: all 8 contract ids agree" in body
+    assert "[OK]   mainnet: all 5 contract ids agree" in body
 
 
 def test_one_id_drifting_on_testnet_fails_and_names_the_contract() -> None:
@@ -186,6 +205,35 @@ def test_a_network_no_source_describes_is_reported_unverified() -> None:
     assert "no source at all" in "\n".join(report.lines())
 
 
+def test_each_network_is_held_to_its_own_contract_set() -> None:
+    # Testnet carries escrow v3 (one instance per asset) and the USDC SAC;
+    # mainnet has neither, and render.yaml is its v1 blueprint.
+    assert CONTRACTS_BY_NETWORK == {"testnet": BASE + V3, "mainnet": BASE}
+    assert V3 == ("payment_escrow_v3_xlm", "payment_escrow_v3_usdc", "usdc_sac")
+
+
+def test_testnet_v3_missing_from_env_is_drift() -> None:
+    sources = _sources()
+    del sources[".env.example"]["testnet"]["payment_escrow_v3_usdc"]
+
+    report = compare(sources)
+
+    assert [(d.network, d.contract) for d in report.drifts] == [("testnet", "payment_escrow_v3_usdc")]
+    assert report.drifts[0].values[".env.example"] == MISSING
+
+
+def test_an_empty_v3_env_line_is_drift() -> None:
+    # `.env.example` declares ESCROW_V3_CONTRACT= before the deploy; once the
+    # book names the instance, an empty value is the unset default, not a match.
+    text = _env_example(("testnet", {**TESTNET_IDS, "payment_escrow_v3_xlm": ""}), ("mainnet", MAINNET_IDS))
+    sources = {**_sources(), ".env.example": parse_env_example(text)}
+
+    report = compare(sources)
+
+    assert [(d.network, d.contract) for d in report.drifts] == [("testnet", "payment_escrow_v3_xlm")]
+    assert report.drifts[0].values[".env.example"] == ""
+
+
 # ── parsing ──────────────────────────────────────────────────────────────────
 
 
@@ -211,8 +259,45 @@ def test_env_example_ignores_prose_that_merely_mentions_a_variable() -> None:
     assert parse_env_example(text) == {"testnet": TESTNET_IDS, "mainnet": MAINNET_IDS}
 
 
+def test_testnet_v3_ids_read_from_unprefixed_env_names() -> None:
+    text = (
+        "STELLAR_NETWORK=testnet\n"
+        "ESCROW_V3_CONTRACT=CXLM\n"
+        "ESCROW_V3_USDC_CONTRACT=CUSDC\n"
+        "STELLAR_USDC_SAC=CSAC\n"
+        # S2-32's ledger id is not one this gate compares yet.
+        "REPUTATION_LEDGER_V3=CLEDGER\n"
+    )
+
+    assert parse_env_example(text) == {
+        "testnet": {"payment_escrow_v3_xlm": "CXLM", "payment_escrow_v3_usdc": "CUSDC", "usdc_sac": "CSAC"}
+    }
+
+
+def test_commented_v3_line_is_not_read_as_testnet() -> None:
+    # A v3 id left in the commented mainnet block belongs to mainnet, which
+    # does not compare v3; testnet, which does, still lacks it.
+    live = {name: value for name, value in TESTNET_IDS.items() if name != "payment_escrow_v3_xlm"}
+    text = _env_example(("testnet", live), ("mainnet", MAINNET_IDS)) + "# ESCROW_V3_CONTRACT=CSTRAY\n"
+    sources = {**_sources(), ".env.example": parse_env_example(text)}
+
+    report = compare(sources)
+
+    assert [(d.network, d.contract) for d in report.drifts] == [("testnet", "payment_escrow_v3_xlm")]
+    assert report.drifts[0].values[".env.example"] == MISSING
+
+
+def test_a_v3_key_set_twice_is_refused() -> None:
+    # Declared empty by S2-12, then filled in a second line: the gate cannot
+    # tell which one the app reads, so it does not run (main exits 2).
+    text = _env_example(("testnet", TESTNET_IDS), ("mainnet", MAINNET_IDS)) + "ESCROW_V3_CONTRACT=\n"
+
+    with pytest.raises(DriftCheckError, match="ESCROW_V3_CONTRACT twice"):
+        parse_env_example(text)
+
+
 def test_env_block_without_a_network_line_cannot_be_attributed() -> None:
-    text = "\n".join(f"STELLAR_{name.upper()}={value}" for name, value in TESTNET_IDS.items())
+    text = "\n".join(f"{ENV_KEY[name]}={value}" for name, value in TESTNET_IDS.items())
 
     with pytest.raises(DriftCheckError, match="STELLAR_NETWORK"):
         parse_env_example(text)
@@ -260,6 +345,41 @@ def test_render_yaml_value_pattern_stays_linear_on_a_long_run_of_spaces() -> Non
 
 def test_canonical_json_is_read_by_its_declared_network() -> None:
     assert parse_canonical(_canonical_json("testnet", TESTNET_IDS), "canonical") == {"testnet": TESTNET_IDS}
+
+
+def test_testnet_escrow_is_compared_against_payment_escrow_v2() -> None:
+    book = parse_canonical(_canonical_json("testnet", TESTNET_IDS), "canonical")
+    env = parse_env_example(_env_example(("testnet", TESTNET_IDS), ("mainnet", MAINNET_IDS)))
+
+    assert book["testnet"]["payment_escrow"] == TESTNET_IDS["payment_escrow"]
+    assert compare({"canonical": book, ".env.example": env, "render.yaml": {"mainnet": dict(MAINNET_IDS)}}).ok
+
+
+def test_testnet_env_naming_v1_now_fails() -> None:
+    # v1's `charge` can never settle (D-039): an env still naming it is the
+    # drift this gate exists for, even though the book still lists v1's id.
+    book = parse_canonical(_canonical_json("testnet", TESTNET_IDS), "canonical")
+    stale = {**TESTNET_IDS, "payment_escrow": TESTNET_ESCROW_V1}
+    env = parse_env_example(_env_example(("testnet", stale), ("mainnet", MAINNET_IDS)))
+
+    report = compare({"canonical": book, ".env.example": env, "render.yaml": {"mainnet": dict(MAINNET_IDS)}})
+
+    assert [(d.network, d.contract) for d in report.drifts] == [("testnet", "payment_escrow")]
+    line = report.drifts[0].describe()
+    assert f"canonical={TESTNET_IDS['payment_escrow']}" in line
+    assert f".env.example={TESTNET_ESCROW_V1}" in line
+
+
+def test_mainnet_needs_only_the_base_five() -> None:
+    # Mainnet has no v2 or v3: its book's `payment_escrow` is the escrow, read
+    # as written, and render.yaml (the mainnet v1 blueprint) names no more.
+    book = parse_canonical(_canonical_json("mainnet", MAINNET_IDS), "canonical")
+    blueprint = parse_render_yaml(_render_yaml(MAINNET_IDS))
+
+    assert book == {"mainnet": MAINNET_IDS}
+    report = compare({"canonical": book, "render.yaml": blueprint, ".env.example": {"mainnet": dict(MAINNET_IDS)}})
+    assert report.checked["mainnet"] == ("canonical", "render.yaml", ".env.example")
+    assert not [d for d in report.drifts if d.network == "mainnet"]
 
 
 def test_canonical_json_without_a_network_key_is_refused() -> None:
