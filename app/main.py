@@ -77,6 +77,7 @@ from .services import admission as admission_svc
 from .services import (
     agent_metrics,
     chain_ingest,
+    escrow_v3,
     execution_svc,
     manifest_store,
     platform_treasury,
@@ -973,6 +974,43 @@ class EscrowReadiness(BaseModel):
     version: int | None
 
 
+RoleCheck = Literal["ok", "mismatch", "unknown"]
+
+
+class EscrowV3RolesReadiness(BaseModel):
+    """The v3 escrow's role views against this deployment's keys: `ok`, `mismatch`, or
+    `unknown` until a background read lands (or with nothing to compare). Never the values."""
+
+    version: RoleCheck  # 3
+    token: RoleCheck  # STELLAR_ASSET_SAC
+    settler: RoleCheck  # the STELLAR_SIGNING_KEY account
+    arbiter: RoleCheck  # the ARBITER_SIGNING_KEY account
+
+
+class EscrowV3SweeperReadiness(BaseModel):
+    """The release sweeper (S2-30), from memory. `held_writes` are database writes waiting
+    for the API's next request (OD-E20); `disputed_over_48h` is OD-D3's alert (OD-E16)."""
+
+    enabled: bool
+    running: bool
+    pending: int
+    next_due_at: float | None
+    last_release_tx: str | None
+    held_writes: int
+    disputed_over_48h: int
+
+
+class EscrowV3Readiness(BaseModel):
+    """Settlement on escrow v3 (S2-30). `contract` is whether one is configured, `for_new_runs`
+    the escrow version new authorizations are built on, `arbiter` whether resolve can sign."""
+
+    contract: bool
+    for_new_runs: int
+    arbiter: Literal["configured", "missing"]
+    roles: EscrowV3RolesReadiness
+    sweeper: EscrowV3SweeperReadiness
+
+
 class RegistryReadiness(BaseModel):
     """Whether the on-chain registry mirror is complete (services/registry_sync.py).
 
@@ -1109,6 +1147,51 @@ def _escrow_readiness() -> EscrowReadiness:
     return EscrowReadiness(contract=escrow, version=version)
 
 
+_escrow_v3_roles_probe: asyncio.Task | None = None
+
+
+def _role(actual: object, expected: object) -> RoleCheck:
+    if actual is None or not expected:
+        return "unknown"
+    return "ok" if actual == expected else "mismatch"
+
+
+def _escrow_v3_readiness() -> EscrowV3Readiness:
+    """The v3 escrow's cached roles and the sweeper, kicking one background role read if none."""
+    global _escrow_v3_roles_probe
+    contract = settings.escrow_v3_contract.strip()
+    roles = escrow_v3.cached_roles(contract) if contract else None
+    if contract and roles is None and (_escrow_v3_roles_probe is None or _escrow_v3_roles_probe.done()):
+
+        async def _probe() -> None:
+            try:
+                await asyncio.to_thread(escrow_v3.read_roles, contract)
+            except Exception as e:
+                logger.warning("readiness: escrow v3 %s roles unreadable: %s", contract, e)
+
+        _escrow_v3_roles_probe = asyncio.create_task(_probe())
+    try:
+        settler: str | None = sc.signer_public_key() if settings.stellar_signing_key.strip() else None
+    except Exception:
+        settler = None
+    try:
+        arbiter: str | None = escrow_v3.arbiter_keypair().public_key
+    except Exception:
+        arbiter = None
+    return EscrowV3Readiness(
+        contract=bool(contract),
+        for_new_runs=settings.escrow_version_for_new_runs,
+        arbiter="configured" if arbiter else "missing",
+        roles=EscrowV3RolesReadiness(
+            version=_role(roles and roles.version, 3),
+            token=_role(roles and roles.token, settings.stellar_asset_sac.strip()),
+            settler=_role(roles and roles.settler, settler),
+            arbiter=_role(roles and roles.arbiter, arbiter),
+        ),
+        sweeper=EscrowV3SweeperReadiness(**release_sweeper.snapshot()),
+    )
+
+
 class AdmissionReadiness(BaseModel):
     """The admission gate (S2-10), from this process's memory alone.
 
@@ -1212,6 +1295,7 @@ class ReadinessResponse(BaseModel):
     ratings: RatingsReadiness  # informational, never gates readiness
     disputes: DisputesReadiness  # informational, never gates readiness
     escrow: EscrowReadiness  # informational, never gates readiness
+    escrow_v3: EscrowV3Readiness  # informational, never gates readiness
     registry: RegistryReadiness  # informational, never gates readiness
     treasury: TreasuryReadiness  # informational, never gates readiness
     origin_lock: OriginLockReadiness  # informational, never gates readiness
@@ -1294,6 +1378,8 @@ async def readiness(
         ratings=RatingsReadiness(writer=writer.status, signer=writer.signer, scorer=writer.scorer),
         disputes=_disputes_readiness(),
         escrow=_escrow_readiness(),
+        # From memory: the v3 roles' cached check and the release sweeper (S2-30).
+        escrow_v3=_escrow_v3_readiness(),
         registry=RegistryReadiness(
             synced=sync.synced,
             syncing=sync.syncing,
