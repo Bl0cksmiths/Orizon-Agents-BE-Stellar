@@ -32,7 +32,7 @@ enforced in a handler is a rule the next handler forgets.
 `POST /disputes` returns **200**, not 201: no route in this API returns 201, and
 a `duplicate_dispute` answers with the dispute that already exists rather than
 minting a second one — so the location the 201 would advertise is not always
-new. That duplicate answer is why `_duplicate_envelope` exists; see it for why
+new. That duplicate answer is why `duplicate_envelope` exists; see it for why
 a 409 here carries a body the generic error envelope has no room for.
 """
 
@@ -912,7 +912,7 @@ async def dispute_read_grant(body: DisputeReadGrantReq) -> DisputeReadGrantRespo
     return DisputeReadGrantResponse(grant=grant, expires_at=expires_at)
 
 
-def _duplicate_envelope(exc: dispute_svc.DisputeError, existing: DisputeRecord) -> JSONResponse:
+def duplicate_envelope(exc: dispute_svc.DisputeError, existing: DisputeRecord, *, free_text: bool) -> JSONResponse:
     """A 409 that still carries the dispute the caller already has.
 
     `app/main.py`'s exception handler builds every error body, and it has no
@@ -925,16 +925,18 @@ def _duplicate_envelope(exc: dispute_svc.DisputeError, existing: DisputeRecord) 
     imported from `main`, which imports this module — the cycle is the reason,
     and `tests/test_dispute_api.py` pins the two shapes together so they cannot
     drift apart unnoticed.
+
+    `free_text` is the caller's to decide, because only the caller knows who
+    is asking: a route that verified the payer's signature hands the buyer
+    their own words back; `routers/stellar.py`'s open_dispute build, where the
+    payer is only claimed, withholds them as every public read does.
     """
     return JSONResponse(
         status_code=exc.status_code,
         content=DuplicateDisputeResponse(
             detail=exc.code,
             error={"code": exc.code, "message": exc.message, "request_id": request_id_var.get()},
-            # With its free text: only a caller whose wallet signature already
-            # verified as this settlement's payer gets this far, and the text
-            # is their own. They are the one party it was never withheld from.
-            dispute=DisputeResponse.of(existing, free_text=True),
+            dispute=DisputeResponse.of(existing, free_text=free_text),
         ).model_dump(),
     )
 
@@ -964,7 +966,7 @@ async def open_dispute(body: OpenDisputeReq) -> DisputeResponse | JSONResponse:
     unguarded: 4.03's resolution path calls the service, not this route.
 
     200, never 201, and never a second record: a repeat of a dispute already
-    raised is answered with the first one (see `_duplicate_envelope`), so a
+    raised is answered with the first one (see `duplicate_envelope`), so a
     buyer who double-submits or refreshes sees what they filed rather than an
     error they cannot act on.
     """
@@ -985,7 +987,10 @@ async def open_dispute(body: OpenDisputeReq) -> DisputeResponse | JSONResponse:
         # operator's log viewer.
         logger.warning("dispute refused: job_id=%s step=%d reason=%s", body.job_id_hex, body.step_index, e.code)
         if e.existing is not None:
-            return _duplicate_envelope(e, e.existing)
+            # With its free text: only a caller whose wallet signature already
+            # verified as this settlement's payer gets this far, and the text
+            # is their own. They are the one party it was never withheld from.
+            return duplicate_envelope(e, e.existing, free_text=True)
         raise refuse_buyer(e) from None
     logger.info(
         "dispute opened: id=%s task_id=%s job_id=%s step=%d agent_id=%s charged_usdc=%s",
