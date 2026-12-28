@@ -76,8 +76,8 @@ clock: Callable[[], float] = time.time
 # Set by the app at boot (app/main.py): what to do with a hold the chain shows
 # disputed or resolved that this process has not recorded yet. Each writes the
 # database, so each is run as held work (see `write_when_active`).
-on_disputed: Callable[[escrow_v3.Hold], Awaitable[None]] | None = None
-on_resolved_seen: Callable[[escrow_v3.Hold], Awaitable[None]] | None = None
+on_disputed: Callable[[escrow_v3.Hold], Awaitable[object]] | None = None
+on_resolved_seen: Callable[[escrow_v3.Hold], Awaitable[object]] | None = None
 
 EntryKind = Literal["release", "settle_check", "retry"]
 
