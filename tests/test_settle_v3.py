@@ -59,6 +59,7 @@ class Escrow:
         self.hold_read_error: Exception | None = None
         self.written: list[bytes] = []
         self.payouts: list[sc.Payout] = []
+        self.last_job = b"\x00" * 16
         self.scheduled: list[HoldRow] = []
         self.checks: list[tuple[str, str, str, Any]] = []
         self.retries: list[tuple[str, Any, Any]] = []
@@ -80,6 +81,7 @@ class Escrow:
 
     async def settle(self, contract: str, auth_id: bytes, job_id: bytes, payouts: list[sc.Payout]) -> dict[str, Any]:
         self.settles.append((contract, auth_id, job_id, payouts))
+        self.last_job = job_id
         if isinstance(self.settle_answer, BaseException):
             raise self.settle_answer
         if self.settle_answer is not None:
@@ -94,7 +96,7 @@ class Escrow:
             escrow=CONTRACT,
             hold_id=self.written[index],
             auth_id=AUTH,
-            job_id=b"\x00" * 16,
+            job_id=self.last_job,
             index=index,
             agent_id=payout.agent_id,
             owner="GOWNER",
@@ -126,6 +128,19 @@ class Escrow:
         """The chain shows a settle this process did not see confirm."""
         self.payouts = [sc.Payout(agent, amount) for agent, amount in amounts]
         self.written = [escrow_v3.hold_id_for(AUTH, i) for i in range(len(amounts))]
+
+
+def seal_once(monkeypatch: pytest.MonkeyPatch, chain: _Chain) -> None:
+    """The attestation registry refuses a second seal of one job (`AlreadyExists`, #3)."""
+    invoke = chain.invoke
+
+    async def guarded(contract_id: str, function_name: str, args: list[Any]) -> dict[str, Any]:
+        if function_name == "seal" and chain.named("seal"):
+            chain.calls.append((function_name, args))
+            raise sc.ContractError("prepare failed: HostError: Error(Contract, #3)", 3)
+        return await invoke(contract_id, function_name, args)
+
+    monkeypatch.setattr(sc, "invoke_with_server_key_async", guarded)
 
 
 def v3_auth(**overrides: Any) -> escrow_v3.V3Authorization:
@@ -260,9 +275,13 @@ def test_failed_status_but_settled_on_chain_is_adopted(chain, store, monkeypatch
     escrow.settle_answer = {"hash": SETTLE_TX, "status": "FAILED", "ledger": 9, "result": None}
     escrow.landed(("agt_0", 100_000))
     escrow.auth = v3_auth(settled=True, holds=1)
-    settle_tx, proof_tx, job_id = run((0.01,), frozenset({0}))
-    # The FAILED transaction is not the one that settled, so no hash is claimed for it.
-    assert (settle_tx, proof_tx) == (None, None) and job_id is not None
+    moved: list[tuple[str | None, int]] = []
+    settle_tx, proof_tx, job_id = run((0.01,), frozenset({0}), moved)  # type: ignore[arg-type]
+    # The FAILED transaction is not the one that settled, so no hash is claimed
+    # for it; the money still moved, and the run is sealed like an on-time one.
+    assert (settle_tx, proof_tx) == (None, SEAL_TX) and job_id is not None
+    assert moved == [(None, 100_000)]
+    assert len(chain.named("seal")) == 1
     [row] = asyncio.run(store.holds_for_task(TASK))
     assert (row.state, row.settle_tx) == ("held", "") and escrow.released == []
     assert settlements()[-1] == "settled"
@@ -298,23 +317,36 @@ def test_unreadable_outcome_is_checked_later(chain, store, monkeypatch) -> None:
 def test_in_flight_is_checked_later_and_recorded_when_it_lands(chain, store, monkeypatch) -> None:
     escrow = Escrow(monkeypatch)
     escrow.settle_answer = sc.InFlightError("poll timed out", SETTLE_TX)
-    assert run((0.01,), frozenset({0})) == (None, None, None)
+    moved: list[tuple[str, int]] = []
+    assert run((0.01,), frozenset({0}), moved) == (None, None, None)
+    assert moved == []
     [(contract, auth_hex, task_id, on_settled)] = escrow.checks
     assert (contract, auth_hex, task_id) == (CONTRACT, AUTH_HEX, TASK)
     assert settlements()[-1] == "unconfirmed"
-    # The chain later shows the settle: its holds are recorded and the run gets its window.
+    # The chain later shows the settle: its holds are recorded, the run gets
+    # its window, the money is told once and the run is sealed.
     escrow.landed(("agt_0", 100_000))
+    seal_once(monkeypatch, chain)
     asyncio.run(on_settled([escrow.hold(0)]))
     [row] = asyncio.run(store.holds_for_task(TASK))
-    assert row.hold_id_hex == escrow.written[0].hex()
+    assert row.hold_id_hex == escrow.written[0].hex() and row.settle_tx == SETTLE_TX
     record = asyncio.run(dispute_svc.settlement_for_task(TASK))
     assert record is not None and record.window_closes_at == RELEASE_AFTER
+    assert record.proof_tx == SEAL_TX
+    assert moved == [(SETTLE_TX, 100_000)]
+    # Delivered twice (a double adopt): the second seal is AlreadyExists, which
+    # is done, and nothing is told, recorded or sealed again.
+    asyncio.run(on_settled([escrow.hold(0)]))
+    assert moved == [(SETTLE_TX, 100_000)]
+    assert len(asyncio.run(store.holds_for_task(TASK))) == 1
+    assert state.tasks[TASK].seal == "sealed"
 
 
 def test_channel_busy_retries_then_releases(chain, store, monkeypatch) -> None:
     escrow = Escrow(monkeypatch)
     escrow.settle_answer = channels.ChannelBusyError("every channel is busy")
-    assert run((0.01,), frozenset({0})) == (None, None, None)
+    moved: list[tuple[str, int]] = []
+    assert run((0.01,), frozenset({0}), moved) == (None, None, None)
     [(name, attempt, give_up)] = escrow.retries
     assert TASK in name
     # Still busy: not done, try again later.
@@ -326,6 +358,11 @@ def test_channel_busy_retries_then_releases(chain, store, monkeypatch) -> None:
     assert asyncio.run(attempt()) is True
     assert len({job for _, _, job, _ in escrow.settles}) == 1
     assert len(asyncio.run(store.holds_for_task(TASK))) == 1
+    # Landed late, sealed and told exactly as an on-time settle.
+    assert moved == [(SETTLE_TX, 100_000)]
+    assert len(chain.named("seal")) == 1
+    record = asyncio.run(dispute_svc.settlement_for_task(TASK))
+    assert record is not None and record.proof_tx == SEAL_TX
     asyncio.run(give_up())
     assert escrow.released == ["settle_busy"]
 
@@ -350,3 +387,32 @@ def test_nothing_delivered_on_v3_releases_custody(chain, store, monkeypatch) -> 
     assert escrow.released == ["nothing_delivered"] and escrow.settles == []
     assert run_state.settle_attempted
     assert settlements() == ["released"]
+
+
+def test_a_seal_answered_already_exists_is_done(chain, store, monkeypatch) -> None:
+    # The job is attested already (a seal that landed unseen): sealed, nothing to reconcile.
+    Escrow(monkeypatch)
+
+    async def attested(contract_id: str, function_name: str, args: list[Any]) -> dict[str, Any]:
+        if function_name == "seal":
+            raise sc.ContractError("prepare failed: HostError: Error(Contract, #3)", 3)
+        return await chain.invoke(contract_id, function_name, args)
+
+    monkeypatch.setattr(sc, "invoke_with_server_key_async", attested)
+    pending: list[Any] = []
+    settle_tx, proof_tx, _ = asyncio.run(
+        execution_svc._settle_and_record(
+            TASK,
+            time.monotonic(),
+            _plan((0.01,)),
+            payer=PAYER,
+            auth_id_hex=AUTH_HEX,
+            total_usdc=0.01,
+            delivered_steps=frozenset({0}),
+            output_summaries={},
+            authorized_max=10_000_000,
+            on_seal_pending=pending.append,
+        )
+    )
+    assert (settle_tx, proof_tx) == (SETTLE_TX, None)
+    assert pending == [] and state.tasks[TASK].seal == "sealed"
