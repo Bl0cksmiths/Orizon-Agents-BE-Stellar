@@ -58,7 +58,16 @@ from ..config import settings
 from ..schemas import TraceLevel, TraceLine
 from ..state import state
 from ..trace_bus import bus
-from . import dispute_rating, escrow_v3, rating_v3, rating_writer, refund_reconcile, refund_svc, reputation_svc
+from . import (
+    dispute_rating,
+    escrow_v3,
+    rating_v3,
+    rating_writer,
+    refund_reconcile,
+    refund_svc,
+    release_sweeper,
+    reputation_svc,
+)
 from . import external_binding as eb
 from .dispute_store import (
     DISPUTE_RECORDED_EARLIER,
@@ -1952,7 +1961,14 @@ def is_v3_settlement(settlement: SettlementRecord | None) -> bool:
 
 
 async def _is_v3_dispute(dispute: DisputeRecord) -> bool:
-    return is_v3_settlement(await get_dispute_store().get_settlement(dispute.job_id_hex))
+    """Whether a dispute is on escrow v3: its step has a hold.
+
+    Read off the hold mirror, not the settlement: a v3 dispute exists only
+    once it was adopted from its step's `escrow_holds` row, a v2 step never
+    has one, and the v2 adjudication paths keep reading the settlement
+    exactly when and as often as they always have.
+    """
+    return await get_dispute_store().hold_for_step(dispute.job_id_hex, dispute.step_index) is not None
 
 
 async def holds_for_settlement(settlement: SettlementRecord) -> list[HoldRow]:
@@ -2072,6 +2088,7 @@ async def adopt_onchain_dispute(
             dispute_tx=open_tx,
             reason_hash_hex=reason_hash_hex,
         )
+    release_sweeper.note_disputed(row.escrow, row.hold_id_hex)
     existing = await store.find_dispute(row.job_id_hex, row.step_index)
     if existing is not None:
         return existing
@@ -2181,8 +2198,15 @@ async def _finish_resolved(
         note=note,
         resolved_at=time.time(),
         credited_usdc=money.stroops_to_float(hold.refunded),
+        expected_status=dispute.status,
     )
-    finished = _recorded(written, dispute.id, status)
+    if written is None:
+        # Another caller that saw the same status finished it first (a
+        # double-clicked resolve): its verdict stands, and its hooks ran.
+        current = await store.get_dispute(dispute.id)
+        return current if current is not None else dispute
+    finished = written
+    release_sweeper.note_moved(row.escrow, row.hold_id_hex)
     resolved_row = await store.get_hold(row.escrow, row.hold_id_hex) or row
     await _run_on_resolved(finished, resolved_row, bps)
     logger.info(
@@ -2263,7 +2287,10 @@ async def resolve(dispute_id: str, *, refund_bps: int, note: str) -> DisputeReco
             "resolve_unconfirmed", "the resolve was sent and its outcome is not known yet; it is re-read later", 504
         ) from e
     if hold is not None and hold.state == "resolved":
-        return await _finish_resolved(claimed, row, hold, refund_bps=refund_bps, resolve_tx=tx_hash, note=cleaned)
+        # The bps sent is the bps applied only when this resolve confirmed; an
+        # earlier one that landed may have split it differently.
+        bps = refund_bps if tx_hash is not None else None
+        return await _finish_resolved(claimed, row, hold, refund_bps=bps, resolve_tx=tx_hash, note=cleaned)
     if hold is not None and hold.state == "disputed":
         await store.append_status(dispute_id, "open", expected_status="resolving")
         raise DisputeError("resolve_failed", "the resolve did not land; the dispute is open again", 502)

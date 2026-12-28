@@ -104,6 +104,26 @@ _CHANNELS_SINGLE = {
 }
 
 
+# Escrow v3 settlement (S2-30) as it ships: no v3 id in the hermetic suite, so
+# no role read, new runs on v2, no arbiter key, and a sweeper the hermetic
+# settings switch off (conftest), so it never started.
+_ESCROW_V3_OFF = {
+    "contract": False,
+    "for_new_runs": 2,
+    "arbiter": "missing",
+    "roles": {"version": "unknown", "token": "unknown", "settler": "unknown", "arbiter": "unknown"},
+    "sweeper": {
+        "enabled": False,
+        "running": False,
+        "pending": 0,
+        "next_due_at": None,
+        "last_release_tx": None,
+        "held_writes": 0,
+        "disputed_over_48h": 0,
+    },
+}
+
+
 # No registry pass has checked a built-in agent in the hermetic suite (ADR 0016).
 _TREASURY_UNREAD = {
     "address": platform_treasury.treasury_address(),
@@ -160,6 +180,8 @@ def test_readiness_ready_without_signing_key(client, monkeypatch):
         "disputes": _DISPUTES_IN_MEMORY,
         # Never read on the probe's path, so null until a background read lands.
         "escrow": {"contract": "C" + "A" * 55, "version": None},
+        # From memory: nothing configured for v3, nothing to read.
+        "escrow_v3": _ESCROW_V3_OFF,
         "registry": _REGISTRY_SYNCED,
         "treasury": _TREASURY_UNREAD,
         # The mode in force; the counts are whatever earlier requests in this
@@ -214,6 +236,8 @@ def test_readiness_reports_a_floor_that_locks_newcomers_out_and_stays_ready(clie
         "disputes": _DISPUTES_IN_MEMORY,
         # Never read on the probe's path, so null until a background read lands.
         "escrow": {"contract": "C" + "A" * 55, "version": None},
+        # From memory: nothing configured for v3, nothing to read.
+        "escrow_v3": _ESCROW_V3_OFF,
         "registry": _REGISTRY_SYNCED,
         "treasury": _TREASURY_UNREAD,
         # The mode in force; the counts are whatever earlier requests in this
