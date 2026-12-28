@@ -46,7 +46,10 @@ and its dispute refunds were platform-funded credits (`refund_svc`).
   arbiter.
 - A busy channel pool is retried at +60 s, +5 min and +30 min, then the
   custody is released. An unconfirmed settle is re-read at the same times
-  and its holds recorded if it landed. Neither late path seals the run.
+  and its holds recorded if it landed. A late landing, or one read back
+  after an answer that was not SUCCESS, is recorded, told to the run and
+  sealed exactly once, like an on-time one; a seal answered AlreadyExists
+  is done.
 - The seal names each hold by its first 16 bytes (OD-E3).
 
 ### The hold mirror

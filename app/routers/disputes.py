@@ -880,7 +880,7 @@ def refuse_buyer(exc: dispute_svc.DisputeError) -> HTTPException:
     that path may only state a rule or what the chain and `SettlementView`
     already publish: the payer, the hold's state, its `release_after`.
     """
-    return CodedHTTPException(exc.status_code, exc.code, exc.message)
+    return CodedHTTPException(exc.status_code, exc.code, exc.message, state=exc.state)
 
 
 _CHALLENGE_RESPONSES: dict[int | str, dict[str, object]] = {

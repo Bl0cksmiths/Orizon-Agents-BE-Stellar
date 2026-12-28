@@ -759,7 +759,7 @@ async def _settle_paid_run(
     that did not confirm is appended to `pending_seals`.
     """
 
-    def _money_moved(settle_tx: str, moved: int) -> None:
+    def _money_moved(settle_tx: str | None, moved: int) -> None:
         # Called the moment the settle (v2) or charge (v1) CONFIRMS, before
         # the seal's own poll: the receipt is final, with the hash of what
         # moved and how much, from that instant. The seal's hash is added
@@ -3665,7 +3665,7 @@ async def _settle_and_record(
     delivered_steps: frozenset[int],
     output_summaries: Mapping[int, str | None],
     authorized_max: int | None = None,
-    on_money_moved: Callable[[str, int], None] | None = None,
+    on_money_moved: Callable[[str | None, int], None] | None = None,
     on_seal_pending: Callable[[_PendingSeal], None] | None = None,
 ) -> tuple[str | None, str | None, bytes | None]:
     """Charge, record the settlement, seal, then record the seal — in that order.
@@ -3939,6 +3939,10 @@ def _read_v3_holds(contract: str, ids: list[bytes]) -> list[tuple[bytes, Any]]:
     return holds
 
 
+# Seal reconciliations of late v3 landings, held so they are not collected mid-flight.
+_late_seals: set[asyncio.Task[None]] = set()
+
+
 @dataclass
 class _V3Settle:
     """One v3 settle and everything needed to record it, now or when the chain later shows it landed."""
@@ -3953,6 +3957,14 @@ class _V3Settle:
     payout_plan: _PayoutPlan
     delivered_steps: frozenset[int]
     output_summaries: Mapping[int, str | None]
+    on_money_moved: Callable[[str | None, int], None] | None = None
+    # The hash of a settle that went out and did not confirm: the one that
+    # landed, when the chain later shows this settle's job id.
+    inflight_tx: str | None = None
+    # What `land` has done, so a second landing (a double adopt) repeats none of it.
+    recorded: SettlementRecord | None = None
+    landed: bool = False
+    proof_tx: str | None = None
 
     @property
     def auth_id(self) -> bytes:
@@ -4031,32 +4043,118 @@ class _V3Settle:
             release_sweeper.schedule(rows)
         return record
 
-    async def adopt(self, settle_tx: str | None) -> SettlementRecord | None:
-        """Record a settle the chain says landed, from its holds as read back."""
+    async def land(
+        self,
+        settle_tx: str | None,
+        holds: list[tuple[bytes, Any]],
+        *,
+        job_id: bytes | None = None,
+        on_seal_pending: Callable[[_PendingSeal], None] | None = None,
+    ) -> str | None:
+        """A settle that landed, on time or late: record it, tell the run, seal it. Returns the seal's hash.
+
+        Idempotent: a second landing of one settle records nothing and tells
+        nothing again, and seals only if no seal has confirmed yet — where the
+        registry's AlreadyExists is the answer that it is done.
+        """
+        job = job_id or self.job_id
+        if not self.landed:
+            self.landed = True
+            self.recorded = await self.record(settle_tx, holds, job_id=job)
+            if self.on_money_moved is not None:
+                self.on_money_moved(settle_tx, self.payout_plan.total)
+        if self.proof_tx is None:
+            self.proof_tx = await self.seal(job, [hold_id for hold_id, _ in holds], on_seal_pending=on_seal_pending)
+        return self.proof_tx
+
+    async def seal(
+        self, job_id: bytes, ids: list[bytes], *, on_seal_pending: Callable[[_PendingSeal], None] | None
+    ) -> str | None:
+        """Seal the job exactly as an on-time settle is sealed; the seal's hash, or None when it did not confirm.
+
+        OD-E3: the attestation carries each hold by its first 16 bytes, where a
+        v2 seal carries the 16-byte receipt. A seal the registry refuses as
+        AlreadyExists is a job already attested: done. One that did not
+        confirm is handed to the run to reconcile, or, once the run is over
+        (a late landing), reconciled in the background.
+        """
+        from ..stellar import client as sc
+
+        release = not self.payout_plan.payouts
+        kind: SealKind = "delivery_only" if release else "paid"
+        sealed_agents = _sealed_agents(self.plan, self.delivered_steps, self.payout_plan, release=release)
+        settler = sc._signer_keypair().public_key
+        args = _v2_seal_args(
+            self.plan, settler, job_id, self.payer, sealed_agents, [i[:16] for i in ids], self.payout_plan.total
+        )
+        total_usdc = self.payout_plan.total / reputation_svc.STROOPS_PER_USDC
+        _note_seal(self.task_id, "pending", kind=kind)
+        seal_tx, submission = await _submit_seal(args)
+        if submission is None or submission.outcome == "already_sealed":
+            await _sealed(
+                self.task_id, self.start, seal_tx, agents=len(sealed_agents), total_usdc=total_usdc, kind=kind
+            )
+            if seal_tx is not None and self.recorded is not None:
+                await _record_proof(self.task_id, self.recorded, seal_tx)
+            return seal_tx
+        pending = _PendingSeal(
+            job_id=job_id,
+            args=args,
+            agents=len(sealed_agents),
+            total_usdc=total_usdc,
+            kind=kind,
+            submissions=[submission],
+            record=self.recorded,
+        )
+        if on_seal_pending is not None:
+            await _hand_off_v2_seal(
+                self.task_id,
+                self.start,
+                pending,
+                on_seal_pending,
+                total=self.payout_plan.total,
+                settle_tx=self.recorded.charge_tx if self.recorded is not None else None,
+                auth_id_hex=self.auth_id_hex,
+                payer=self.payer,
+            )
+        else:
+            logger.warning("task %s: late v3 seal %s did not confirm; reconciling", self.task_id, submission.outcome)
+            task = asyncio.create_task(_reconcile_seal(self.task_id, self.start, pending))
+            _late_seals.add(task)
+            task.add_done_callback(_late_seals.discard)
+        return None
+
+    async def adopt(self, settle_tx: str | None) -> tuple[bytes, str | None]:
+        """Land a settle the chain says landed, from its holds as read back: (its job id, the seal's hash)."""
         from . import escrow_v3
 
         ids = await asyncio.to_thread(escrow_v3.holds_of, self.contract, self.auth_id)
         holds = await asyncio.to_thread(_read_v3_holds, self.contract, ids)
         read = [h for _, h in holds if h is not None]
-        return await self.record(settle_tx, holds, job_id=read[0].job_id if read else None)
+        job = read[0].job_id if read else self.job_id
+        return job, await self.land(settle_tx, holds, job_id=job)
 
     async def adopt_late(self, holds: list[Any]) -> None:
         """`release_sweeper.check_settle_later`'s callback: the unconfirmed settle landed."""
         ordered = sorted(holds, key=lambda h: h.index)
-        record = await self.record(
-            None, [(h.hold_id, h) for h in ordered], job_id=ordered[0].job_id if ordered else None
-        )
+        job = ordered[0].job_id if ordered else self.job_id
+        # The hash that went out is the one that landed only if the holds carry its job id.
+        tx = self.inflight_tx if job == self.job_id else None
+        proof = await self.land(tx, [(h.hold_id, h) for h in ordered], job_id=job)
         logger.warning(
-            "task %s: unconfirmed v3 settle LANDED (auth %s); settlement %s, %d hold(s); the run is not sealed",
+            "task %s: unconfirmed v3 settle LANDED (auth %s, tx %s): %d hold(s) recorded, seal %s",
             self.task_id,
             self.auth_id_hex,
-            "recorded" if record is not None else "NOT recorded",
+            tx,
             len(ordered),
+            proof or "not confirmed yet",
         )
 
-    def check_later(self) -> None:
+    def check_later(self, inflight_tx: str | None = None) -> None:
         from . import release_sweeper
 
+        if inflight_tx is not None:
+            self.inflight_tx = inflight_tx
         release_sweeper.check_settle_later(self.contract, self.auth_id_hex, self.task_id, on_settled=self.adopt_late)
 
     async def retry(self) -> bool:
@@ -4069,8 +4167,8 @@ class _V3Settle:
             answer = await self.submit()
         except channels.ChannelBusyError:
             return False
-        except sc.InFlightError:
-            self.check_later()
+        except sc.InFlightError as e:
+            self.check_later(e.tx_hash)
             return True
         except Exception as e:
             logger.warning("task %s: retried v3 settle refused (%s); reading the authorization", self.task_id, e)
@@ -4082,11 +4180,11 @@ class _V3Settle:
             ids = sc.hold_ids(answer.get("result")) or []
             holds = await asyncio.to_thread(_read_v3_holds, self.contract, ids)
 
-            async def _record() -> None:
-                await self.record(tx, holds)
+            async def _land() -> None:
+                await self.land(tx, holds)
 
-            await release_sweeper.write_when_active(f"task {self.task_id} retried v3 settle", _record)
-            logger.info("task %s: v3 settle landed on retry · tx %s; the run is not sealed", self.task_id, tx)
+            await release_sweeper.write_when_active(f"task {self.task_id} retried v3 settle", _land)
+            logger.info("task %s: v3 settle landed on retry · tx %s", self.task_id, tx)
             return True
         state_now = await self.chain_state()
         if state_now == "settled":
@@ -4116,7 +4214,7 @@ async def _settle_and_record_v3(
     delivered_steps: frozenset[int],
     output_summaries: Mapping[int, str | None],
     authorized_max: int | None,
-    on_money_moved: Callable[[str, int], None] | None = None,
+    on_money_moved: Callable[[str | None, int], None] | None = None,
     on_seal_pending: Callable[[_PendingSeal], None] | None = None,
 ) -> tuple[str | None, str | None, bytes | None]:
     """`_settle_and_record`'s order on escrow v3: settle, record the settlement and its holds, seal.
@@ -4125,7 +4223,9 @@ async def _settle_and_record_v3(
     settle that CONFIRMED. On a busy channel pool the same settle is retried
     by the sweeper at +60 s, +5 min and +30 min, then the custody is released;
     on an unconfirmed one the sweeper reads the authorization at those times
-    and records the holds if it landed. Neither late path seals the run.
+    and lands it if it did. Every landing — on time, late, or read back after
+    an answer that was not SUCCESS — is recorded, told to the run and sealed
+    once (`_V3Settle.land`).
     """
     from ..stellar import channels
     from ..stellar import client as sc
@@ -4166,6 +4266,7 @@ async def _settle_and_record_v3(
         payout_plan,
         delivered_steps,
         output_summaries,
+        on_money_moved=on_money_moved,
     )
     release = not payout_plan.payouts
 
@@ -4180,7 +4281,7 @@ async def _settle_and_record_v3(
         )
         return (None, None, None)
     except sc.InFlightError as e:
-        run.check_later()
+        run.check_later(e.tx_hash)
         logger.error(
             "task %s: v3 settle is UNCONFIRMED and MAY STILL SETTLE (hash %s, auth %s); the chain is re-read later",
             task_id,
@@ -4203,9 +4304,9 @@ async def _settle_and_record_v3(
         state_now = await run.chain_state()
         if state_now == "settled":
             logger.warning("task %s: v3 settle answered %s but the authorization is settled; adopting", task_id, detail)
-            record = await run.adopt(None)
             await _emit(task_id, start, "cost", "x402 settle → held (read back from the chain)", settlement="settled")
-            return (None, None, bytes.fromhex(record.job_id_hex) if record is not None else run.job_id)
+            job, proof = await run.adopt(None)
+            return (None, proof, job)
         logger.error("task %s: v3 settle did not settle — %s (auth %s, payer %s)", task_id, detail, auth_id_hex, payer)
         if state_now == "revoked":
             await _emit(
@@ -4247,45 +4348,7 @@ async def _settle_and_record_v3(
                 f"until the window closes, the rest released · tx {tx[:10]}…",
                 settlement="settled",
             )
-        record = await run.record(tx, holds)
-        if on_money_moved is not None:
-            on_money_moved(tx, payout_plan.total)
-        # OD-E3: the attestation carries each hold by its first 16 bytes,
-        # where a v2 seal carries the 16-byte receipt.
-        kind: SealKind = "delivery_only" if release else "paid"
-        sealed_agents = _sealed_agents(plan, delivered_steps, payout_plan, release=release)
-        settler = sc._signer_keypair().public_key
-        seal_args = _v2_seal_args(
-            plan, settler, run.job_id, payer, sealed_agents, [i[:16] for i in ids], payout_plan.total
-        )
-        total_usdc = payout_plan.total / reputation_svc.STROOPS_PER_USDC
-        _note_seal(task_id, "pending", kind=kind)
-        seal_tx, submission = await _submit_seal(seal_args)
-        if submission is None:
-            proof_tx = seal_tx
-            await _sealed(task_id, start, seal_tx, agents=len(sealed_agents), total_usdc=total_usdc, kind=kind)
-            if record is not None and seal_tx is not None:
-                await _record_proof(task_id, record, seal_tx)
-        else:
-            pending = _PendingSeal(
-                job_id=run.job_id,
-                args=seal_args,
-                agents=len(sealed_agents),
-                total_usdc=total_usdc,
-                kind=kind,
-                submissions=[submission],
-                record=record,
-            )
-            await _hand_off_v2_seal(
-                task_id,
-                start,
-                pending,
-                on_seal_pending,
-                total=payout_plan.total,
-                settle_tx=tx,
-                auth_id_hex=auth_id_hex,
-                payer=payer,
-            )
+        proof_tx = await run.land(tx, holds, on_seal_pending=on_seal_pending)
     except asyncio.CancelledError:
         logger.error("task %s: v3 settle cancelled after it confirmed (tx %s, auth %s)", task_id, tx, auth_id_hex)
         raise

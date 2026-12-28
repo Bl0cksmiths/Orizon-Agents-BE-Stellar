@@ -182,6 +182,24 @@ def test_each_refusal_passes_through_in_the_buyer_s_envelope(
     }
 
 
+@pytest.mark.parametrize("state", ["disputed", "released"])
+def test_hold_not_held_tells_the_buyer_the_hold_s_state(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    # A dispute that landed but whose submit answer was lost reads Disputed
+    # here; the receipt tells that apart from a released payout by this field.
+    builds_with(
+        monkeypatch,
+        dispute_svc.DisputeError("hold_not_held", f"this step's payment is {state}, not held", 409, state=state),
+    )
+
+    r = client.post(PATH, json=body())
+
+    assert r.status_code == 409
+    assert r.json()["error"]["code"] == "hold_not_held"
+    assert r.json()["error"]["state"] == state
+
+
 def test_a_refusal_is_logged_without_the_claimed_payer_or_the_reason(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

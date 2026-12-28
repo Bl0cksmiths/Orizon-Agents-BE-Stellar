@@ -602,7 +602,10 @@ def test_openapi_documents_error_envelope(client):
     assert spec["info"]["contact"]["url"].rstrip("/") == "https://orizons.xyz"
     assert spec["servers"][0]["url"] == "https://orizon-agents-be-stellar.onrender.com"
     assert "ErrorEnvelope" in spec["components"]["schemas"]
-    assert set(spec["components"]["schemas"]["ErrorBody"]["properties"]) == {"code", "message", "request_id"}
+    # `state` is optional: only a refusal about an on-chain object carries it (S2-30).
+    body = spec["components"]["schemas"]["ErrorBody"]
+    assert set(body["properties"]) == {"code", "message", "request_id", "state"}
+    assert set(body["required"]) == {"code", "message", "request_id"}
     # include_router merges the shared error responses into every operation.
     for path, method in (("/api/agents", "get"), ("/api/orchestrator/decompose", "post")):
         responses = spec["paths"][path][method]["responses"]

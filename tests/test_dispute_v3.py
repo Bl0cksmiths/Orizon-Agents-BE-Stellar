@@ -207,12 +207,28 @@ def test_build_refuses_not_the_payer(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (error.code, error.status_code) == ("not_the_payer", 403)
 
 
-def test_build_refuses_hold_not_held(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("state", ["disputed", "released", "resolved"])
+def test_build_refuses_hold_not_held_with_its_state(monkeypatch: pytest.MonkeyPatch, state: str) -> None:
+    # The state is public on chain; the FE needs "disputed" to tell a dispute
+    # that landed while its submit answer was lost (D-15) from a closed hold.
     seed()
-    Chain(monkeypatch, chain_hold("released"))
-    assert refused(dispute_svc.build_open_dispute(job_id_hex=JOB, step_index=0, payer=PAYER, reason="x")).code == (
-        "hold_not_held"
-    )
+    Chain(monkeypatch, chain_hold(state))  # type: ignore[arg-type]
+    error = refused(dispute_svc.build_open_dispute(job_id_hex=JOB, step_index=0, payer=PAYER, reason="x"))
+    assert (error.code, error.status_code, error.state) == ("hold_not_held", 409, state)
+
+
+def test_build_refuses_a_missing_hold_as_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    seed()
+    chain = Chain(monkeypatch, chain_hold())
+    chain.hold = None
+    error = refused(dispute_svc.build_open_dispute(job_id_hex=JOB, step_index=0, payer=PAYER, reason="x"))
+    assert (error.code, error.state) == ("hold_not_held", "missing")
+
+
+def test_other_refusals_carry_no_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    seed(v3=False)
+    error = refused(dispute_svc.build_open_dispute(job_id_hex=JOB, step_index=0, payer=PAYER, reason="x"))
+    assert error.code == "dispute_offchain" and error.state is None
 
 
 def test_dispute_window_closed_inside_margin(monkeypatch: pytest.MonkeyPatch) -> None:
