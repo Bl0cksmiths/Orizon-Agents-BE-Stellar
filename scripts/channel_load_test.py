@@ -31,7 +31,9 @@ Runs (S2-22 review D-13; team wallets only):
         --fee-source-from-stellar-cli orizon-testnet-settler --send > load-stage-a.json
 
     # stage C: two processes at once on the same 4 channels, 8 transfers each;
-    # proves two processes never collide (expect switches_total > 0).
+    # proves two processes never collide (expect switches_total > 0). Each
+    # process adds its index to the amount (1 and 2 stroops), so the two never
+    # build byte-identical transactions on one channel and sequence.
     python scripts/channel_load_test.py --stage a --n 8 --processes 2 \\
         --keys-from-stellar-cli orizon-chan-1,orizon-chan-2,orizon-chan-3,orizon-chan-4 \\
         --fee-source-from-stellar-cli orizon-testnet-settler --send > load-stage-c.json
