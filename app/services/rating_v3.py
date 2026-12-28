@@ -38,9 +38,14 @@ LEDGER_V3_ERRORS: dict[int, str] = {
 }
 REPLAY = 7
 KIND_AUTO = "auto"
-# The token stored as `rating_error` for a write that may have landed (the
-# send or poll failed after signing, or the RPC answered DUPLICATE).
+# The token stored as `rating_error` for a write that may have landed: the
+# send or the poll failed after signing, or the poll ran out (`timeout`). A
+# DUPLICATE answer is not one of these: it means the same signed transaction
+# was already sent, and the client polls it to its outcome like PENDING.
 IN_FLIGHT = "rpc"
+# The token stored for an automatic rating whose transaction FAILED on chain
+# after its simulation passed.
+FAILED = "failed"
 
 _HOLD_ID = re.compile(r"[0-9a-f]{64}")
 
