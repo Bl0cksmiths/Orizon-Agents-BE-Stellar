@@ -28,7 +28,7 @@ from rpc_wire import RpcError, WireServer, wire_event
 from stellar_sdk import StrKey, scval
 
 from app.config import settings
-from app.services import agent_metrics, chain_ingest
+from app.services import agent_metrics, chain_ingest, reputation_svc
 from app.services.agent_metrics import InMemoryMetricsStore, PostgresMetricsStore
 from app.services.chain_ingest import ChainIngester
 from app.services.store_errors import StoreUnavailable
@@ -865,3 +865,75 @@ def test_stored_events_ask_for_their_agents_metrics(
     tick(make(InMemoryMetricsStore()))
 
     assert asked == ["agt_a", "agt_b"]
+
+
+# ── ledger v3 evidence for the merged reputation read (S2-33, OD-S33-A) ─────
+
+LEDGER_V3 = StrKey.encode_contract(bytes([5]) * 32)
+
+
+def rated_v3(ledger: int, *, agent: str, tx: int = 1) -> dict[str, Any]:
+    value = scval.to_vec([scval.to_bytes(bytes([1]) * 32), scval.to_bytes(bytes([2]) * 16)])
+    return wire_event(
+        ledger=ledger,
+        contract_id=LEDGER_V3,
+        event_id=event_id(ledger, tx),
+        topic=[sc.sym("v3").to_xdr(), sc.sym("rated").to_xdr(), sc.sym(agent).to_xdr()],
+        value=value.to_xdr(),
+        tx_hash=f"{tx:064x}",
+    )
+
+
+@pytest.fixture
+def evidence() -> Iterator[None]:
+    reputation_svc.reset_v3_evidence()
+    yield
+    reputation_svc.reset_v3_evidence()
+
+
+def test_boot_seeds_the_v3_evidence_from_the_store_once(
+    node: Node, make: Callable[..., ChainIngester], monkeypatch: pytest.MonkeyPatch, evidence: None
+) -> None:
+    monkeypatch.setattr(settings, "reputation_ledger_v3", LEDGER_V3)
+    spy = SpyStore()
+    spy.inner.events[(LEDGER_V3, "e-1")] = chain_ingest.ChainEventRow(
+        LEDGER_V3, "ledger_v3", "e-1", 1, "ab" * 32, ("v3", "rated", "agt_old"), [], 1.0, "agt_old"
+    )
+    ingester = make(spy)
+    tick(ingester, times=2)
+    assert spy.calls.count("ledger_v3_agents") == 1
+    assert reputation_svc._may_hold_v3_evidence("agt_old")
+    assert not reputation_svc._may_hold_v3_evidence("agt_new")
+
+
+def test_no_ledger_v3_watched_reads_no_evidence(node: Node, make: Callable[..., ChainIngester], evidence: None) -> None:
+    spy = SpyStore()
+    tick(make(spy))
+    assert "ledger_v3_agents" not in spy.calls
+    assert reputation_svc._may_hold_v3_evidence("agt_any")
+
+
+def test_a_failed_seed_is_logged_and_reads_every_agent(
+    node: Node,
+    make: Callable[..., ChainIngester],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    evidence: None,
+) -> None:
+    monkeypatch.setattr(settings, "reputation_ledger_v3", LEDGER_V3)
+    spy = SpyStore()
+    spy.failing.add("ledger_v3_agents")
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        tick(make(spy))
+    assert "ask ledger v3 about every agent" in caplog.text
+    assert reputation_svc._may_hold_v3_evidence("agt_any")
+
+
+def test_new_ledger_v3_rows_mark_their_agents(
+    node: Node, make: Callable[..., ChainIngester], monkeypatch: pytest.MonkeyPatch, evidence: None
+) -> None:
+    monkeypatch.setattr(settings, "reputation_ledger_v3", LEDGER_V3)
+    node.events = [rated_v3(LATEST - 5, agent="agt_new"), charged(ESCROW, LATEST - 4, tx=2, agent="agt_v2")]
+    tick(make(InMemoryMetricsStore()))
+    assert reputation_svc._may_hold_v3_evidence("agt_new")
+    assert not reputation_svc._may_hold_v3_evidence("agt_v2")
