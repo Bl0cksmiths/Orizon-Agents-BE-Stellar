@@ -14,7 +14,7 @@ from test_config_validators import _formatted
 
 from app.config import ConfigurationError, Settings, _load_settings
 
-V3 = "CDLGVMX3XB5S7CJ4SQSWYY4Y3D3RYTYJMDEDVH6NP25WQAIEMF4CB2NY"
+V3 = "CDLGVMX3U3VPZOWYVPVGBIRYNRETV5W7J5WVXL2BDZSNXQAAVEHHB2NY"
 
 
 def _keypair(n: int) -> Keypair:
