@@ -58,9 +58,10 @@ from ..config import settings
 from ..schemas import TraceLevel, TraceLine
 from ..state import state
 from ..trace_bus import bus
-from . import dispute_rating, escrow_v3, rating_writer, refund_reconcile, refund_svc, reputation_svc
+from . import dispute_rating, escrow_v3, rating_v3, rating_writer, refund_reconcile, refund_svc, reputation_svc
 from . import external_binding as eb
 from .dispute_store import (
+    DISPUTE_RECORDED_EARLIER,
     DisputeRecord,
     DisputeStatus,
     DisputeStore,
@@ -2257,6 +2258,48 @@ async def resolve(dispute_id: str, *, refund_bps: int, note: str) -> DisputeReco
         await store.append_status(dispute_id, "open", expected_status="resolving")
         raise DisputeError("resolve_failed", "the resolve did not land; the dispute is open again", 502)
     raise DisputeError("resolve_unconfirmed", "the hold does not read resolved yet; it is re-read later", 504)
+
+
+async def amend_reputation_v3(dispute: DisputeRecord, row: HoldRow, refund_bps: int) -> None:
+    """The `ON_RESOLVED` hook for ledger v3 (S2-33): a refunded dispute marks the agent with `record_dispute`.
+
+    Only a refund counts (OD-E10): a rejected dispute (0 bps) leaves no mark.
+    The scorer writes against the hold's receipt; the ledger keys it per hold
+    and answers `Replay` to a repeat, which reads as recorded earlier. Once
+    the hold carries `dispute_recorded_tx` this does nothing, so the repeat
+    resolve that retries it (`resolve`) never writes twice. A failure is
+    logged and traced on the workflow, never raised: the refund already
+    happened, and the resolve must answer so. Never retried on a timer.
+    """
+    if refund_bps <= 0:
+        return
+    gap = rating_v3.config_gap()
+    if gap is not None:
+        logger.warning("v3 dispute %s not recorded on the ledger: %s", dispute.id, gap.reason)
+        return
+    store = get_dispute_store()
+    rated = (await store.hold_ratings([(row.escrow, row.hold_id_hex)])).get((row.escrow, row.hold_id_hex))
+    if rated is not None and rated.dispute_recorded_tx is not None:
+        return
+    try:
+        result = await rating_v3.record_dispute(row.escrow, row.hold_id_hex)
+    except Exception as e:
+        logger.exception("v3 dispute %s not recorded on the ledger (hold %s)", dispute.id, row.hold_id_hex)
+        reason = rating_v3.failure_reason(e)
+        await _trace_on_workflow(dispute, "error", "amendment", f"reputation amendment failed: {reason}")
+        return
+    status = result.get("status")
+    if status != "SUCCESS":
+        logger.error("v3 dispute %s record did not land: status=%s tx=%s", dispute.id, status, result.get("hash"))
+        reason = rating_writer.unlanded_reason(status)
+        await _trace_on_workflow(dispute, "error", "amendment", f"reputation amendment failed: {reason}")
+        return
+    tx = result.get("hash")
+    recorded = tx if isinstance(tx, str) and tx else DISPUTE_RECORDED_EARLIER
+    await store.set_dispute_recorded(row.escrow, row.hold_id_hex, recorded)
+    reputation_svc.invalidate_rep(row.agent_id, ledger="v3")
+    shown = "recorded earlier" if recorded == DISPUTE_RECORDED_EARLIER else f"tx {recorded[:10]}…"
+    await _trace_on_workflow(dispute, "proof", "amendment", f"reputation → dispute recorded · {shown}")
 
 
 async def reconcile_resolving(dispute: DisputeRecord, row: HoldRow) -> DisputeRecord:
