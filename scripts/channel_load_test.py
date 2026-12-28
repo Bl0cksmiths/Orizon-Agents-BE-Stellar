@@ -478,7 +478,7 @@ def spawn(argv: list[str]) -> subprocess.Popen[str]:
 def run_processes(argv: Sequence[str], processes: int, lead_seconds: float) -> dict[str, Any]:
     """Run this stage in `processes` processes started together; merge their reports."""
     start_at = time.time() + lead_seconds
-    children = [spawn(child_argv(argv, start_at)) for _ in range(processes)]
+    children = [spawn(child_argv(argv, start_at, index)) for index in range(processes)]
     reports: list[dict[str, Any]] = []
     for child in children:
         out, _ = child.communicate()
