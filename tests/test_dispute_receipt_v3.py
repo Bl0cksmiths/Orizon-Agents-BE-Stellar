@@ -9,6 +9,7 @@ never shows a wrong state. A v2 settlement carries none of it.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 
 import pytest
@@ -102,6 +103,14 @@ def test_v2_view_has_no_hold_fields() -> None:
     assert view.escrow_version is None
     assert view.escrow_contract is None
     assert all(s.hold_id_hex is None and s.hold_state is None for s in view.steps)
+
+
+def test_holds_on_two_escrows_name_no_escrow() -> None:
+    # One authorize, one escrow: a mirror that disagrees must not point the
+    # buyer's wallet at either contract.
+    other = dataclasses.replace(hold(1), escrow="CBU27OISDX3ESU7QZ576BOX5L7NTES4EBA34GXDI4P7NVAD5LXQJTUUX")
+    view = SettlementView.of(settlement(), holds=[hold(0), other])
+    assert view.escrow_contract is None
 
 
 def test_listing_route_reads_the_holds(client) -> None:
