@@ -2188,8 +2188,14 @@ async def _finish_resolved(
         note=note,
         resolved_at=time.time(),
         credited_usdc=money.stroops_to_float(hold.refunded),
+        expected_status=dispute.status,
     )
-    finished = _recorded(written, dispute.id, status)
+    if written is None:
+        # Another caller that saw the same status finished it first (a
+        # double-clicked resolve): its verdict stands, and its hooks ran.
+        current = await store.get_dispute(dispute.id)
+        return current if current is not None else dispute
+    finished = written
     release_sweeper.note_moved(row.escrow, row.hold_id_hex)
     resolved_row = await store.get_hold(row.escrow, row.hold_id_hex) or row
     for hook in list(ON_RESOLVED):
@@ -2261,7 +2267,10 @@ async def resolve(dispute_id: str, *, refund_bps: int, note: str) -> DisputeReco
             "resolve_unconfirmed", "the resolve was sent and its outcome is not known yet; it is re-read later", 504
         ) from e
     if hold is not None and hold.state == "resolved":
-        return await _finish_resolved(claimed, row, hold, refund_bps=refund_bps, resolve_tx=tx_hash, note=cleaned)
+        # The bps sent is the bps applied only when this resolve confirmed; an
+        # earlier one that landed may have split it differently.
+        bps = refund_bps if tx_hash is not None else None
+        return await _finish_resolved(claimed, row, hold, refund_bps=bps, resolve_tx=tx_hash, note=cleaned)
     if hold is not None and hold.state == "disputed":
         await store.append_status(dispute_id, "open", expected_status="resolving")
         raise DisputeError("resolve_failed", "the resolve did not land; the dispute is open again", 502)
