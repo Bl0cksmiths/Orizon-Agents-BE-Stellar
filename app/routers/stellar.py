@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, Security
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
 from .. import http_cache, money
@@ -35,6 +36,7 @@ from ..security import (
 )
 from ..services import (
     authorization_guard,
+    dispute_svc,
     escrow_v3,
     registry_sync,
     reputation_svc,
@@ -43,10 +45,13 @@ from ..services import (
     task_persistence,
 )
 from ..services.dispatch_signing import dispatch_signer_address
+from ..services.dispute_store import STORE_NAME as DISPUTE_STORE_NAME
 from ..services.snapshots import KeepWarm, SnapshotCell
+from ..services.store_errors import StoreUnavailable, with_store_outage
 from ..state import state
 from ..stellar import cache as rcache
 from ..stellar import client as sc
+from .disputes import DuplicateDisputeResponse, duplicate_envelope, refuse_buyer
 
 logger = logging.getLogger(__name__)
 
@@ -1109,6 +1114,105 @@ async def build_reclaim(req: ReclaimReq) -> XdrResponse:
     except Exception as e:
         logger.exception("reclaim build failed")
         raise HTTPException(400, "build_failed") from e
+
+
+class OpenDisputeBuildReq(BaseModel):
+    payer: str = Field(..., pattern=STELLAR_ADDRESS_PATTERN)
+    # Lowercase, as the receipt serves it. A job id is 16 bytes on both escrows.
+    job_id_hex: str = Field(..., pattern=r"^[0-9a-f]{32}$")
+    # `routers/disputes.py`'s bound on a step, which the receipt shares.
+    step_index: int = Field(..., ge=0, le=63)
+    # A transport bound only. The frontend counts UTF-16 units and
+    # `dispute_svc._require_reason` counts code points once cleaned, so the
+    # service stays the one judge of `reason_invalid` and this only keeps an
+    # oversized string from reaching it.
+    reason: str = Field(..., min_length=1, max_length=dispute_svc.MAX_REASON_CHARS * 4)
+
+
+class OpenDisputeXdrResponse(BaseModel):
+    """The unsigned `open_dispute`, and everything the wallet's caller checks it against.
+
+    The browser refuses the build unless `hold_id_hex` is the receipt's hold
+    for the step and `escrow_contract` its own pinned v3 escrow, re-hashes
+    `reason` (the cleaned text it shows the buyer) to `reason_hash_hex`, and
+    decodes `xdr` to that one call before the wallet ever sees it.
+    """
+
+    xdr: str
+    # 32 bytes, hex: the hold `open_dispute` freezes.
+    hold_id_hex: str
+    escrow_contract: str
+    # sha256 of `reason`, the third argument of the call.
+    reason_hash_hex: str
+    reason: str
+    # Ledger seconds; `open_dispute` is refused from this moment on.
+    release_after: int
+
+
+@router.post(
+    "/build/open-dispute",
+    response_model=OpenDisputeXdrResponse,
+    responses=with_store_outage(
+        {
+            400: _BUILD_FAILED,
+            403: {"model": ErrorEnvelope, "description": "`not_the_payer` — another wallet paid for this run."},
+            404: {"model": ErrorEnvelope, "description": "`unknown_job` — no settled workflow with that job id."},
+            409: {
+                "model": DuplicateDisputeResponse,
+                "description": (
+                    "`dispute_offchain` (settled on escrow v2: dispute with a signed message), "
+                    "`step_not_settled`, `hold_not_held` (with the hold's state), `dispute_window_closed`, or "
+                    "`duplicate_dispute`, whose body carries the dispute already raised, its reason withheld."
+                ),
+            },
+            422: {"model": ErrorEnvelope, "description": "`reason_invalid`, or a malformed body."},
+            503: {
+                "model": ErrorEnvelope,
+                "description": "`authorization_unreadable` — the hold could not be read on-chain. Retry.",
+            },
+        },
+        DISPUTE_STORE_NAME,
+    ),
+)
+async def build_open_dispute(req: OpenDisputeBuildReq) -> OpenDisputeXdrResponse | JSONResponse:
+    """Build unsigned XDR for PaymentEscrow v3 `open_dispute(payer, hold_id, reason_hash)`. The payer signs.
+
+    Escrow v3 only: a v2 run is disputed with a signed message
+    (`POST /api/disputes`) and is refused here as 409 `dispute_offchain`.
+    Every rule is `dispute_svc.build_open_dispute`'s; this route bounds the
+    body, calls it once and renders the answer. The signed transaction goes
+    through `POST /api/stellar/submit`, whose hook adopts the dispute once the
+    chain reads it Disputed.
+
+    Nobody has signed anything when a refusal is made here, so a duplicate is
+    answered with the dispute it duplicates but never with its free text, and
+    a refusal is logged with the job, the step and the code only.
+    """
+    try:
+        build = await dispute_svc.build_open_dispute(
+            job_id_hex=req.job_id_hex,
+            step_index=req.step_index,
+            payer=req.payer,
+            reason=req.reason,
+        )
+    except dispute_svc.DisputeError as e:
+        logger.info("open_dispute build refused: job_id=%s step=%d reason=%s", req.job_id_hex, req.step_index, e.code)
+        if e.existing is not None:
+            return duplicate_envelope(e, e.existing, free_text=False)
+        raise refuse_buyer(e) from None
+    except StoreUnavailable:
+        raise
+    except Exception as e:
+        logger.exception("open_dispute build failed: job_id=%s step=%d", req.job_id_hex, req.step_index)
+        raise HTTPException(400, "build_failed") from e
+    return OpenDisputeXdrResponse(
+        xdr=build.xdr,
+        hold_id_hex=build.hold_id_hex,
+        escrow_contract=build.escrow_contract,
+        reason_hash_hex=build.reason_hash_hex,
+        reason=build.reason,
+        release_after=build.release_after,
+    )
 
 
 # ── submit hooks (R-13, S2-30) ────────────────────────────────────────

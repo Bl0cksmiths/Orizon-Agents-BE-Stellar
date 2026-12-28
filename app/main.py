@@ -77,6 +77,7 @@ from .services import admission as admission_svc
 from .services import (
     agent_metrics,
     chain_ingest,
+    dispute_svc,
     execution_svc,
     manifest_store,
     platform_treasury,
@@ -331,6 +332,13 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # pool above; Postgres is written when there is something new, and while
     # the API is idle that waits for a request or the hour.
     chain_ingest.start()
+    # The buyer's wallet-signed escrow v3 `open_dispute` (S2-31) comes back
+    # through /api/stellar/submit, and this entry adopts it as a dispute once
+    # the hold reads Disputed (R-13: no confirm route). One per configured v3
+    # instance; registered here, not at import, and idempotent across restarts.
+    for escrow in (settings.escrow_v3_contract, settings.escrow_v3_usdc_contract):
+        if escrow.strip():
+            stellar.register_submit_hook(escrow, "open_dispute", dispute_svc.adopt_submitted_dispute)
     # A passing admission probe (S2-10) is when an agent was last seen; its
     # listener queues that for the selection metrics and ignores failed probes.
     # Registered here, not at import, and idempotent across restarts.

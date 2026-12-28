@@ -301,7 +301,7 @@ def test_a_duplicate_answers_with_the_original_dispute_unchanged(client, monkeyp
 
 
 def test_the_duplicate_body_is_the_error_envelope_plus_the_dispute(client, monkeypatch):
-    # `_duplicate_envelope` assembles this body by hand because the shared
+    # `duplicate_envelope` assembles this body by hand because the shared
     # handler in app/main.py cannot carry a payload. Pin the two shapes
     # together here, or they drift the first time the envelope changes.
     opens_with(monkeypatch, dispute_error("unknown_job", 404))
@@ -941,6 +941,33 @@ def test_the_policy_states_the_fraction_the_refund_would_apply(client, monkeypat
     policy = client.get("/api/tasks/task-1/disputes").json()["settlement"]["policy"]
 
     assert policy == {"credited_fraction": stated, "funded_by": "platform", "adjudicated_by": "platform"}
+
+
+def test_a_v3_settlement_states_the_escrow_funded_arbiter_terms(client, monkeypatch):
+    # On escrow v3 the refund comes out of the step's held payout, in the share
+    # the arbiter's `resolve` names, up to all of it. No platform credit and no
+    # fixed fraction, so the fraction setting has no say here.
+    monkeypatch.setattr(settings, "dispute_credited_fraction", 0.5)
+    lists(monkeypatch, found=settlement(auth_id_hex="ab" * 32), disputes=())
+
+    policy = client.get("/api/tasks/task-1/disputes").json()["settlement"]["policy"]
+
+    assert policy == {
+        "credited_fraction": None,
+        "funded_by": "escrow",
+        "adjudicated_by": "arbiter",
+        "max_refund_bps": 10_000,
+    }
+
+
+def test_the_schema_publishes_both_credit_policies(client):
+    schemas = client.get("/openapi.json").json()["components"]["schemas"]
+    refs = {s["$ref"].rsplit("/", 1)[1] for s in schemas["SettlementView"]["properties"]["policy"]["anyOf"]}
+
+    assert refs == {"CreditPolicy", "EscrowCreditPolicy"}
+    escrow = schemas["EscrowCreditPolicy"]["properties"]
+    assert escrow["funded_by"]["const"] == "escrow"
+    assert escrow["adjudicated_by"]["const"] == "arbiter"
 
 
 def test_the_task_listing_reports_the_servers_clock(client, monkeypatch):
