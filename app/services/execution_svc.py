@@ -1994,17 +1994,25 @@ async def _authorize_for_execute(plan: StoredPlan, auth_id_hex: str, payer: str)
     refusal there would only cost the live demo its runs.
     """
     from ..stellar import client as sc
+    from . import escrow_v3
 
-    if await _escrow_version() < 2:
-        return None
-    escrow = sc.contract_ids().payment_escrow
-    try:
-        auth = await asyncio.to_thread(sc.escrow_authorization, escrow, bytes.fromhex(auth_id_hex))
-    except Exception as e:
-        logger.warning("execute refused: authorization %s unreadable on %s: %s", auth_id_hex, escrow, e)
-        raise AuthorizationRefusedError(
-            503, "authorization_unreadable", "the authorization could not be read on-chain — try again shortly"
-        ) from e
+    if escrow_v3.is_v3_auth(auth_id_hex):
+        # The id's width is its escrow (S2-30): a v3 authorization is read on
+        # the v3 instance whatever the configured escrow's version is, and
+        # held to exactly the checks below, its `label` standing for v2's
+        # `agent_id`.
+        auth = await _read_v3_authorization(auth_id_hex)
+    else:
+        if await _escrow_version() < 2:
+            return None
+        escrow = sc.contract_ids().payment_escrow
+        try:
+            auth = await asyncio.to_thread(sc.escrow_authorization, escrow, bytes.fromhex(auth_id_hex))
+        except Exception as e:
+            logger.warning("execute refused: authorization %s unreadable on %s: %s", auth_id_hex, escrow, e)
+            raise AuthorizationRefusedError(
+                503, "authorization_unreadable", "the authorization could not be read on-chain — try again shortly"
+            ) from e
     if auth is None:
         raise AuthorizationRefusedError(404, "authorization_not_found", f"no such authorization — {_REAUTHORIZE}")
     if auth.payer != payer:
@@ -2048,6 +2056,36 @@ async def _authorize_for_execute(plan: StoredPlan, auth_id_hex: str, payer: str)
             f"this authorization expires before a run of this plan could be paid for — {_REAUTHORIZE}",
         )
     return auth.max_amount
+
+
+async def _read_v3_authorization(auth_id_hex: str) -> Any:
+    """A v3 authorization in v2's `EscrowAuthorization` shape (label as `agent_id`), or None when NotFound.
+
+    Raises `AuthorizationRefusedError` 503 `authorization_unreadable` for an
+    unset v3 escrow or a read that failed: nothing is guessed.
+    """
+    from ..stellar import client as sc
+    from . import escrow_v3
+
+    try:
+        contract = escrow_v3.v3_contract()
+        auth = await asyncio.to_thread(escrow_v3.read_authorization, contract, bytes.fromhex(auth_id_hex))
+    except Exception as e:
+        logger.warning("execute refused: v3 authorization %s unreadable: %s", auth_id_hex, e)
+        raise AuthorizationRefusedError(
+            503, "authorization_unreadable", "the authorization could not be read on-chain — try again shortly"
+        ) from e
+    if auth is None:
+        return None
+    return sc.EscrowAuthorization(
+        payer=auth.payer,
+        agent_id=auth.label,
+        max_amount=auth.max_amount,
+        spent=auth.spent,
+        expires_at=auth.expires_at,
+        revoked=auth.revoked,
+        settled=auth.settled,
+    )
 
 
 def _price_stroops(step: PlanStep) -> int:
