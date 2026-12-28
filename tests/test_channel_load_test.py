@@ -236,6 +236,24 @@ def test_stage_a_sends_n_transfers_from_the_platform_to_the_sink(monkeypatch, cl
     assert not any(secret in out + err for secret in _secrets(cli))
 
 
+def test_a_stage_c_process_sends_its_own_amount(monkeypatch, cli, no_signing_key, capsys) -> None:
+    """Two processes sending the same transfer can build byte-identical
+    transactions on one channel and sequence: one transaction, answered
+    DUPLICATE to the second sender, not the collision stage C exists to show
+    (Week 2's 15/16). Each process adds its index to the amount instead."""
+    submit = _Submit([_ok(n) for n in range(2)])
+    monkeypatch.setattr(sc, "invoke_with_server_key_async", submit)
+
+    code = load.main(["--stage", "a", "--n", "2", "--process-index", "1", *POOL_KEYS, "--send"])
+
+    report = json.loads(capsys.readouterr().out)
+    platform = cli.identities["settler"].public_key
+    expected = [scval.to_address(platform), scval.to_address(SINK), scval.to_int128(2)]
+    assert code == 0
+    assert submit.calls == [(NATIVE_SAC, "transfer", expected)] * 2
+    assert (report["amount"], report["process_index"]) == (2, 1)
+
+
 def _fee_bumped(channel: Keypair, sequence: int, fee_source: str) -> tuple[str, str]:
     """A channel's transfer inside a fee bump: (outer hash, envelope XDR)."""
     from stellar_sdk import Account, TransactionBuilder
