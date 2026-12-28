@@ -118,6 +118,7 @@ EXEMPTIONS: tuple[Exemption, ...] = (
     # from a terminal, not from the console.
     _keyed("POST", "/api/disputes/{dispute_id}/uphold"),
     _keyed("POST", "/api/disputes/{dispute_id}/reject"),
+    _keyed("POST", "/api/disputes/{dispute_id}/resolve"),
     # The admission probe, for the operator only (S2-10). The owner-signed
     # call carries no key and still goes through orizons.xyz.
     _keyed("POST", "/api/agents/{agent_id}/admission/probe"),

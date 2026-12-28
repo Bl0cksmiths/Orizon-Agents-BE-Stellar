@@ -15,6 +15,7 @@ import re
 import secrets
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
@@ -32,7 +33,15 @@ from ..security import (
     require_api_key,
     require_seal_key,
 )
-from ..services import authorization_guard, registry_sync, reputation_svc, settlement_svc, snapshots, task_persistence
+from ..services import (
+    authorization_guard,
+    escrow_v3,
+    registry_sync,
+    reputation_svc,
+    settlement_svc,
+    snapshots,
+    task_persistence,
+)
 from ..services.dispatch_signing import dispatch_signer_address
 from ..services.snapshots import KeepWarm, SnapshotCell
 from ..state import state
@@ -63,6 +72,10 @@ class NetworkInfo(BaseModel):
     # (S2-21). Reported beside `asset_sac` under the address book's name; None
     # until configured.
     usdc_sac: str | None = None
+    # Which escrow NEW authorizations are built on (S2-30), 2 or 3. Top level,
+    # not an address-book key (R-01): a run already authorized finishes on the
+    # escrow its auth id names whatever this says.
+    escrow_version_for_new_runs: int = 2
     # The address-book names. The escrow v3 instances (`payment_escrow_v3_xlm`,
     # `payment_escrow_v3_usdc`) are present only once configured, so a live
     # parity check reads their absence as a rollout still pending.
@@ -192,6 +205,14 @@ class XdrResponse(BaseModel):
 class AuthorizeXdrResponse(BaseModel):
     xdr: str
     expires_at: int
+    # The escrow this authorization is built on (S2-30): 2 or 3, from
+    # ESCROW_VERSION_FOR_NEW_RUNS at build time.
+    escrow_version: Literal[2, 3] = 2
+    # v3 only: the instance, and the 64-hex auth id the contract will derive
+    # from this payer and the nonce in the XDR, so the client can check the
+    # confirmed return value against it. None on v2, whose id the chain mints.
+    escrow_contract: str | None = None
+    auth_id_hex: str | None = None
 
 
 class NewIdResponse(BaseModel):
@@ -229,6 +250,7 @@ async def network() -> NetworkInfo:
         asset=_sac_name(await money.current_asset()),
         asset_sac=ids.asset_sac,
         usdc_sac=settings.stellar_usdc_sac.strip() or None,
+        escrow_version_for_new_runs=settings.escrow_version_for_new_runs,
         contracts={
             "agent_registry": ids.agent_registry,
             "reputation_ledger": ids.reputation_ledger,
@@ -1027,6 +1049,8 @@ async def build_authorize(req: AuthorizeReq) -> AuthorizeXdrResponse:
     await _refuse_if_not_the_plans_total(req)
     try:
         expires_at = int(time.time()) + req.ttl_seconds
+        if settings.escrow_version_for_new_runs == 3:
+            return await _build_authorize_v3(req, expires_at)
         args = [
             sc.addr(req.payer),
             sc.sym(req.agent_id),
@@ -1040,16 +1064,43 @@ async def build_authorize(req: AuthorizeReq) -> AuthorizeXdrResponse:
             args,
             source=req.payer,
         )
-        return AuthorizeXdrResponse(xdr=xdr, expires_at=expires_at)
+        return AuthorizeXdrResponse(xdr=xdr, expires_at=expires_at, escrow_version=2)
     except Exception as e:
         logger.exception("authorize build failed")
         raise HTTPException(400, "build_failed") from e
 
 
+async def _build_authorize_v3(req: AuthorizeReq, expires_at: int) -> AuthorizeXdrResponse:
+    """v3 `authorize(payer, client_nonce, label, max_amount, expires_at)` on the v3 instance (S2-30).
+
+    The nonce is 16 fresh random bytes per build, so the id the contract
+    derives — sha256(payer ScVal ‖ nonce), precomputed here — is new each
+    time and never collides with an earlier authorization of the same plan.
+    """
+    nonce = secrets.token_bytes(16)
+    contract = escrow_v3.v3_contract()
+    args = [
+        sc.addr(req.payer),
+        sc.bytes16(nonce),
+        sc.sym(req.agent_id),
+        sc.i128(req.amount_stroops),
+        sc.u64(expires_at),
+    ]
+    xdr = await asyncio.to_thread(sc.build_invoke_xdr, contract, "authorize", args, source=req.payer)
+    return AuthorizeXdrResponse(
+        xdr=xdr,
+        expires_at=expires_at,
+        escrow_version=3,
+        escrow_contract=contract,
+        auth_id_hex=escrow_v3.auth_id_for(req.payer, nonce).hex(),
+    )
+
+
 class ReclaimReq(BaseModel):
     payer: str = Field(..., pattern=STELLAR_ADDRESS_PATTERN)
     # Lowercase only: the id as the escrow's events and our receipts print it.
-    auth_id_hex: str = Field(..., pattern=r"^[0-9a-f]{32}$")
+    # 32 hex is a v2 authorization, 64 hex a v3 one (S2-30).
+    auth_id_hex: str = Field(..., pattern=r"^(?:[0-9a-f]{32}|[0-9a-f]{64})$")
 
 
 @router.post(
@@ -1088,18 +1139,77 @@ async def build_reclaim(req: ReclaimReq) -> XdrResponse:
     """
     await authorization_guard.check_reclaimable(req.auth_id_hex, req.payer)
     try:
-        args = [sc.addr(req.payer), sc.bytes16(bytes.fromhex(req.auth_id_hex))]
+        auth_id = bytes.fromhex(req.auth_id_hex)
+        if escrow_v3.is_v3_auth(req.auth_id_hex):
+            escrow, auth_arg = escrow_v3.v3_contract(), sc.bytes32(auth_id)
+        else:
+            escrow, auth_arg = sc.contract_ids().payment_escrow, sc.bytes16(auth_id)
         xdr = await asyncio.to_thread(
             sc.build_invoke_xdr,
-            sc.contract_ids().payment_escrow,
+            escrow,
             "reclaim",
-            args,
+            [sc.addr(req.payer), auth_arg],
             source=req.payer,
         )
         return XdrResponse(xdr=xdr)
     except Exception as e:
         logger.exception("reclaim build failed")
         raise HTTPException(400, "build_failed") from e
+
+
+# ── submit hooks (R-13, S2-30) ────────────────────────────────────────
+# There are no confirm routes for on-chain buyer actions. Once
+# `/api/stellar/submit` relays an envelope and it lands, its one contract call
+# is looked up here by (contract id, function) and handed to the hook that
+# adopts it — which reads chain state itself before recording anything. S2-30
+# registers v3 `open_dispute` (app/main.py); S2-33 registers ledger v3 `rate`.
+SubmitHook = Callable[[escrow_v3.Invocation, dict[str, Any]], Awaitable[dict[str, Any] | None]]
+SUBMIT_HOOKS: dict[tuple[str, str], SubmitHook] = {}
+
+# How long the buyer's response waits on a hook. Past it the hook carries on in
+# the background and the response goes without `recorded`; the sweeper and the
+# next read adopt from the chain whatever the hook did not get to.
+SUBMIT_HOOK_BUDGET_SECONDS = 3.0
+
+# Hooks still running past the budget, held so the loop does not drop them.
+_hooks_in_flight: set[asyncio.Task[dict[str, Any] | None]] = set()
+
+
+def register_submit_hook(contract_id: str, function: str, hook: SubmitHook) -> None:
+    """Run `hook` after a landed envelope whose one call is `function` on `contract_id`."""
+    SUBMIT_HOOKS[(contract_id.strip(), function)] = hook
+
+
+async def _after_submit(signed_xdr: str, result: dict[str, Any], tx_hash: str) -> dict[str, Any] | None:
+    """What a hook recorded for this landed transaction, or None. Never raises.
+
+    Runs only on SUCCESS and only for a plain envelope carrying exactly one
+    contract call (`escrow_v3.decode_invocation`). Logs the hash, never the
+    envelope, which carries the buyer's signature.
+    """
+    if result.get("status") != "SUCCESS" or not SUBMIT_HOOKS:
+        return None
+    invocation = escrow_v3.decode_invocation(signed_xdr)
+    if invocation is None:
+        return None
+    hook = SUBMIT_HOOKS.get((invocation.contract, invocation.function))
+    if hook is None:
+        return None
+    task = asyncio.ensure_future(hook(invocation, result))
+    _hooks_in_flight.add(task)
+    task.add_done_callback(_hooks_in_flight.discard)
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), SUBMIT_HOOK_BUDGET_SECONDS)
+    except TimeoutError:
+        logger.warning(
+            "submit hook %s still running past %.0fs · tx_hash=%s",
+            invocation.function,
+            SUBMIT_HOOK_BUDGET_SECONDS,
+            tx_hash,
+        )
+    except Exception:
+        logger.exception("submit hook %s failed · tx_hash=%s", invocation.function, tx_hash)
+    return None
 
 
 class SubmitReq(BaseModel):
@@ -1133,6 +1243,11 @@ async def submit_signed(req: SubmitReq) -> dict:
     # (BLO-12 AC). Fire-and-forget: the response never waits on it.
     if result.get("status") == "SUCCESS":
         registry_sync.kick()
+    # An on-chain buyer action this backend tracks (a v3 dispute, a rating) is
+    # adopted here; `recorded` is additive and only present when one was.
+    recorded = await _after_submit(req.signed_xdr, result, tx_hash)
+    if recorded is not None:
+        result = {**result, "recorded": recorded}
     # Don't turn a FAILED tx into an HTTP error — the FE needs the hash + diagnostic.
     return result
 

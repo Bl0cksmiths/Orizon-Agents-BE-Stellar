@@ -1449,3 +1449,26 @@ def receipt_ids(result: Any) -> list[bytes] | None:
             return None
         ids.append(bytes(item))
     return ids
+
+
+def hold_ids(result: Any) -> list[bytes] | None:
+    """The `Vec<BytesN<32>>` a v3 `settle` returned, from `_finalize_invoke`'s `result`.
+
+    `receipt_ids`'s twin for escrow v3 (S2-30), kept apart so neither width is
+    ever read as the other. Raw bytes and hex strings are accepted; None when
+    the value is not a list of 32-byte ids — never a partial list. An empty
+    list is an answer: a full return writes no hold.
+    """
+    if not isinstance(result, (list, tuple)):
+        return None
+    ids: list[bytes] = []
+    for item in result:
+        if isinstance(item, str):
+            try:
+                item = bytes.fromhex(item)
+            except ValueError:
+                return None
+        if not isinstance(item, (bytes, bytearray)) or len(item) != 32:
+            return None
+        ids.append(bytes(item))
+    return ids

@@ -74,6 +74,10 @@ def hermetic_settings(monkeypatch: pytest.MonkeyPatch):
     # CHAIN_INGEST_ENABLED=true would start it in every TestClient lifespan and
     # poll testnet from inside the suite. A test of the ingester turns it on.
     monkeypatch.setattr(settings, "chain_ingest_enabled", False)
+    # The escrow v3 arbiter (S2-30) and its sweeper: a developer .env with
+    # either would let a resolve sign, or the sweeper poll, inside the suite.
+    monkeypatch.setattr(settings, "arbiter_signing_key", "")
+    monkeypatch.setattr(settings, "release_sweeper_enabled", False)
     return settings
 
 

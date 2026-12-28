@@ -174,7 +174,11 @@ def test_a_transition_carries_the_receipt_forward_and_dates_its_own_row() -> Non
         "CASE WHEN latest.rating_confirmed THEN TRUE ELSE COALESCE($9::boolean, latest.rating_confirmed) END"
     )
     assert written["updated_at"] == "$7::double precision"
-    assert written["resolved_at"] == "COALESCE($6::double precision, latest.resolved_at, $7::double precision)"
+    # Only a verdict stamps the resolution time; `resolving` and a reopen are not verdicts (S2-30).
+    assert written["resolved_at"] == (
+        "CASE WHEN $2 IN ('open', 'resolving') THEN COALESCE($6::double precision, latest.resolved_at) "
+        "ELSE COALESCE($6::double precision, latest.resolved_at, $7::double precision) END"
+    )
 
 
 @pytest.mark.parametrize(

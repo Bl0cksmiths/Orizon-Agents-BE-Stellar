@@ -43,6 +43,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol, TypeVar
 
@@ -62,7 +63,13 @@ logger = logging.getLogger(__name__)
 # timed-out submission may still settle. Parking the dispute in `crediting`
 # for the duration is what stops a retry paying twice: the claim is the lock,
 # and it outlives the process that took it.
-DisputeStatus = Literal["open", "upheld", "crediting", "credited", "rejected"]
+#
+# Escrow v3 (S2-30) adds two: `resolving` while the arbiter's `resolve` is on
+# its way and its outcome unknown — reconciled by reading the hold, never by
+# guessing — and `refunded` once the chain paid any refund back to the buyer.
+# A v3 dispute goes open → resolving → refunded | rejected; `upheld`,
+# `crediting` and `credited` stay v2's platform-credit path.
+DisputeStatus = Literal["open", "upheld", "crediting", "credited", "rejected", "resolving", "refunded"]
 
 # How this store is named when its database cannot be reached: in the 503's
 # message, in the outage log line and as its key in `store_errors.store_health`.
@@ -97,7 +104,12 @@ SECONDS_PER_DAY = 86_400
 
 # The dispute states that still owe something, and so pin their settlement in
 # the in-memory store past its cap (see `InMemoryDisputeStore._is_pinned`).
-_UNFINISHED: frozenset[DisputeStatus] = frozenset({"open", "upheld", "crediting"})
+# `resolving` is one: a resolve whose outcome is not yet read from the chain.
+# Statuses that are not a verdict, so they never stamp `resolved_at`: a
+# dispute opened, or reopened after a resolve that did not land, and a v3
+# resolve still in flight (S2-30).
+_NOT_VERDICTS: frozenset[str] = frozenset({"open", "resolving"})
+_UNFINISHED: frozenset[DisputeStatus] = frozenset({"open", "upheld", "crediting", "resolving"})
 
 
 # Pool sizing for the Postgres store, taken from binding_store for the reasons
@@ -363,6 +375,86 @@ CREATE TABLE IF NOT EXISTS refund_claims (
     claimed_at  DOUBLE PRECISION NOT NULL
 );
 """
+
+# Escrow v3's holds (S2-30, ADR 0020): one row per paid step a v3 `settle`
+# wrote, mirroring `hold(hold_id)` on chain.
+#
+# The one MUTABLE table in this store, and deliberately so. `dispute_events`
+# and `workflow_settlements` are evidence and never change; a hold is a cache
+# of chain state that the chain itself serializes — every second move out of a
+# state is BadState on chain — so a compare-and-set UPDATE on `state` is safe,
+# and a receipt needs one indexed row per step rather than a fold over events.
+# The audit trail of a hold is the chain's own events, which the ingester
+# copies into `chain_events`.
+#
+# Keyed on (escrow, hold_id_hex): a hold id is sha256(auth ‖ index) and names
+# no escrow, so the same id can exist on both v3 instances (R-04's finding).
+# Money is BIGINT stroops — a hold is at most one step's price — and time is
+# the ledger's seconds, as the contract stores it. `release_after_estimated`
+# marks a window the backend could not read back at settle (a failed hold
+# read): the sweeper re-reads the hold before it releases anything.
+#
+# `release_attempts` and `last_error` are the sweeper's bookkeeping; while the
+# API is idle it keeps them in memory and writes them on the next activity
+# (OD-E20), so they can lag the chain and are never read as its state.
+#
+# The partial index serves the sweeper's one boot read, the holds that can
+# still move (held or disputed); the other two serve the receipt.
+_CREATE_ESCROW_HOLDS_SQL = """
+CREATE TABLE IF NOT EXISTS escrow_holds (
+    escrow           TEXT NOT NULL,
+    hold_id_hex      TEXT NOT NULL,
+    auth_id_hex      TEXT NOT NULL,
+    job_id_hex       TEXT NOT NULL,
+    task_id          TEXT NOT NULL,
+    step_index       INTEGER NOT NULL,
+    hold_index       INTEGER NOT NULL,
+    agent_id         TEXT NOT NULL,
+    owner            TEXT NOT NULL,
+    payer            TEXT NOT NULL,
+    amount_stroops   BIGINT NOT NULL CHECK (amount_stroops > 0),
+    release_after    BIGINT NOT NULL,
+    release_after_estimated BOOLEAN NOT NULL DEFAULT FALSE,
+    state            TEXT NOT NULL CHECK (state IN ('held', 'disputed', 'released', 'resolved')),
+    settle_tx        TEXT NOT NULL,
+    dispute_tx       TEXT,
+    reason_hash_hex  TEXT,
+    resolve_tx       TEXT,
+    refund_bps       INTEGER CHECK (refund_bps BETWEEN 0 AND 10000),
+    refund_stroops   BIGINT,
+    paid_stroops     BIGINT,
+    release_tx       TEXT,
+    release_attempts INTEGER NOT NULL DEFAULT 0,
+    last_error       TEXT,
+    updated_at       DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (escrow, hold_id_hex)
+);
+CREATE INDEX IF NOT EXISTS escrow_holds_open_idx
+    ON escrow_holds (release_after) WHERE state IN ('held', 'disputed');
+CREATE INDEX IF NOT EXISTS escrow_holds_job_idx
+    ON escrow_holds (job_id_hex, step_index);
+CREATE INDEX IF NOT EXISTS escrow_holds_task_idx
+    ON escrow_holds (task_id, step_index);
+"""
+
+# The text behind an on-chain `reason_hash` (S2-30). The buyer's reason never
+# goes on chain, only its sha256; this keeps the words, stashed when the
+# open_dispute transaction is BUILT, and read when the chain says the hold is
+# Disputed. A stash alone opens nothing. Keyed by the hash as well as the
+# hold, so a rebuilt transaction with other words never overwrites the words
+# a landed one committed to; a second identical stash is a no-op.
+_CREATE_DISPUTE_REASONS_SQL = """
+CREATE TABLE IF NOT EXISTS dispute_reasons (
+    escrow          TEXT NOT NULL,
+    hold_id_hex     TEXT NOT NULL,
+    reason_hash_hex TEXT NOT NULL,
+    payer           TEXT NOT NULL,
+    reason          TEXT NOT NULL,
+    created_at      DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (escrow, hold_id_hex, reason_hash_hex)
+);
+"""
+
 
 # The reconciliation queue, oldest claim first — every payout that started and
 # has not finished, which on this path means every buyer who may be waiting on
@@ -687,6 +779,10 @@ FOR UPDATE
 # at all, which used to drop a stray claim silently — this table blocks rather
 # than forgets, and a row nobody can account for is exactly the row an operator
 # has to see.
+#
+# `resolved_at` is the verdict's time, stamped once: `open` (a reopen) and
+# `resolving` (a v3 resolve in flight) are not verdicts and never stamp it
+# (S2-30; `_NOT_VERDICTS` is the in-memory twin).
 _APPEND_STATUS_SQL = """
 WITH latest AS (
     SELECT *
@@ -715,7 +811,10 @@ INSERT INTO dispute_events (
 SELECT latest.dispute_id, latest.job_id_hex, latest.task_id, latest.step_index,
        latest.agent_id, latest.payer, latest.reason, $2,
        latest.charged_usdc, latest.creditable_usdc, latest.opened_at,
-       COALESCE($6::double precision, latest.resolved_at, $7::double precision),
+       CASE WHEN $2 IN ('open', 'resolving')
+            THEN COALESCE($6::double precision, latest.resolved_at)
+            ELSE COALESCE($6::double precision, latest.resolved_at, $7::double precision)
+       END,
        COALESCE($3::text, latest.refund_tx),
        COALESCE($4::text, latest.rating_tx),
        COALESCE($5::text, latest.note),
@@ -1067,6 +1166,177 @@ class RefundClaim:
     claimed_at: float
 
 
+HoldState = Literal["held", "disputed", "released", "resolved"]
+_HOLD_STATES: frozenset[str] = frozenset({"held", "disputed", "released", "resolved"})
+
+# The columns a hold row carries, in the order every hold statement names them.
+_HOLD_COLUMNS = (
+    "escrow",
+    "hold_id_hex",
+    "auth_id_hex",
+    "job_id_hex",
+    "task_id",
+    "step_index",
+    "hold_index",
+    "agent_id",
+    "owner",
+    "payer",
+    "amount_stroops",
+    "release_after",
+    "release_after_estimated",
+    "state",
+    "settle_tx",
+    "dispute_tx",
+    "reason_hash_hex",
+    "resolve_tx",
+    "refund_bps",
+    "refund_stroops",
+    "paid_stroops",
+    "release_tx",
+    "release_attempts",
+    "last_error",
+    "updated_at",
+)
+
+# The fields `cas_hold_state` may change beside the state. Named, never `**`
+# anything: the identity of a hold (its escrow, id, step, owner and amount) is
+# what the chain wrote at settle and never changes.
+_HOLD_MUTABLE = (
+    "release_after",
+    "release_after_estimated",
+    "dispute_tx",
+    "reason_hash_hex",
+    "resolve_tx",
+    "refund_bps",
+    "refund_stroops",
+    "paid_stroops",
+    "release_tx",
+    "release_attempts",
+    "last_error",
+)
+
+
+@dataclass(frozen=True)
+class HoldRow:
+    """One escrow v3 hold as `escrow_holds` mirrors it (S2-30).
+
+    `state` is the chain's as last read — lowercase, the BE's mapping of the
+    contract's u32 — and never ahead of it: every move is written after the
+    chain confirmed it. Money is int stroops and `release_after` the ledger's
+    seconds. `refund_bps`, `refund_stroops` and `paid_stroops` are set once a
+    disputed hold is resolved, from the hold read back after the resolve.
+    """
+
+    escrow: str
+    hold_id_hex: str
+    auth_id_hex: str
+    job_id_hex: str
+    task_id: str
+    step_index: int
+    hold_index: int
+    agent_id: str
+    owner: str
+    payer: str
+    amount_stroops: int
+    release_after: int
+    release_after_estimated: bool
+    state: HoldState
+    settle_tx: str
+    updated_at: float
+    dispute_tx: str | None = None
+    reason_hash_hex: str | None = None
+    resolve_tx: str | None = None
+    refund_bps: int | None = None
+    refund_stroops: int | None = None
+    paid_stroops: int | None = None
+    release_tx: str | None = None
+    release_attempts: int = 0
+    last_error: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.state not in _HOLD_STATES:
+            raise ValueError(f"unknown hold state {self.state!r}")
+
+    def values(self) -> tuple[Any, ...]:
+        """The row's values in `_HOLD_COLUMNS` order."""
+        return tuple(getattr(self, column) for column in _HOLD_COLUMNS)
+
+
+def _hold_from_row(row: Any) -> HoldRow:
+    """A `HoldRow` from a database row. BIGINT and INTEGER arrive as int already."""
+
+    def maybe_int(value: Any) -> int | None:
+        return None if value is None else int(value)
+
+    return HoldRow(
+        escrow=row["escrow"],
+        hold_id_hex=row["hold_id_hex"],
+        auth_id_hex=row["auth_id_hex"],
+        job_id_hex=row["job_id_hex"],
+        task_id=row["task_id"],
+        step_index=int(row["step_index"]),
+        hold_index=int(row["hold_index"]),
+        agent_id=row["agent_id"],
+        owner=row["owner"],
+        payer=row["payer"],
+        amount_stroops=int(row["amount_stroops"]),
+        release_after=int(row["release_after"]),
+        release_after_estimated=bool(row["release_after_estimated"]),
+        state=row["state"],
+        settle_tx=row["settle_tx"],
+        updated_at=float(row["updated_at"]),
+        dispute_tx=row["dispute_tx"],
+        reason_hash_hex=row["reason_hash_hex"],
+        resolve_tx=row["resolve_tx"],
+        refund_bps=maybe_int(row["refund_bps"]),
+        refund_stroops=maybe_int(row["refund_stroops"]),
+        paid_stroops=maybe_int(row["paid_stroops"]),
+        release_tx=row["release_tx"],
+        release_attempts=int(row["release_attempts"]),
+        last_error=row["last_error"],
+    )
+
+
+_HOLD_SELECT = "SELECT " + ", ".join(_HOLD_COLUMNS) + " FROM escrow_holds"
+
+# A late record of the same hold (a reconciled settle, a second process) is a
+# no-op: the first row stays, and the chain decides its state from there.
+_INSERT_HOLD_SQL = (
+    "INSERT INTO escrow_holds ("
+    + ", ".join(_HOLD_COLUMNS)
+    + ") VALUES ("
+    + ", ".join(f"${i}" for i in range(1, len(_HOLD_COLUMNS) + 1))
+    + ") ON CONFLICT (escrow, hold_id_hex) DO NOTHING"
+)
+_SELECT_HOLD_SQL = _HOLD_SELECT + " WHERE escrow = $1 AND hold_id_hex = $2"
+# One step has at most one hold: one payout per paid step is the v3 rule
+# (`_payout_plan(merge=False)`), so the step's newest row is its hold.
+_SELECT_HOLD_FOR_STEP_SQL = _HOLD_SELECT + " WHERE job_id_hex = $1 AND step_index = $2 ORDER BY updated_at DESC LIMIT 1"
+_SELECT_HOLDS_FOR_TASK_SQL = _HOLD_SELECT + " WHERE task_id = $1 ORDER BY step_index, escrow"
+_SELECT_OPEN_HOLDS_SQL = _HOLD_SELECT + " WHERE state IN ('held', 'disputed') ORDER BY release_after, hold_id_hex"
+
+# The compare-and-set every hold move goes through. `$3` is the states the
+# caller read; a row no longer in one of them is someone else's move, and
+# RETURNING nothing tells the caller so. Each mutable field is written only
+# when named (`$k` NULL keeps the column), so a move never erases what an
+# earlier one recorded — the dispute's hash survives the resolve.
+_CAS_HOLD_SQL = (
+    "UPDATE escrow_holds SET state = $4, updated_at = $5, "
+    + ", ".join(f"{column} = COALESCE(${i}, {column})" for i, column in enumerate(_HOLD_MUTABLE, start=6))
+    + " WHERE escrow = $1 AND hold_id_hex = $2 AND state = ANY($3::text[]) RETURNING "
+    + ", ".join(_HOLD_COLUMNS)
+)
+
+_INSERT_REASON_SQL = """
+INSERT INTO dispute_reasons (escrow, hold_id_hex, reason_hash_hex, payer, reason, created_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (escrow, hold_id_hex, reason_hash_hex) DO NOTHING
+"""
+_SELECT_REASON_SQL = """
+SELECT reason FROM dispute_reasons WHERE escrow = $1 AND hold_id_hex = $2 AND reason_hash_hex = $3
+"""
+
+
 def new_dispute_id() -> str:
     """A dispute id: 128 random bits, so `GET /api/disputes/{id}` needs no account.
 
@@ -1149,6 +1419,43 @@ class DisputeStore(Protocol):
 
     async def list_refund_claims(self) -> tuple[RefundClaim, ...]: ...
 
+    async def record_holds(self, rows: Sequence[HoldRow]) -> None:
+        """Mirror the holds one v3 settle wrote. A hold already recorded is kept as it is."""
+        ...
+
+    async def get_hold(self, escrow: str, hold_id_hex: str) -> HoldRow | None: ...
+
+    async def hold_for_step(self, job_id_hex: str, step_index: int) -> HoldRow | None: ...
+
+    async def holds_for_task(self, task_id: str) -> tuple[HoldRow, ...]: ...
+
+    async def open_holds(self) -> tuple[HoldRow, ...]:
+        """Every hold still `held` or `disputed`, soonest due first: the sweeper's boot read."""
+        ...
+
+    async def cas_hold_state(
+        self,
+        escrow: str,
+        hold_id_hex: str,
+        *,
+        expected: tuple[HoldState, ...],
+        new: HoldState,
+        updated_at: float | None = None,
+        **fields: Any,
+    ) -> HoldRow | None:
+        """Move a hold from one of `expected` to `new`, setting the named `_HOLD_MUTABLE` fields.
+
+        None when the hold is unknown or no longer in an expected state. A
+        field named None keeps its value.
+        """
+        ...
+
+    async def stash_reason(
+        self, escrow: str, hold_id_hex: str, reason_hash_hex: str, payer: str, reason: str, *, created_at: float
+    ) -> None: ...
+
+    async def reason_for(self, escrow: str, hold_id_hex: str, reason_hash_hex: str) -> str | None: ...
+
     async def close(self) -> None: ...
 
 
@@ -1161,6 +1468,18 @@ def _named_or_kept(named: _T | None, kept: _T) -> _T:
     `is not None`, never truthiness: False and 0.0 are answers to record.
     """
     return named if named is not None else kept
+
+
+def _hold_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    """The `_HOLD_MUTABLE` values a hold move names, all of them, None for the unnamed.
+
+    A name outside the list is a programming error and raises, rather than
+    being dropped by one store and written by the other.
+    """
+    unknown = set(fields) - set(_HOLD_MUTABLE)
+    if unknown:
+        raise TypeError(f"not a mutable hold field: {sorted(unknown)}")
+    return {column: fields.get(column) for column in _HOLD_MUTABLE}
 
 
 class InMemoryDisputeStore:
@@ -1192,6 +1511,11 @@ class InMemoryDisputeStore:
         # hermetic suite cannot find. Insertion order is claim order, which is
         # the order a reconciliation queue is read in.
         self._refund_claims: dict[str, float] = {}
+        # Escrow v3's hold mirror and reason stash (S2-30), keyed as their
+        # tables are. A job's finished holds leave with the job (`_drop_job`);
+        # an open one is chain money still moving and is kept.
+        self._holds: dict[tuple[str, str], HoldRow] = {}
+        self._reasons: dict[tuple[str, str, str], str] = {}
 
     def _drop_job(self, job_id_hex: str, what: str) -> None:
         """Forget a job's disputes — and the refund claims over them — at once.
@@ -1204,6 +1528,9 @@ class InMemoryDisputeStore:
         for dispute_id in dropped:
             self._disputes.pop(dispute_id, None)
             self._refund_claims.pop(dispute_id, None)
+        for key, hold in list(self._holds.items()):
+            if hold.job_id_hex == job_id_hex and hold.state not in ("held", "disputed"):
+                del self._holds[key]
         logger.warning(
             "in-memory dispute store full (%d): dropped %s %s with its disputes %s —"
             " its window can no longer be honoured; set DATABASE_URL to persist settlements and disputes",
@@ -1383,7 +1710,11 @@ class InMemoryDisputeStore:
             refund_tx=_named_or_kept(refund_tx, current.refund_tx),
             rating_tx=_named_or_kept(rating_tx, current.rating_tx),
             note=_named_or_kept(note, current.note),
-            resolved_at=_named_or_kept(resolved_at, _named_or_kept(current.resolved_at, now)),
+            # `_APPEND_STATUS_SQL`'s CASE: only a verdict stamps the time.
+            resolved_at=_named_or_kept(
+                resolved_at,
+                current.resolved_at if status in _NOT_VERDICTS else _named_or_kept(current.resolved_at, now),
+            ),
             credited_usdc=_named_or_kept(credited_usdc, current.credited_usdc),
             inflight_usdc=_named_or_kept(inflight_usdc, current.inflight_usdc),
             updated_at=now,
@@ -1487,6 +1818,61 @@ class InMemoryDisputeStore:
         return tuple(
             RefundClaim(dispute_id=dispute_id, claimed_at=at) for dispute_id, at in self._refund_claims.items()
         )
+
+    async def record_holds(self, rows: Sequence[HoldRow]) -> None:
+        for row in rows:
+            self._holds.setdefault((row.escrow, row.hold_id_hex), row)
+
+    async def get_hold(self, escrow: str, hold_id_hex: str) -> HoldRow | None:
+        return self._holds.get((escrow, hold_id_hex))
+
+    async def hold_for_step(self, job_id_hex: str, step_index: int) -> HoldRow | None:
+        found = [h for h in self._holds.values() if h.job_id_hex == job_id_hex and h.step_index == step_index]
+        return max(found, key=lambda h: h.updated_at) if found else None
+
+    async def holds_for_task(self, task_id: str) -> tuple[HoldRow, ...]:
+        return tuple(
+            sorted((h for h in self._holds.values() if h.task_id == task_id), key=lambda h: (h.step_index, h.escrow))
+        )
+
+    async def open_holds(self) -> tuple[HoldRow, ...]:
+        return tuple(
+            sorted(
+                (h for h in self._holds.values() if h.state in ("held", "disputed")),
+                key=lambda h: (h.release_after, h.hold_id_hex),
+            )
+        )
+
+    async def cas_hold_state(
+        self,
+        escrow: str,
+        hold_id_hex: str,
+        *,
+        expected: tuple[HoldState, ...],
+        new: HoldState,
+        updated_at: float | None = None,
+        **fields: Any,
+    ) -> HoldRow | None:
+        named = _hold_fields(fields)
+        current = self._holds.get((escrow, hold_id_hex))
+        if current is None or current.state not in expected:
+            return None
+        moved = replace(
+            current,
+            state=new,
+            updated_at=time.time() if updated_at is None else updated_at,
+            **{k: v for k, v in named.items() if v is not None},
+        )
+        self._holds[(escrow, hold_id_hex)] = moved
+        return moved
+
+    async def stash_reason(
+        self, escrow: str, hold_id_hex: str, reason_hash_hex: str, payer: str, reason: str, *, created_at: float
+    ) -> None:
+        self._reasons.setdefault((escrow, hold_id_hex, reason_hash_hex), reason)
+
+    async def reason_for(self, escrow: str, hold_id_hex: str, reason_hash_hex: str) -> str | None:
+        return self._reasons.get((escrow, hold_id_hex, reason_hash_hex))
 
     async def close(self) -> None:
         """Nothing to release — kept so the seam is one shape, not two."""
@@ -1651,7 +2037,7 @@ class PostgresDisputeStore:
                 # own rationale above it. asyncpg runs argument-less queries
                 # through the simple protocol, which is what lets one execute()
                 # carry a table and its indexes together.
-                # All three in one transaction under the DDL lock, so a deploy's
+                # All of them in one transaction under the DDL lock, so a deploy's
                 # old and new process cannot race each other's CREATEs.
                 await create_schema(
                     pool,
@@ -1659,6 +2045,8 @@ class PostgresDisputeStore:
                     _CREATE_SETTLEMENTS_SQL,
                     _CREATE_DISPUTES_SQL,
                     _CREATE_REFUND_CLAIMS_SQL,
+                    _CREATE_ESCROW_HOLDS_SQL,
+                    _CREATE_DISPUTE_REASONS_SQL,
                     timeout=_POOL_COMMAND_TIMEOUT,
                     acquire_timeout=_POOL_ACQUIRE_TIMEOUT,
                 )
@@ -1998,6 +2386,86 @@ class PostgresDisputeStore:
         pool = await self._ready_pool()
         rows = await pool.fetch(_SELECT_REFUND_CLAIMS_SQL, timeout=_POOL_COMMAND_TIMEOUT)
         return tuple(RefundClaim(dispute_id=row["dispute_id"], claimed_at=float(row["claimed_at"])) for row in rows)
+
+    @outage_boundary(STORE_NAME)
+    async def record_holds(self, rows: Sequence[HoldRow]) -> None:
+        if not rows:
+            return
+        pool = await self._ready_pool()
+        await pool.executemany(_INSERT_HOLD_SQL, [row.values() for row in rows], timeout=_POOL_COMMAND_TIMEOUT)
+
+    @outage_boundary(STORE_NAME)
+    async def get_hold(self, escrow: str, hold_id_hex: str) -> HoldRow | None:
+        pool = await self._ready_pool()
+        row = await pool.fetchrow(_SELECT_HOLD_SQL, escrow, hold_id_hex, timeout=_POOL_COMMAND_TIMEOUT)
+        return None if row is None else _hold_from_row(row)
+
+    @outage_boundary(STORE_NAME)
+    async def hold_for_step(self, job_id_hex: str, step_index: int) -> HoldRow | None:
+        pool = await self._ready_pool()
+        row = await pool.fetchrow(_SELECT_HOLD_FOR_STEP_SQL, job_id_hex, step_index, timeout=_POOL_COMMAND_TIMEOUT)
+        return None if row is None else _hold_from_row(row)
+
+    @outage_boundary(STORE_NAME)
+    async def holds_for_task(self, task_id: str) -> tuple[HoldRow, ...]:
+        pool = await self._ready_pool()
+        rows = await pool.fetch(_SELECT_HOLDS_FOR_TASK_SQL, task_id, timeout=_POOL_COMMAND_TIMEOUT)
+        return tuple(_hold_from_row(row) for row in rows)
+
+    @outage_boundary(STORE_NAME)
+    async def open_holds(self) -> tuple[HoldRow, ...]:
+        pool = await self._ready_pool()
+        rows = await pool.fetch(_SELECT_OPEN_HOLDS_SQL, timeout=_POOL_COMMAND_TIMEOUT)
+        return tuple(_hold_from_row(row) for row in rows)
+
+    @outage_boundary(STORE_NAME)
+    async def cas_hold_state(
+        self,
+        escrow: str,
+        hold_id_hex: str,
+        *,
+        expected: tuple[HoldState, ...],
+        new: HoldState,
+        updated_at: float | None = None,
+        **fields: Any,
+    ) -> HoldRow | None:
+        named = _hold_fields(fields)
+        pool = await self._ready_pool()
+        row = await pool.fetchrow(
+            _CAS_HOLD_SQL,
+            escrow,
+            hold_id_hex,
+            list(expected),
+            new,
+            time.time() if updated_at is None else updated_at,
+            *named.values(),
+            timeout=_POOL_COMMAND_TIMEOUT,
+        )
+        return None if row is None else _hold_from_row(row)
+
+    @outage_boundary(STORE_NAME)
+    async def stash_reason(
+        self, escrow: str, hold_id_hex: str, reason_hash_hex: str, payer: str, reason: str, *, created_at: float
+    ) -> None:
+        pool = await self._ready_pool()
+        await pool.execute(
+            _INSERT_REASON_SQL,
+            escrow,
+            hold_id_hex,
+            reason_hash_hex,
+            payer,
+            _storable(reason),
+            created_at,
+            timeout=_POOL_COMMAND_TIMEOUT,
+        )
+
+    @outage_boundary(STORE_NAME)
+    async def reason_for(self, escrow: str, hold_id_hex: str, reason_hash_hex: str) -> str | None:
+        pool = await self._ready_pool()
+        row = await pool.fetchrow(
+            _SELECT_REASON_SQL, escrow, hold_id_hex, reason_hash_hex, timeout=_POOL_COMMAND_TIMEOUT
+        )
+        return None if row is None else str(row["reason"])
 
     async def close(self) -> None:
         # Under the SAME lock that creates the pool, because the two race. A

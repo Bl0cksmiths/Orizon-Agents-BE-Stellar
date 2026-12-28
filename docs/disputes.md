@@ -20,6 +20,58 @@ checking the claim against the code or the chain wants "The trust model",
 `docs/decisions/0008-refund-execution.md` and
 `docs/decisions/0009-dispute-rating.md` alongside them.
 
+**Runs settled on escrow v3** (a 32-byte auth id; ADR 0020) work differently
+from everything below, which describes escrow v2. Read
+"Escrow v3: disputes on chain" first for those.
+
+## Escrow v3: disputes on chain
+
+On escrow v3 each paid step is a **hold** in the escrow, not a payment yet.
+The operator is paid when the hold is released, after the dispute window
+(`release_after`, about 24 h after the settle). Until then:
+
+- **The buyer opens the dispute from their own wallet.**
+  `POST /api/stellar/build/open-dispute` returns an unsigned
+  `open_dispute(payer, hold_id, sha256(reason))`; the buyer signs it and
+  submits it through `/api/stellar/submit`. The backend records the dispute
+  once the hold reads Disputed. It refuses a v2 run (`dispute_offchain`),
+  anyone but the payer (`not_the_payer`), a second dispute of one step
+  (`duplicate_dispute`), a step with no hold (`step_not_settled`), a hold
+  already released or resolved (`hold_not_held`), and the last 60 s before
+  `release_after` (`dispute_window_closed`): a transaction landing at or past
+  it fails on chain. The signed-message dispute of v2 answers
+  `dispute_onchain` for a v3 run.
+- **The arbiter resolves it on chain.**
+  `POST /api/disputes/{id}/resolve` with `refund_bps` (0–10000) and a
+  **required** `note`, behind the operator key and `ARBITER_SIGNING_KEY`.
+  `refund_bps` of the hold goes back to the buyer and the rest to the
+  operator, in one transaction; the note's sha256 is recorded on chain and
+  the note is the buyer's answer. `uphold` answers `use_resolve` for a v3
+  dispute, and `reject` is `resolve` with 0 bps.
+- **The money comes from the hold**, never the platform's wallet, so
+  `DISPUTE_REFUNDS_ENABLED` and `MAX_REFUND_USDC` do not apply.
+
+The statuses are `open`, then `resolving` while the resolve is sent, then
+`refunded` (any refund) or `rejected` (0 bps). The outcome is read back from
+the hold, never guessed from an error: still Disputed returns the dispute to
+`open`; an unreadable hold leaves it `resolving`, and a later resolve call
+finishes it from the hold without sending again.
+
+The per-task read (`GET /api/tasks/{task_id}/disputes`) shows, for a v3
+settlement, `escrow_version: 3` and on each paid step its `hold_id_hex`,
+`hold_state` (`held`, `disputed`, `released`, `resolved`, or `release_due`
+for a held hold past `release_after` that is not yet released),
+`release_after`, `release_tx`, `dispute_tx`, `resolve_tx`, `refund_bps`,
+`held` (the hold's amount), `refund` and `paid_out` (the resolve's split);
+and on the settlement its `escrow_contract`, the escrow v3 instance its holds
+sit on.
+
+For operators: holds are mirrored in `escrow_holds` and buyers' reasons in
+`dispute_reasons`. The release sweeper (`RELEASE_SWEEPER_ENABLED`) releases
+each hold when due, and the hourly `release-sweep` GitHub job backs it up;
+`release` is permissionless, so either can run without the other. A hold
+disputed for more than 48 h is counted on `/readiness` under `escrow_v3`.
+
 ## The window
 
 **When a paid workflow settles, its buyer has 24 hours to dispute any step of

@@ -43,7 +43,7 @@ from . import (
     task_persistence,
 )
 from .binding_registry import resolve_worker
-from .dispute_store import OUTPUT_SUMMARY_MAX_CHARS, SettlementRecord, SettlementStep, get_dispute_store
+from .dispute_store import OUTPUT_SUMMARY_MAX_CHARS, HoldRow, SettlementRecord, SettlementStep, get_dispute_store
 from .orchestrator_svc import _is_listed
 
 logger = logging.getLogger(__name__)
@@ -743,7 +743,7 @@ async def _settle_paid_run(
     that did not confirm is appended to `pending_seals`.
     """
 
-    def _money_moved(settle_tx: str, moved: int) -> None:
+    def _money_moved(settle_tx: str | None, moved: int) -> None:
         # Called the moment the settle (v2) or charge (v1) CONFIRMS, before
         # the seal's own poll: the receipt is final, with the hash of what
         # moved and how much, from that instant. The seal's hash is added
@@ -752,6 +752,20 @@ async def _settle_paid_run(
         _finalize_task(task_id, status, run.charged, run.last_artifact, settle_tx, None)
         run.finalized = True
 
+    if run.succeeded == 0 and len(auth_id_hex) == 64:
+        # Escrow v3: the same full return, as an empty v3 settle, which
+        # `release_authorization` sends on the escrow the id names.
+        run.settle_attempted = True
+        run.charge_tx = await release_authorization(auth_id_hex, reason="nothing_delivered")
+        if run.charge_tx:
+            await _emit(
+                task_id,
+                start,
+                "cost",
+                f"x402 settle → nothing paid, custody released to the buyer · tx {run.charge_tx[:10]}…",
+                settlement="released",
+            )
+        return unsettled_job_id(task_id)
     if run.succeeded == 0 and await _escrow_version() >= 2:
         # v2 holds the buyer's funds in custody from `authorize`, so
         # "bill nothing" is not the same as "do nothing": an empty
@@ -1913,6 +1927,35 @@ async def _submit_release(auth_id_hex: str, job_id: bytes) -> tuple[SettlementSt
     return "unconfirmed", tx, f"status={status or 'missing'} tx {tx}"
 
 
+async def _submit_release_v3(auth_id_hex: str, job_id: bytes) -> tuple[SettlementState, str | None, str]:
+    """Submit an empty v3 `settle` on the v3 instance: the whole custody back to the payer.
+
+    `_submit_release`'s twin and its contract: never raises, `released` only
+    when it CONFIRMED. A refusal before the send is labelled with the v3 error
+    name for the log only (`escrow_v3.V3_ERRORS`): nothing was sent, so
+    nothing moved, whatever the number meant.
+    """
+    from ..stellar import client as sc
+    from . import escrow_v3
+
+    try:
+        contract = escrow_v3.v3_contract()
+        result = await escrow_v3.settle(contract, bytes.fromhex(auth_id_hex), job_id, [])
+    except sc.ContractError as e:
+        return "failed", None, f"refused: {escrow_v3.V3_ERRORS.get(e.code, f'contract error #{e.code}')}"
+    except sc.InFlightError as e:
+        return "unconfirmed", e.tx_hash, f"in flight: {e}"
+    except Exception as e:
+        return "failed", None, f"not submitted: {e}"
+    tx = result.get("hash")
+    status = str(result.get("status") or "")
+    if status == "SUCCESS" and tx:
+        return "released", tx, "confirmed"
+    if status == "FAILED":
+        return "failed", None, f"ledger rejected tx {tx}"
+    return "unconfirmed", tx, f"status={status or 'missing'} tx {tx}"
+
+
 async def release_authorization(auth_id_hex: str, *, reason: str) -> str | None:
     """Return a v2 authorization's whole custody to its payer. Never raises.
 
@@ -1936,8 +1979,13 @@ async def release_authorization(auth_id_hex: str, *, reason: str) -> str | None:
     retried, for `_settle_onchain`'s reason: a second settle of the same
     authorization is a replay at best and a race at worst.
     """
+    from . import escrow_v3
+
     try:
-        if await _escrow_version() < 2:
+        # The id's width is its escrow (S2-30): a 32-byte id is custody on the
+        # v3 instance, whatever version the configured escrow is.
+        v3 = escrow_v3.is_v3_auth(auth_id_hex)
+        if not v3 and await _escrow_version() < 2:
             logger.info(
                 "release of authorization %s (%s) skipped: escrow is v1, nothing is in custody", auth_id_hex, reason
             )
@@ -1950,9 +1998,12 @@ async def release_authorization(auth_id_hex: str, *, reason: str) -> str | None:
                 reason,
             )
             return None
-        if len(bytes.fromhex(auth_id_hex)) != 16:
-            raise ValueError("an authorization id is 16 bytes")
-        outcome, tx, detail = await _submit_release(auth_id_hex, secrets.token_bytes(16))
+        if v3:
+            outcome, tx, detail = await _submit_release_v3(auth_id_hex, secrets.token_bytes(16))
+        else:
+            if len(bytes.fromhex(auth_id_hex)) != 16:
+                raise ValueError("an authorization id is 16 bytes")
+            outcome, tx, detail = await _submit_release(auth_id_hex, secrets.token_bytes(16))
     except Exception as e:
         logger.exception("release of authorization %s (%s) NOT submitted: %s", auth_id_hex, reason, e)
         return None
@@ -1994,17 +2045,25 @@ async def _authorize_for_execute(plan: StoredPlan, auth_id_hex: str, payer: str)
     refusal there would only cost the live demo its runs.
     """
     from ..stellar import client as sc
+    from . import escrow_v3
 
-    if await _escrow_version() < 2:
-        return None
-    escrow = sc.contract_ids().payment_escrow
-    try:
-        auth = await asyncio.to_thread(sc.escrow_authorization, escrow, bytes.fromhex(auth_id_hex))
-    except Exception as e:
-        logger.warning("execute refused: authorization %s unreadable on %s: %s", auth_id_hex, escrow, e)
-        raise AuthorizationRefusedError(
-            503, "authorization_unreadable", "the authorization could not be read on-chain — try again shortly"
-        ) from e
+    if escrow_v3.is_v3_auth(auth_id_hex):
+        # The id's width is its escrow (S2-30): a v3 authorization is read on
+        # the v3 instance whatever the configured escrow's version is, and
+        # held to exactly the checks below, its `label` standing for v2's
+        # `agent_id`.
+        auth = await _read_v3_authorization(auth_id_hex)
+    else:
+        if await _escrow_version() < 2:
+            return None
+        escrow = sc.contract_ids().payment_escrow
+        try:
+            auth = await asyncio.to_thread(sc.escrow_authorization, escrow, bytes.fromhex(auth_id_hex))
+        except Exception as e:
+            logger.warning("execute refused: authorization %s unreadable on %s: %s", auth_id_hex, escrow, e)
+            raise AuthorizationRefusedError(
+                503, "authorization_unreadable", "the authorization could not be read on-chain — try again shortly"
+            ) from e
     if auth is None:
         raise AuthorizationRefusedError(404, "authorization_not_found", f"no such authorization — {_REAUTHORIZE}")
     if auth.payer != payer:
@@ -2048,6 +2107,36 @@ async def _authorize_for_execute(plan: StoredPlan, auth_id_hex: str, payer: str)
             f"this authorization expires before a run of this plan could be paid for — {_REAUTHORIZE}",
         )
     return auth.max_amount
+
+
+async def _read_v3_authorization(auth_id_hex: str) -> Any:
+    """A v3 authorization in v2's `EscrowAuthorization` shape (label as `agent_id`), or None when NotFound.
+
+    Raises `AuthorizationRefusedError` 503 `authorization_unreadable` for an
+    unset v3 escrow or a read that failed: nothing is guessed.
+    """
+    from ..stellar import client as sc
+    from . import escrow_v3
+
+    try:
+        contract = escrow_v3.v3_contract()
+        auth = await asyncio.to_thread(escrow_v3.read_authorization, contract, bytes.fromhex(auth_id_hex))
+    except Exception as e:
+        logger.warning("execute refused: v3 authorization %s unreadable: %s", auth_id_hex, e)
+        raise AuthorizationRefusedError(
+            503, "authorization_unreadable", "the authorization could not be read on-chain — try again shortly"
+        ) from e
+    if auth is None:
+        return None
+    return sc.EscrowAuthorization(
+        payer=auth.payer,
+        agent_id=auth.label,
+        max_amount=auth.max_amount,
+        spent=auth.spent,
+        expires_at=auth.expires_at,
+        revoked=auth.revoked,
+        settled=auth.settled,
+    )
 
 
 def _price_stroops(step: PlanStep) -> int:
@@ -2164,6 +2253,8 @@ def _payout_plan(
     unpaid_agents: Mapping[str, str],
     cap: int | None = None,
     payees: Mapping[str, str] | None = None,
+    *,
+    merge: bool = True,
 ) -> _PayoutPlan:
     """Build `settle`'s payouts from the steps that DELIVERED, and nothing else.
 
@@ -2197,6 +2288,10 @@ def _payout_plan(
     `payees` is each agent's confirmed owner, recorded on its paid steps so the
     receipt can say who was paid; an agent missing from it is paid all the
     same (the escrow resolves the owner itself), with no payee recorded.
+
+    `merge=False` is escrow v3's rule (S2-30): each payout becomes one hold,
+    and a hold is what a buyer disputes, so steps are never merged — a run
+    with more paid steps than one settle accepts is refused whole instead.
     """
     from ..stellar import client as sc
 
@@ -2210,6 +2305,10 @@ def _payout_plan(
         for index, agent_id, amount in paid:
             steps.append(_StepPayout(index, agent_id, amount, len(payouts), payee=payees.get(agent_id)))
             payouts.append(sc.Payout(agent_id, amount))
+    elif not merge:
+        raise _PayoutRefused(
+            f"{len(paid)} steps are paid, more than the {sc.MAX_SETTLE_PAYOUTS} holds one v3 settle writes"
+        )
     else:
         payouts = _merged_payouts(paid, payees, steps)
     return _PayoutPlan(tuple(payouts), tuple(sorted(steps, key=lambda s: s.step_index)), clamped, cap)
@@ -2357,6 +2456,40 @@ async def _v2_payouts_to_settle(
     held under the authorization's `max_amount` (read back from the chain
     unless `/execute` already read it) and under `MAX_CHARGE_USDC`. None when
     the settle must not go out, which has then already been said."""
+    return await _payouts_to_settle(
+        task_id, start, plan, escrow, delivered_steps, authorized_max, payer=payer, auth_id_hex=auth_id_hex, merge=True
+    )
+
+
+async def _v3_payouts_to_settle(
+    task_id: str,
+    start: float,
+    plan: StoredPlan,
+    escrow: str,
+    delivered_steps: frozenset[int],
+    authorized_max: int | None,
+    *,
+    payer: str,
+    auth_id_hex: str,
+) -> _PayoutPlan | None:
+    """`_v2_payouts_to_settle`'s checks for a v3 settle, with one payout (one hold) per paid step."""
+    return await _payouts_to_settle(
+        task_id, start, plan, escrow, delivered_steps, authorized_max, payer=payer, auth_id_hex=auth_id_hex, merge=False
+    )
+
+
+async def _payouts_to_settle(
+    task_id: str,
+    start: float,
+    plan: StoredPlan,
+    escrow: str,
+    delivered_steps: frozenset[int],
+    authorized_max: int | None,
+    *,
+    payer: str,
+    auth_id_hex: str,
+    merge: bool,
+) -> _PayoutPlan | None:
     from ..stellar import client as sc
 
     if authorized_max is None and delivered_steps:
@@ -2364,7 +2497,7 @@ async def _v2_payouts_to_settle(
         if authorized_max is None:
             return None
     payout_plan = await _v2_payout_plan(
-        task_id, start, plan, delivered_steps, authorized_max, payer=payer, auth_id_hex=auth_id_hex
+        task_id, start, plan, delivered_steps, authorized_max, payer=payer, auth_id_hex=auth_id_hex, merge=merge
     )
     if payout_plan is None:
         return None
@@ -2393,6 +2526,7 @@ async def _v2_payout_plan(
     *,
     payer: str,
     auth_id_hex: str,
+    merge: bool = True,
 ) -> _PayoutPlan | None:
     """The v2 settle's payouts, paid only to confirmed owners, or None when they
     cannot be built — refused, and the custody released, already."""
@@ -2402,7 +2536,7 @@ async def _v2_payout_plan(
             if delivered_steps
             else _SettleOwners(payees={}, unpaid={})
         )
-        return _payout_plan(plan, delivered_steps, owners.unpaid, authorized_max, owners.payees)
+        return _payout_plan(plan, delivered_steps, owners.unpaid, authorized_max, owners.payees, merge=merge)
     except _PayoutRefused as e:
         await _settle_refused(task_id, start, auth_id_hex, payer, str(e), "the payouts could not be built")
         return None
@@ -2436,6 +2570,25 @@ async def _report_payout_cuts(
         await _emit(task_id, start, "error", _UNPAID_FOR_OWNER[unpaid.unpaid_reason].format(agent=unpaid.agent_id))
 
 
+def _v3_escrow_authorization(contract: str, auth_id: bytes) -> Any:
+    """A v3 authorization in v2's `EscrowAuthorization` shape (label as `agent_id`), or None. Blocking."""
+    from ..stellar import client as sc
+    from . import escrow_v3
+
+    auth = escrow_v3.read_authorization(contract, auth_id)
+    if auth is None:
+        return None
+    return sc.EscrowAuthorization(
+        payer=auth.payer,
+        agent_id=auth.label,
+        max_amount=auth.max_amount,
+        spent=auth.spent,
+        expires_at=auth.expires_at,
+        revoked=auth.revoked,
+        settled=auth.settled,
+    )
+
+
 async def _read_authorized_max(
     task_id: str, start: float, plan: StoredPlan, escrow: str, *, payer: str, auth_id_hex: str
 ) -> int | None:
@@ -2448,8 +2601,9 @@ async def _read_authorized_max(
     """
     from ..stellar import client as sc
 
+    reader = _v3_escrow_authorization if len(auth_id_hex) == 64 else sc.escrow_authorization
     try:
-        auth = await asyncio.to_thread(sc.escrow_authorization, escrow, bytes.fromhex(auth_id_hex))
+        auth = await asyncio.to_thread(reader, escrow, bytes.fromhex(auth_id_hex))
     except Exception as e:
         await _settle_refused(
             task_id, start, auth_id_hex, payer, f"authorization unreadable: {e}", "the authorization is unreadable"
@@ -3318,6 +3472,7 @@ async def _record_settlement(
     output_summaries: Mapping[int, str | None],
     payout_plan: _PayoutPlan | None = None,
     receipts: list[bytes] | None = None,
+    window_closes_at: float | None = None,
 ) -> SettlementRecord | None:
     """Write the one record a dispute is later judged against (story 4.02).
 
@@ -3365,7 +3520,9 @@ async def _record_settlement(
     # Stamped, never recomputed on read: the buyer is told a closing time in
     # the trace below, and tuning DISPUTE_WINDOW_SECONDS afterwards must not
     # move the deadline for work that is already paid for.
-    window_closes_at = settled_at + settings.dispute_window_seconds
+    # A v3 settle passes the chain's own deadline, its earliest `release_after`.
+    if window_closes_at is None:
+        window_closes_at = settled_at + settings.dispute_window_seconds
 
     try:
         if payout_plan is not None:
@@ -3492,7 +3649,7 @@ async def _settle_and_record(
     delivered_steps: frozenset[int],
     output_summaries: Mapping[int, str | None],
     authorized_max: int | None = None,
-    on_money_moved: Callable[[str, int], None] | None = None,
+    on_money_moved: Callable[[str | None, int], None] | None = None,
     on_seal_pending: Callable[[_PendingSeal], None] | None = None,
 ) -> tuple[str | None, str | None, bytes | None]:
     """Charge, record the settlement, seal, then record the seal — in that order.
@@ -3517,7 +3674,24 @@ async def _settle_and_record(
     If that first write did not happen — the store failed it, or it was never
     asked — it is attempted once more after the seal, with everything then
     known. Returns what `_settle_onchain` returns.
+
+    A 32-byte auth id was authorized on escrow v3 (S2-30) and settles there,
+    whatever escrow the deployment's v2 id names: the run's own id is its
+    escrow, so a v2 run authorized before a flag flip still finishes on v2.
     """
+    if len(auth_id_hex) == 64:
+        return await _settle_and_record_v3(
+            task_id,
+            start,
+            plan,
+            payer=payer,
+            auth_id_hex=auth_id_hex,
+            delivered_steps=delivered_steps,
+            output_summaries=output_summaries,
+            authorized_max=authorized_max,
+            on_money_moved=on_money_moved,
+            on_seal_pending=on_seal_pending,
+        )
     if await _escrow_version() >= 2:
         return await _settle_and_record_v2(
             task_id,
@@ -3670,6 +3844,502 @@ async def _settle_and_record_v2(
         if on_seal_pending is not None:
             on_seal_pending(pending)
     return settle_tx, proof_tx, job_id
+
+
+# ── escrow v3 settle (S2-30, ADR 0020) ──────────────────────────────────
+# A v3 `settle` writes one Hold per payout, returns the unspent remainder at
+# once, and pays nobody yet: each hold is released to its operator when its
+# dispute window ends (the release sweeper), or split by the arbiter's
+# `resolve`. So a settle that confirmed leaves holds to mirror in
+# `escrow_holds`, a deadline the chain set, and nothing else to wait for.
+#
+# Every outcome that is not SUCCESS is READ from the chain, never inferred
+# from a contract error number: the SAC's #11 and #13 collide with v3's
+# WindowClosed and BadState. `authorization(auth).settled` says the settle
+# landed (adopt its holds), `revoked` says the buyer reclaimed first, and
+# neither says nothing moved (release the custody).
+
+
+def _v3_hold_rows(
+    task_id: str,
+    contract: str,
+    *,
+    payer: str,
+    auth_id_hex: str,
+    job_id: bytes,
+    settle_tx: str | None,
+    payout_plan: _PayoutPlan,
+    holds: list[tuple[bytes, Any]],
+    settled_at: float,
+) -> list[HoldRow]:
+    """The `escrow_holds` rows one settle wrote: `holds` is (hold id, the hold as read, or None) in payout order.
+
+    A hold that could not be read is mirrored from the payout, with its
+    `release_after` estimated from DISPUTE_WINDOW_SECONDS and flagged so: the
+    sweeper re-reads it before releasing, and the chain decides either way.
+    """
+    by_payout = {s.payout_index: s for s in payout_plan.steps if s.payout_index is not None}
+    estimated = int(settled_at + settings.dispute_window_seconds)
+    rows: list[HoldRow] = []
+    for index, (hold_id, hold) in enumerate(holds):
+        step = by_payout.get(index)
+        if step is None:
+            logger.error("task %s: v3 hold %s has no payout %d to map to a step", task_id, hold_id.hex()[:16], index)
+            continue
+        rows.append(
+            HoldRow(
+                escrow=contract,
+                hold_id_hex=hold_id.hex(),
+                auth_id_hex=auth_id_hex,
+                job_id_hex=job_id.hex(),
+                task_id=task_id,
+                step_index=step.step_index,
+                hold_index=index,
+                agent_id=step.agent_id,
+                owner=hold.owner if hold is not None else (step.payee or ""),
+                payer=payer,
+                amount_stroops=hold.amount if hold is not None else step.amount,
+                release_after=hold.release_after if hold is not None else estimated,
+                release_after_estimated=hold is None,
+                state=hold.state if hold is not None else "held",
+                settle_tx=settle_tx or "",
+                updated_at=settled_at,
+            )
+        )
+    return rows
+
+
+def _read_v3_holds(contract: str, ids: list[bytes]) -> list[tuple[bytes, Any]]:
+    """Each hold id with the hold as read, or None when the read failed. Blocking; never raises."""
+    from . import escrow_v3
+
+    holds: list[tuple[bytes, Any]] = []
+    for hold_id in ids:
+        try:
+            holds.append((hold_id, escrow_v3.read_hold(contract, hold_id)))
+        except Exception as e:
+            logger.warning("v3 hold %s unreadable after settle (%s); its window is estimated", hold_id.hex()[:16], e)
+            holds.append((hold_id, None))
+    return holds
+
+
+# Seal reconciliations of late v3 landings, held so they are not collected mid-flight.
+_late_seals: set[asyncio.Task[None]] = set()
+
+
+@dataclass
+class _V3Settle:
+    """One v3 settle and everything needed to record it, now or when the chain later shows it landed."""
+
+    task_id: str
+    start: float
+    plan: StoredPlan
+    contract: str
+    payer: str
+    auth_id_hex: str
+    job_id: bytes
+    payout_plan: _PayoutPlan
+    delivered_steps: frozenset[int]
+    output_summaries: Mapping[int, str | None]
+    on_money_moved: Callable[[str | None, int], None] | None = None
+    # The hash of a settle that went out and did not confirm: the one that
+    # landed, when the chain later shows this settle's job id.
+    inflight_tx: str | None = None
+    # What `land` has done, so a second landing (a double adopt) repeats none of it.
+    recorded: SettlementRecord | None = None
+    landed: bool = False
+    proof_tx: str | None = None
+
+    @property
+    def auth_id(self) -> bytes:
+        return bytes.fromhex(self.auth_id_hex)
+
+    async def submit(self) -> dict[str, Any]:
+        from . import escrow_v3
+
+        return await escrow_v3.settle(self.contract, self.auth_id, self.job_id, list(self.payout_plan.payouts))
+
+    async def chain_state(self) -> Literal["settled", "revoked", "open"] | None:
+        """What `authorization(auth)` says now; None when it cannot be read."""
+        from . import escrow_v3
+
+        try:
+            auth = await asyncio.to_thread(escrow_v3.read_authorization, self.contract, self.auth_id)
+        except Exception as e:
+            logger.warning(
+                "task %s: v3 authorization %s unreadable after settle (%s)", self.task_id, self.auth_id_hex, e
+            )
+            return None
+        if auth is None:
+            return None
+        if auth.settled:
+            return "settled"
+        return "revoked" if auth.revoked else "open"
+
+    async def record(
+        self, settle_tx: str | None, holds: list[tuple[bytes, Any]], *, job_id: bytes | None = None
+    ) -> SettlementRecord | None:
+        """Record the settlement, mirror its holds, and hand them to the sweeper."""
+        from . import release_sweeper
+
+        job = job_id or self.job_id
+        rows = _v3_hold_rows(
+            self.task_id,
+            self.contract,
+            payer=self.payer,
+            auth_id_hex=self.auth_id_hex,
+            job_id=job,
+            settle_tx=settle_tx,
+            payout_plan=self.payout_plan,
+            holds=holds,
+            settled_at=time.time(),
+        )
+        record = await _record_settlement(
+            self.task_id,
+            self.start,
+            self.plan,
+            payer=self.payer,
+            auth_id_hex=self.auth_id_hex,
+            job_id=job,
+            charge_tx=settle_tx,
+            proof_tx=None,
+            total_usdc=self.payout_plan.total / reputation_svc.STROOPS_PER_USDC,
+            delivered_steps=self.delivered_steps,
+            output_summaries=self.output_summaries,
+            payout_plan=self.payout_plan,
+            receipts=[hold_id for hold_id, _ in holds] or None,
+            window_closes_at=float(min(r.release_after for r in rows)) if rows else None,
+        )
+        if rows:
+            try:
+                await get_dispute_store().record_holds(rows)
+            except Exception as e:
+                # The sweeper still releases them from memory, and the hourly
+                # job from the chain; only the receipt's hold view is missing.
+                logger.exception(
+                    "task %s: %d v3 hold(s) NOT recorded: %s (auth %s, settle_tx %s)",
+                    self.task_id,
+                    len(rows),
+                    e,
+                    self.auth_id_hex,
+                    settle_tx,
+                )
+            release_sweeper.schedule(rows)
+        return record
+
+    async def land(
+        self,
+        settle_tx: str | None,
+        holds: list[tuple[bytes, Any]],
+        *,
+        job_id: bytes | None = None,
+        on_seal_pending: Callable[[_PendingSeal], None] | None = None,
+    ) -> str | None:
+        """A settle that landed, on time or late: record it, tell the run, seal it. Returns the seal's hash.
+
+        Idempotent: a second landing of one settle records nothing and tells
+        nothing again, and seals only if no seal has confirmed yet — where the
+        registry's AlreadyExists is the answer that it is done.
+        """
+        job = job_id or self.job_id
+        if not self.landed:
+            self.landed = True
+            self.recorded = await self.record(settle_tx, holds, job_id=job)
+            if self.on_money_moved is not None:
+                self.on_money_moved(settle_tx, self.payout_plan.total)
+        if self.proof_tx is None:
+            self.proof_tx = await self.seal(job, [hold_id for hold_id, _ in holds], on_seal_pending=on_seal_pending)
+        return self.proof_tx
+
+    async def seal(
+        self, job_id: bytes, ids: list[bytes], *, on_seal_pending: Callable[[_PendingSeal], None] | None
+    ) -> str | None:
+        """Seal the job exactly as an on-time settle is sealed; the seal's hash, or None when it did not confirm.
+
+        OD-E3: the attestation carries each hold by its first 16 bytes, where a
+        v2 seal carries the 16-byte receipt. A seal the registry refuses as
+        AlreadyExists is a job already attested: done. One that did not
+        confirm is handed to the run to reconcile, or, once the run is over
+        (a late landing), reconciled in the background.
+        """
+        from ..stellar import client as sc
+
+        release = not self.payout_plan.payouts
+        kind: SealKind = "delivery_only" if release else "paid"
+        sealed_agents = _sealed_agents(self.plan, self.delivered_steps, self.payout_plan, release=release)
+        settler = sc._signer_keypair().public_key
+        args = _v2_seal_args(
+            self.plan, settler, job_id, self.payer, sealed_agents, [i[:16] for i in ids], self.payout_plan.total
+        )
+        total_usdc = self.payout_plan.total / reputation_svc.STROOPS_PER_USDC
+        _note_seal(self.task_id, "pending", kind=kind)
+        seal_tx, submission = await _submit_seal(args)
+        if submission is None or submission.outcome == "already_sealed":
+            await _sealed(
+                self.task_id, self.start, seal_tx, agents=len(sealed_agents), total_usdc=total_usdc, kind=kind
+            )
+            if seal_tx is not None and self.recorded is not None:
+                await _record_proof(self.task_id, self.recorded, seal_tx)
+            return seal_tx
+        pending = _PendingSeal(
+            job_id=job_id,
+            args=args,
+            agents=len(sealed_agents),
+            total_usdc=total_usdc,
+            kind=kind,
+            submissions=[submission],
+            record=self.recorded,
+        )
+        if on_seal_pending is not None:
+            await _hand_off_v2_seal(
+                self.task_id,
+                self.start,
+                pending,
+                on_seal_pending,
+                total=self.payout_plan.total,
+                settle_tx=self.recorded.charge_tx if self.recorded is not None else None,
+                auth_id_hex=self.auth_id_hex,
+                payer=self.payer,
+            )
+        else:
+            logger.warning("task %s: late v3 seal %s did not confirm; reconciling", self.task_id, submission.outcome)
+            task = asyncio.create_task(_reconcile_seal(self.task_id, self.start, pending))
+            _late_seals.add(task)
+            task.add_done_callback(_late_seals.discard)
+        return None
+
+    async def adopt(self, settle_tx: str | None) -> tuple[bytes, str | None]:
+        """Land a settle the chain says landed, from its holds as read back: (its job id, the seal's hash)."""
+        from . import escrow_v3
+
+        ids = await asyncio.to_thread(escrow_v3.holds_of, self.contract, self.auth_id)
+        holds = await asyncio.to_thread(_read_v3_holds, self.contract, ids)
+        read = [h for _, h in holds if h is not None]
+        job = read[0].job_id if read else self.job_id
+        return job, await self.land(settle_tx, holds, job_id=job)
+
+    async def adopt_late(self, holds: list[Any]) -> None:
+        """`release_sweeper.check_settle_later`'s callback: the unconfirmed settle landed."""
+        ordered = sorted(holds, key=lambda h: h.index)
+        job = ordered[0].job_id if ordered else self.job_id
+        # The hash that went out is the one that landed only if the holds carry its job id.
+        tx = self.inflight_tx if job == self.job_id else None
+        proof = await self.land(tx, [(h.hold_id, h) for h in ordered], job_id=job)
+        logger.warning(
+            "task %s: unconfirmed v3 settle LANDED (auth %s, tx %s): %d hold(s) recorded, seal %s",
+            self.task_id,
+            self.auth_id_hex,
+            tx,
+            len(ordered),
+            proof or "not confirmed yet",
+        )
+
+    def check_later(self, inflight_tx: str | None = None) -> None:
+        from . import release_sweeper
+
+        if inflight_tx is not None:
+            self.inflight_tx = inflight_tx
+        release_sweeper.check_settle_later(self.contract, self.auth_id_hex, self.task_id, on_settled=self.adopt_late)
+
+    async def retry(self) -> bool:
+        """`release_sweeper.retry_later`'s attempt after a busy channel pool: True once there is an answer."""
+        from ..stellar import channels
+        from ..stellar import client as sc
+        from . import release_sweeper
+
+        try:
+            answer = await self.submit()
+        except channels.ChannelBusyError:
+            return False
+        except sc.InFlightError as e:
+            self.check_later(e.tx_hash)
+            return True
+        except Exception as e:
+            logger.warning("task %s: retried v3 settle refused (%s); reading the authorization", self.task_id, e)
+            answer = {}
+        tx = answer.get("hash")
+        # The sweeper runs this on its own clock, so its database writes wait
+        # for the API to be in use (OD-E20), as every sweeper write does.
+        if answer.get("status") == "SUCCESS" and isinstance(tx, str):
+            ids = sc.hold_ids(answer.get("result")) or []
+            holds = await asyncio.to_thread(_read_v3_holds, self.contract, ids)
+
+            async def _land() -> None:
+                await self.land(tx, holds)
+
+            await release_sweeper.write_when_active(f"task {self.task_id} retried v3 settle", _land)
+            logger.info("task %s: v3 settle landed on retry · tx %s", self.task_id, tx)
+            return True
+        state_now = await self.chain_state()
+        if state_now == "settled":
+
+            async def _adopt() -> None:
+                await self.adopt(None)
+
+            await release_sweeper.write_when_active(f"task {self.task_id} adopted v3 settle", _adopt)
+        elif state_now == "open":
+            await release_authorization(self.auth_id_hex, reason="settle_not_submitted")
+        elif state_now is None:
+            self.check_later()
+        return True
+
+    async def give_up(self) -> None:
+        logger.error("task %s: v3 settle still busy after every retry; releasing the custody", self.task_id)
+        await release_authorization(self.auth_id_hex, reason="settle_busy")
+
+
+async def _settle_and_record_v3(
+    task_id: str,
+    start: float,
+    plan: StoredPlan,
+    *,
+    payer: str,
+    auth_id_hex: str,
+    delivered_steps: frozenset[int],
+    output_summaries: Mapping[int, str | None],
+    authorized_max: int | None,
+    on_money_moved: Callable[[str | None, int], None] | None = None,
+    on_seal_pending: Callable[[_PendingSeal], None] | None = None,
+) -> tuple[str | None, str | None, bytes | None]:
+    """`_settle_and_record`'s order on escrow v3: settle, record the settlement and its holds, seal.
+
+    Returns (settle_tx, proof_tx, job_id) like the v2 path, a hash only for a
+    settle that CONFIRMED. On a busy channel pool the same settle is retried
+    by the sweeper at +60 s, +5 min and +30 min, then the custody is released;
+    on an unconfirmed one the sweeper reads the authorization at those times
+    and lands it if it did. Every landing — on time, late, or read back after
+    an answer that was not SUCCESS — is recorded, told to the run and sealed
+    once (`_V3Settle.land`).
+    """
+    from ..stellar import channels
+    from ..stellar import client as sc
+    from . import escrow_v3, release_sweeper
+
+    if not settings.stellar_signing_key:
+        logger.error(
+            "task %s: STELLAR_SIGNING_KEY not set — skipping on-chain settle/seal "
+            "(auth %s, payer %s, %d steps delivered)",
+            task_id,
+            auth_id_hex,
+            payer,
+            len(delivered_steps),
+        )
+        await _emit(
+            task_id, start, "error", "STELLAR_SIGNING_KEY not set — skipping on-chain settle/seal", settlement="failed"
+        )
+        return (None, None, None)
+    try:
+        contract = escrow_v3.v3_contract()
+    except escrow_v3.EscrowV3NotConfigured:
+        logger.error("task %s: v3 settle NOT submitted — ESCROW_V3_CONTRACT is unset (auth %s)", task_id, auth_id_hex)
+        await _emit(task_id, start, "error", _SETTLEMENT_FAILED_LINE, settlement="failed")
+        return (None, None, None)
+    payout_plan = await _v3_payouts_to_settle(
+        task_id, start, plan, contract, delivered_steps, authorized_max, payer=payer, auth_id_hex=auth_id_hex
+    )
+    if payout_plan is None:
+        return (None, None, None)
+    run = _V3Settle(
+        task_id,
+        start,
+        plan,
+        contract,
+        payer,
+        auth_id_hex,
+        secrets.token_bytes(16),
+        payout_plan,
+        delivered_steps,
+        output_summaries,
+        on_money_moved=on_money_moved,
+    )
+    release = not payout_plan.payouts
+
+    error: Exception | None = None
+    try:
+        answer = await run.submit()
+    except channels.ChannelBusyError:
+        release_sweeper.retry_later(f"v3 settle of task {task_id}", run.retry, run.give_up)
+        logger.warning("task %s: every channel is busy; the v3 settle is retried in 60 s", task_id)
+        await _emit(
+            task_id, start, "error", "settlement delayed — every channel is busy, retrying", settlement="unconfirmed"
+        )
+        return (None, None, None)
+    except sc.InFlightError as e:
+        run.check_later(e.tx_hash)
+        logger.error(
+            "task %s: v3 settle is UNCONFIRMED and MAY STILL SETTLE (hash %s, auth %s); the chain is re-read later",
+            task_id,
+            e.tx_hash,
+            auth_id_hex,
+        )
+        await _emit(
+            task_id,
+            start,
+            "error",
+            "on-chain settlement unconfirmed — it is checked again shortly",
+            settlement="unconfirmed",
+        )
+        return (None, None, None)
+    except Exception as e:
+        answer, error = {}, e
+    tx = answer.get("hash")
+    if answer.get("status") != "SUCCESS" or not isinstance(tx, str):
+        detail = f"{type(error).__name__}: {error}" if error is not None else f"status={answer.get('status')}"
+        state_now = await run.chain_state()
+        if state_now == "settled":
+            logger.warning("task %s: v3 settle answered %s but the authorization is settled; adopting", task_id, detail)
+            await _emit(task_id, start, "cost", "x402 settle → held (read back from the chain)", settlement="settled")
+            job, proof = await run.adopt(None)
+            return (None, proof, job)
+        logger.error("task %s: v3 settle did not settle — %s (auth %s, payer %s)", task_id, detail, auth_id_hex, payer)
+        if state_now == "revoked":
+            await _emit(
+                task_id, start, "error", "not settled by us — the authorization was reclaimed", settlement="failed"
+            )
+        elif state_now == "open":
+            await _emit(task_id, start, "error", _SETTLEMENT_FAILED_LINE, settlement="failed")
+            if not release:
+                await release_authorization(
+                    auth_id_hex, reason="settle_not_submitted" if error is not None else "settle_rejected"
+                )
+        else:
+            run.check_later()
+            await _emit(
+                task_id,
+                start,
+                "error",
+                "on-chain settlement unconfirmed — it is checked again shortly",
+                settlement="unconfirmed",
+            )
+        return (None, None, None)
+
+    proof_tx: str | None = None
+    try:
+        ids = sc.hold_ids(answer.get("result"))
+        if ids is None:
+            ids = await asyncio.to_thread(escrow_v3.holds_of, contract, run.auth_id)
+        holds = await asyncio.to_thread(_read_v3_holds, contract, ids)
+        if release:
+            await _announce_v2_settle(task_id, start, tx, run.job_id, payout_plan, ids, release=True, on_settled=None)
+        else:
+            # Held, not paid: each operator is paid when its hold is released.
+            steps = len(ids)
+            await _emit(
+                task_id,
+                start,
+                "cost",
+                f"x402 settle → {_amount(payout_plan.total)} held for {steps} step{'' if steps == 1 else 's'} "
+                f"until the window closes, the rest released · tx {tx[:10]}…",
+                settlement="settled",
+            )
+        proof_tx = await run.land(tx, holds, on_seal_pending=on_seal_pending)
+    except asyncio.CancelledError:
+        logger.error("task %s: v3 settle cancelled after it confirmed (tx %s, auth %s)", task_id, tx, auth_id_hex)
+        raise
+    except Exception as e:
+        logger.exception("task %s: after the v3 settle confirmed: %s (tx %s, auth %s)", task_id, e, tx, auth_id_hex)
+        await _emit(task_id, start, "error", _SETTLEMENT_FAILED_LINE)
+    return (tx, proof_tx, run.job_id)
 
 
 # A failure class is a token, never free text. Validated by SHAPE rather than

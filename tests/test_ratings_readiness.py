@@ -112,6 +112,22 @@ def test_a_scorer_deployment_reports_the_full_payload(client, monkeypatch):
         },
         # Never read on the probe's path, so null until a background read lands.
         "escrow": {"contract": "C" + "A" * 55, "version": None},
+        # Escrow v3 settlement (S2-30): no v3 id here, so nothing read and no sweeper.
+        "escrow_v3": {
+            "contract": False,
+            "for_new_runs": 2,
+            "arbiter": "missing",
+            "roles": {"version": "unknown", "token": "unknown", "settler": "unknown", "arbiter": "unknown"},
+            "sweeper": {
+                "enabled": False,
+                "running": False,
+                "pending": 0,
+                "next_due_at": None,
+                "last_release_tx": None,
+                "held_writes": 0,
+                "disputed_over_48h": 0,
+            },
+        },
         "registry": synced,
         # No registry pass has checked a built-in agent here (ADR 0016).
         "treasury": {
