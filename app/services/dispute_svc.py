@@ -201,6 +201,7 @@ class DisputeError(Exception):
         message: str = "",
         status_code: int = 400,
         existing: DisputeRecord | None = None,
+        state: str | None = None,
     ) -> None:
         self.code = code
         # The envelope's own fallback (`main.http_exception_handler`) turns a
@@ -209,10 +210,16 @@ class DisputeError(Exception):
         self.message = message or code.replace("_", " ")
         self.status_code = status_code
         self.existing = existing
+        # The public on-chain state the refusal is about, when it is about one
+        # (`hold_not_held`: the hold's state, or `missing`); the envelope
+        # renders it as `error.state`.
+        self.state = state
         super().__init__(self.message)
 
 
-def _refuse(code: str, status_code: int, message: str, job_id_hex: str, step_index: int) -> DisputeError:
+def _refuse(
+    code: str, status_code: int, message: str, job_id_hex: str, step_index: int, *, state: str | None = None
+) -> DisputeError:
     """Build a refusal and log it once, server-side, with the job it concerns.
 
     Returned rather than raised so the call site still reads `raise` — the
@@ -221,7 +228,7 @@ def _refuse(code: str, status_code: int, message: str, job_id_hex: str, step_ind
     nonce or the signature: both are live credentials for their window.
     """
     logger.warning("dispute refused: job=%s step=%s reason=%s", job_id_hex, step_index, code)
-    return DisputeError(code, message, status_code)
+    return DisputeError(code, message, status_code, state=state)
 
 
 async def issue_dispute_challenge(job_id_hex: str, step_index: int) -> tuple[str, float]:
@@ -2024,7 +2031,9 @@ async def build_open_dispute(*, job_id_hex: str, step_index: int, payer: str, re
     hold = await asyncio.to_thread(escrow_v3.read_hold, row.escrow, bytes.fromhex(row.hold_id_hex))
     if hold is None or hold.state != "held":
         state = hold.state if hold is not None else "missing"
-        raise _refuse("hold_not_held", 409, f"this step's payment is {state}, not held", job_id_hex, step_index)
+        raise _refuse(
+            "hold_not_held", 409, f"this step's payment is {state}, not held", job_id_hex, step_index, state=state
+        )
     if hold.release_after - time.time() < OPEN_DISPUTE_MARGIN_SECONDS:
         raise _refuse(
             "dispute_window_closed",
