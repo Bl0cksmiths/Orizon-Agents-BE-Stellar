@@ -691,17 +691,13 @@ def _before_send(stage: str) -> Iterator[None]:
         raise NotSubmittedError(f"{stage} failed: {e}") from e
 
 
-# The send answers that mean the RPC refused the transaction and holds nothing
-# of it. `DUPLICATE` is missing on purpose: it says an identical transaction is
-# already pending, which may yet land.
-_SEND_REFUSED = frozenset({SendTransactionStatus.ERROR, SendTransactionStatus.TRY_AGAIN_LATER})
-
 # The send answers that leave the transaction with the RPC, to be polled by its
 # hash. `DUPLICATE` says these exact bytes are already pending: another send of
 # the same envelope got there first (a retried request, or a second process
 # that built the identical transaction on the same source and sequence). Same
 # bytes, same hash, so its outcome is that hash's, polled like `PENDING`;
-# nothing is rebuilt, re-signed or re-fee'd.
+# nothing is rebuilt, re-signed or re-fee'd. The other two answers, `ERROR` and
+# `TRY_AGAIN_LATER`, are refusals: the RPC holds nothing of the transaction.
 _SEND_ACCEPTED = frozenset({SendTransactionStatus.PENDING, SendTransactionStatus.DUPLICATE})
 
 
