@@ -870,8 +870,9 @@ def test_the_task_listing_carries_the_settlement_a_first_dispute_starts_from(cli
                 "dispute_tx": None,
                 "resolve_tx": None,
                 "refund_bps": None,
-                "hold_refunded": None,
-                "hold_paid": None,
+                "held": None,
+                "refund": None,
+                "paid_out": None,
             },
             {
                 "step_index": 1,
@@ -896,8 +897,9 @@ def test_the_task_listing_carries_the_settlement_a_first_dispute_starts_from(cli
                 "dispute_tx": None,
                 "resolve_tx": None,
                 "refund_bps": None,
-                "hold_refunded": None,
-                "hold_paid": None,
+                "held": None,
+                "refund": None,
+                "paid_out": None,
             },
         ],
         "policy": {"credited_fraction": 1.0, "funded_by": "platform", "adjudicated_by": "platform"},
@@ -910,6 +912,7 @@ def test_the_task_listing_carries_the_settlement_a_first_dispute_starts_from(cli
             "surplus": None,
         },
         "escrow_version": None,
+        "escrow_contract": None,
     }
     # Older clients read the deadline at the top level, and it must be the
     # same instant the settlement carries, not a second opinion about it.

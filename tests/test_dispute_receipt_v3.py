@@ -9,6 +9,7 @@ never shows a wrong state. A v2 settlement carries none of it.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 
 import pytest
@@ -78,6 +79,7 @@ def test_v3_view_carries_each_step_hold() -> None:
     rows = [hold(0), hold(1, "resolved", refund_bps=5_000, refund_stroops=600_000, paid_stroops=600_000)]
     view = SettlementView.of(settlement(), holds=rows)
     assert view.escrow_version == 3
+    assert view.escrow_contract == ESCROW
     first, second = view.steps
     assert (first.hold_id_hex, first.hold_state, first.release_after) == (
         rows[0].hold_id_hex,
@@ -85,8 +87,9 @@ def test_v3_view_carries_each_step_hold() -> None:
         rows[0].release_after,
     )
     assert second.hold_state == "resolved" and second.refund_bps == 5_000
-    assert second.hold_refunded is not None and second.hold_refunded.stroops == 600_000
-    assert second.hold_paid is not None and second.hold_paid.stroops == 600_000
+    assert second.held is not None and second.held.stroops == 1_200_000
+    assert second.refund is not None and second.refund.stroops == 600_000
+    assert second.paid_out is not None and second.paid_out.stroops == 600_000
 
 
 def test_held_past_release_after_reads_release_due() -> None:
@@ -98,7 +101,16 @@ def test_held_past_release_after_reads_release_due() -> None:
 def test_v2_view_has_no_hold_fields() -> None:
     view = SettlementView.of(settlement(v3=False))
     assert view.escrow_version is None
+    assert view.escrow_contract is None
     assert all(s.hold_id_hex is None and s.hold_state is None for s in view.steps)
+
+
+def test_holds_on_two_escrows_name_no_escrow() -> None:
+    # One authorize, one escrow: a mirror that disagrees must not point the
+    # buyer's wallet at either contract.
+    other = dataclasses.replace(hold(1), escrow="CBU27OISDX3ESU7QZ576BOX5L7NTES4EBA34GXDI4P7NVAD5LXQJTUUX")
+    view = SettlementView.of(settlement(), holds=[hold(0), other])
+    assert view.escrow_contract is None
 
 
 def test_listing_route_reads_the_holds(client) -> None:

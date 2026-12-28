@@ -537,9 +537,12 @@ class SettlementStepView(BaseModel):
     dispute_tx: str | None = None
     resolve_tx: str | None = None
     refund_bps: int | None = None
-    # What the resolve split the hold into: back to the buyer, and to the operator.
-    hold_refunded: Amount | None = None
-    hold_paid: Amount | None = None
+    # What the hold carries, and what the resolve split it into: back to the
+    # buyer (`refund`) and to the operator (`paid_out`). Named as the S2-30/S2-31
+    # wire contract names them; the frontend reads exactly these keys.
+    held: Amount | None = None
+    refund: Amount | None = None
+    paid_out: Amount | None = None
 
     @classmethod
     def of(cls, step: SettlementStep, fraction: float, hold: HoldRow | None = None) -> SettlementStepView:
@@ -559,8 +562,9 @@ class SettlementStepView(BaseModel):
                 "dispute_tx": hold.dispute_tx,
                 "resolve_tx": hold.resolve_tx,
                 "refund_bps": hold.refund_bps,
-                "hold_refunded": _amount(hold.refund_stroops),
-                "hold_paid": _amount(hold.paid_stroops),
+                "held": _amount(hold.amount_stroops),
+                "refund": _amount(hold.refund_stroops),
+                "paid_out": _amount(hold.paid_stroops),
             }
         )
 
@@ -605,6 +609,17 @@ def _payee_role(payee: str | None) -> PayeeRole | None:
     except platform_treasury.TreasuryError:
         return None
     return "platform_treasury" if payee == treasury else "operator"
+
+
+def _run_escrow(holds: Sequence[HoldRow]) -> str | None:
+    """The one escrow a run's holds sit on, or None when it holds nothing.
+
+    A run authorizes once, on one escrow, so its holds cannot disagree; if a
+    corrupted mirror ever says they do, naming either would point the buyer's
+    wallet at a contract that does not hold their step, so the answer is None.
+    """
+    escrows = {h.escrow for h in holds}
+    return escrows.pop() if len(escrows) == 1 else None
 
 
 def _amount(stroops: int | None) -> Amount | None:
@@ -705,6 +720,10 @@ class SettlementView(BaseModel):
     totals: SettlementTotals | None = None
     # 3 when the run settled on escrow v3 (its auth id is 32 bytes); null before.
     escrow_version: int | None = None
+    # The escrow v3 instance the run's holds sit on (C…): the one its authorize
+    # named, so every hold of a run shares it. Null before v3 and on a run that
+    # holds nothing. The frontend picks the pinned escrow (XLM or USDC) by it.
+    escrow_contract: str | None = None
 
     @classmethod
     def of(cls, record: SettlementRecord, holds: Sequence[HoldRow] = ()) -> SettlementView:
@@ -729,6 +748,7 @@ class SettlementView(BaseModel):
             policy=EscrowCreditPolicy() if dispute_svc.is_v3_settlement(record) else CreditPolicy.in_force(fraction),
             totals=SettlementTotals.of(record, steps),
             escrow_version=3 if dispute_svc.is_v3_settlement(record) else None,
+            escrow_contract=_run_escrow(holds),
         )
 
 
