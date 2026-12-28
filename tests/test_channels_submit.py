@@ -532,6 +532,25 @@ def test_invoke_returns_the_polled_result_and_frees_the_channel(monkeypatch, poo
     assert used.channels[0].next_seq == LEDGER_SEQ + 2
 
 
+@pytest.mark.parametrize("outcome", ["SUCCESS", "FAILED"])
+def test_a_duplicate_is_polled_like_a_pending_send_and_frees_the_channel(monkeypatch, pool, outcome) -> None:
+    """Stage C: the twin landed, so this caller answers that hash's outcome.
+    One send: no rebuild, no second signature, no other channel, no new fee."""
+    rpc = _rpc(monkeypatch, FakeRpc([(SendTransactionStatus.DUPLICATE, None)]))
+    polled = _poll(monkeypatch, outcome)
+
+    result, used = _invoke()
+
+    [envelope] = rpc.sent
+    outer = envelope.hash_hex()
+    assert result == {"hash": outer, "status": outcome, "ledger": 7, "result": None}
+    assert polled == [outer]
+    assert envelope.transaction.fee == channels.FEE_BUMP_BASE_FEE * 2 + RESOURCE_FEE
+    assert used.switches == 0
+    assert [ch.state for ch in used.channels] == ["free"] * 4
+    assert used.channels[0].next_seq == LEDGER_SEQ + 2
+
+
 def test_invoke_passes_the_auth_signer_to_the_channel_send(monkeypatch, pool) -> None:
     rpc = _rpc(monkeypatch, FakeRpc())
     _poll(monkeypatch)
