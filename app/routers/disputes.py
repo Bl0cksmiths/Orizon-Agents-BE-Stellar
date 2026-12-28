@@ -543,8 +543,9 @@ class SettlementStepView(BaseModel):
                 "dispute_tx": hold.dispute_tx,
                 "resolve_tx": hold.resolve_tx,
                 "refund_bps": hold.refund_bps,
-                "hold_refunded": _amount(hold.refund_stroops),
-                "hold_paid": _amount(hold.paid_stroops),
+                "held": _amount(hold.amount_stroops),
+                "refund": _amount(hold.refund_stroops),
+                "paid_out": _amount(hold.paid_stroops),
             }
         )
 
