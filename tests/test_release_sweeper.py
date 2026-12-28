@@ -246,6 +246,7 @@ def test_a_failed_boot_read_is_retried_on_the_next_request_not_on_a_timer(world)
 
     async def run() -> None:
         await release_sweeper.start()
+        await asyncio.sleep(0.01)  # the loop's first step: the boot read, which fails
         idle(clock, tracker)
         clock.now += 7_200
         await asyncio.sleep(0.01)
