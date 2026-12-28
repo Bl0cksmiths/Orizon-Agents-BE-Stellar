@@ -552,7 +552,9 @@ async def run(args: argparse.Namespace, keys: Keys, wallets: dict[str, str]) -> 
         raise Refused("pool mode needs channel accounts: pass --keys-from-stellar-cli or set CHANNEL_ACCOUNT_SECRETS")
     platform = sc.signer_public_key()
     if args.stage == "a":
-        return await run_stage_a(platform, args.sink or default_sink(wallets), args.n, amount, args.start_at)
+        return await run_stage_a(
+            platform, args.sink or default_sink(wallets), args.n, amount, args.start_at, args.process_index
+        )
     if keys.payer is None:
         raise Refused("stage B needs --payer-from-stellar-cli")
     if not args.escrow:
