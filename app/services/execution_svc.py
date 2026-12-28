@@ -36,14 +36,23 @@ from ..trace_bus import bus
 from . import (
     admission,
     agent_metrics,
+    escrow_v3,
     failure_tracker,
     platform_treasury,
+    rating_v3,
     rating_writer,
     reputation_svc,
     task_persistence,
 )
 from .binding_registry import resolve_worker
-from .dispute_store import OUTPUT_SUMMARY_MAX_CHARS, HoldRow, SettlementRecord, SettlementStep, get_dispute_store
+from .dispute_store import (
+    OUTPUT_SUMMARY_MAX_CHARS,
+    DisputeStore,
+    HoldRow,
+    SettlementRecord,
+    SettlementStep,
+    get_dispute_store,
+)
 from .orchestrator_svc import _is_listed
 
 logger = logging.getLogger(__name__)
@@ -627,7 +636,7 @@ async def _run(
         # account and parallel submits collide on its sequence number: first
         # the seal reconciliation (the attestation of money that moved), then
         # the ratings.
-        await _follow_up(task_id, start, plan, run, pending_seals, rate_under, payer)
+        await _follow_up(task_id, start, plan, run, pending_seals, rate_under, payer, auth_id_hex)
 
     except asyncio.CancelledError:
         # Shutdown or external cancel: leave the task terminal instead of
@@ -665,12 +674,19 @@ async def _follow_up(
     pending_seals: list[_PendingSeal],
     rate_under: bytes | None,
     payer: str | None,
+    auth_id_hex: str | None = None,
 ) -> None:
     """The run's work after its task is final: reconcile each seal that did
-    not confirm, then submit the ratings (a paid run only)."""
+    not confirm, then submit the ratings (a paid run only) — through each
+    hold's escrow receipt on ledger v3 for a v3 run, on the legacy ledger
+    otherwise."""
     for pending in pending_seals:
         await _reconcile_seal(task_id, start, pending)
-    if rate_under is not None and payer:
+    if rate_under is None or not payer:
+        return
+    if auth_id_hex and escrow_v3.is_v3_auth(auth_id_hex):
+        await _submit_ratings_v3(task_id, start, plan, run.delivered, first_party_ids=frozenset(run.first_party_ids))
+    else:
         await _submit_ratings(
             task_id,
             start,
@@ -4649,3 +4665,127 @@ async def _submit_ratings(
                 "error",
                 f"reputation submit failed for {step.agent_name}: {rating_writer.failure_reason(e)}",
             )
+
+
+async def _submit_ratings_v3(
+    task_id: str,
+    start: float,
+    plan: StoredPlan,
+    delivered: Mapping[int, Any],
+    *,
+    first_party_ids: frozenset[str] = frozenset(),
+) -> None:
+    """Rate a v3 run's paid steps through their escrow receipts (S2-33).
+
+    One `submit_for_receipt` per hold, on ReputationLedger v3: the ledger reads
+    the hold, so the weight is what the payer was charged and the backend sends
+    none. The ledger keys a rating on (escrow, hold_id, kind) (R-04), so an agent
+    hired for two steps is rated on each. A step with no hold — failed or never
+    dispatched — has no receipt and is not rated on chain (OD-E9); delivery
+    metrics record it. A hold already rated here, or under dispute (the ledger
+    refuses an automatic rating then), is passed over.
+
+    Best-effort like `_submit_ratings`: sequential, each failure traced with a
+    closed-vocabulary reason and stored on the hold, none failing the run.
+    """
+    gap = rating_v3.config_gap()
+    if gap is not None:
+        rating_writer.note_skipped(task_id, gap)
+        await _emit(task_id, start, "error", f"ratings not submitted: {gap.reason}")
+        return
+    store = get_dispute_store()
+    try:
+        holds = sorted(await store.holds_for_task(task_id), key=lambda h: (h.step_index, h.hold_index))
+        rated = await store.hold_ratings([(h.escrow, h.hold_id_hex) for h in holds])
+    except Exception:
+        logger.exception("task %s: v3 ratings not submitted: the holds could not be read", task_id)
+        await _emit(task_id, start, "error", "ratings not submitted: the escrow holds could not be read")
+        return
+    steps = plan.plan.steps
+    for hold in holds:
+        key = (hold.escrow, hold.hold_id_hex)
+        if not 0 <= hold.step_index < len(steps) or (key in rated and rated[key].auto_rating is not None):
+            continue
+        step = steps[hold.step_index]
+        if hold.state == "disputed":
+            await _emit(task_id, start, "exec", f"reputation → {step.agent_name}: not rated while disputed")
+            continue
+        # The weight is ignored: the ledger takes it from the hold.
+        rating, _weight = reputation_svc.synthetic_rating(
+            delivered.get(hold.step_index), step.est_price_usdc, first_party=step.agent_id in first_party_ids
+        )
+        await _rate_hold_v3(task_id, start, hold, step.agent_name or step.agent_id, rating)
+    held_steps = {h.step_index for h in holds}
+    unrated = sum(1 for index in range(len(steps)) if index not in held_steps)
+    if unrated:
+        await _emit(
+            task_id,
+            start,
+            "exec",
+            f"{unrated} step(s) had no escrow receipt and are not rated on-chain; delivery metrics record them",
+        )
+
+
+async def _rate_hold_v3(task_id: str, start: float, hold: HoldRow, agent_name: str, rating: int) -> None:
+    """Submit one hold's automatic rating and mirror the outcome on its row."""
+    store = get_dispute_store()
+    try:
+        result = await rating_v3.submit_auto(hold.escrow, hold.hold_id_hex, rating)
+    except Exception as e:
+        tx = getattr(e, "tx_hash", None)
+        logger.exception(
+            "task %s: v3 rating failed for %s (%s), hold %s on %s, rating %d",
+            task_id,
+            agent_name,
+            hold.agent_id,
+            hold.hold_id_hex,
+            hold.escrow,
+            rating,
+        )
+        await _store_rating_error(store, hold, rating_v3.error_token(e), tx)
+        suffix = f" · may have landed · tx {tx[:10]}…" if isinstance(tx, str) else ""
+        await _emit(
+            task_id,
+            start,
+            "error",
+            f"reputation submit failed for {agent_name}: {rating_v3.failure_reason(e)}{suffix}",
+        )
+        return
+    tx = str(result.get("hash") or "")
+    status = result.get("status")
+    if status != "SUCCESS":
+        logger.error(
+            "task %s: v3 rating for %s (%s) did not land: status=%s tx=%s hold %s on %s",
+            task_id,
+            agent_name,
+            hold.agent_id,
+            status,
+            tx,
+            hold.hold_id_hex,
+            hold.escrow,
+        )
+        # A timeout may still land; a FAILED transaction did not.
+        token = rating_v3.IN_FLIGHT if status == "timeout" else rating_v3.FAILED
+        await _store_rating_error(store, hold, token, tx or None)
+        await _emit(
+            task_id,
+            start,
+            "error",
+            f"reputation submit failed for {agent_name}: {rating_writer.unlanded_reason(status)} · tx {tx[:10]}…",
+        )
+        return
+    try:
+        await store.set_hold_rating(hold.escrow, hold.hold_id_hex, kind="auto", rating=rating, tx=tx)
+    except Exception:
+        # The rating is on chain, which is the truth for scores; only the
+        # receipt's copy of it is missing.
+        logger.exception("task %s: v3 rating landed (tx %s) but its hold row was not updated", task_id, tx)
+    reputation_svc.invalidate_rep(hold.agent_id, ledger="v3")
+    await _emit(task_id, start, "proof", f"reputation → {agent_name} rated {rating}/100 · tx {tx[:10]}…")
+
+
+async def _store_rating_error(store: DisputeStore, hold: HoldRow, error: str, tx: str | None) -> None:
+    try:
+        await store.set_rating_error(hold.escrow, hold.hold_id_hex, error, tx=tx)
+    except Exception:
+        logger.exception("v3 rating error not stored for hold %s on %s", hold.hold_id_hex, hold.escrow)

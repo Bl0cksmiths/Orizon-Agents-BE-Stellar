@@ -92,6 +92,7 @@ def test_a_scorer_deployment_reports_the_full_payload(client, monkeypatch):
         "pdax": "unconfigured",
         "cold_start": {"routable": True, "lower_bound_bps": 5677, "floor_bps": 5500, "margin_bps": 177},
         "ratings": {"writer": "scorer", "signer": SIGNER, "scorer": SIGNER},
+        "ratings_v3": {"writer": "disabled", "signer": None, "ledger": None},
         # No DATABASE_URL in the hermetic suite: the in-memory fallback, and
         # the refund reconcile sweep as it ships — off, and never run.
         "disputes": {
@@ -285,3 +286,13 @@ def test_a_stale_answer_is_served_and_refreshed_behind_the_probe(client, monkeyp
     for _ in range(3):
         assert client.get("/readiness").json()["ratings"] == {"writer": "scorer", "signer": SIGNER, "scorer": SIGNER}
     assert reads == [LEDGER]  # one read behind four probes
+
+
+def test_ratings_v3_reports_the_receipt_bound_ledger_once_set(client, monkeypatch):
+    """S2-33: the v3 writer verdict, from its own cached read, beside `ratings`."""
+    ledger_v3 = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+    monkeypatch.setattr(settings, "reputation_ledger_v3", ledger_v3)
+    _chain_says(monkeypatch, scorer=SIGNER)
+    monkeypatch.setattr(rw, "_last_read_v3", rw._ScorerRead(ledger_v3, time.monotonic(), scorer=SIGNER))
+    body = client.get("/readiness").json()
+    assert body["ratings_v3"] == {"writer": "scorer", "signer": SIGNER, "ledger": ledger_v3}

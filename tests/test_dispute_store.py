@@ -900,6 +900,7 @@ class FakePool:
             dispute_store._CREATE_REFUND_CLAIMS_SQL,
             dispute_store._CREATE_ESCROW_HOLDS_SQL,
             dispute_store._CREATE_DISPUTE_REASONS_SQL,
+            dispute_store._ALTER_ESCROW_HOLDS_RATINGS_SQL,
         ), f"unexpected statement: {sql}"
         return "CREATE TABLE"
 
@@ -1222,13 +1223,15 @@ def test_the_schema_is_created_lazily_and_only_once() -> None:
     assert any("CREATE TABLE IF NOT EXISTS workflow_settlements" in s for s in ddl)
     assert any("CREATE TABLE IF NOT EXISTS dispute_events" in s for s in ddl)
     # On one connection, behind the DDL lock (app/services/pg_schema.py).
-    assert pool.statements[:6] == [
+    assert pool.statements[:7] == [
         pg_schema.DDL_LOCK_SQL,
         dispute_store._CREATE_SETTLEMENTS_SQL,
         dispute_store._CREATE_DISPUTES_SQL,
         dispute_store._CREATE_REFUND_CLAIMS_SQL,
         dispute_store._CREATE_ESCROW_HOLDS_SQL,
         dispute_store._CREATE_DISPUTE_REASONS_SQL,
+        # S2-33's rating columns, after the table they alter.
+        dispute_store._ALTER_ESCROW_HOLDS_RATINGS_SQL,
     ]
 
 

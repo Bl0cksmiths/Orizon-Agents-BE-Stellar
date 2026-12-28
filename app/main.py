@@ -82,6 +82,7 @@ from .services import (
     execution_svc,
     manifest_store,
     platform_treasury,
+    rating_v3,
     rating_writer,
     refund_reconcile,
     registry_sync,
@@ -349,6 +350,12 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # pool above; Postgres is written when there is something new, and while
     # the API is idle that waits for a request or the hour.
     chain_ingest.start()
+    # The buyer's ledger v3 `rate` (S2-33): its landed rating goes on the hold.
+    if settings.reputation_ledger_v3.strip():
+        stellar.register_submit_hook(settings.reputation_ledger_v3, "rate", rating_v3.adopt_submitted_rating)
+        # A refunded v3 dispute marks the agent on ledger v3 (OD-E10).
+        if dispute_svc.amend_reputation_v3 not in dispute_svc.ON_RESOLVED:
+            dispute_svc.ON_RESOLVED.append(dispute_svc.amend_reputation_v3)
     # Release escrow v3 holds once their dispute window closes (S2-30). Off
     # unless RELEASE_SWEEPER_ENABLED and ESCROW_V3_CONTRACT are set. Its timer
     # heap reads only the chain; Postgres is read once at boot and written on
@@ -921,6 +928,20 @@ class RatingsReadiness(BaseModel):
     scorer: str | None  # the ledger's stored Scorer as last read; null unless a read found one
 
 
+class RatingsV3Readiness(BaseModel):
+    """`ratings` for the receipt-bound ReputationLedger v3 (S2-33).
+
+    The same verdict from the same kind of cached read, for the ledger v3
+    runs and refunded disputes write to. `disabled` with `ledger` null while
+    REPUTATION_LEDGER_V3 is unset. `ledger` is public chain data, named so a
+    verdict can be checked against the address book.
+    """
+
+    writer: rating_writer.WriterStatus  # disabled | no_signer | scorer | not_scorer | unchecked
+    signer: str | None  # G… ratings are signed with; null unless the chain decides
+    ledger: str | None  # REPUTATION_LEDGER_V3 as this process has it; null while unset
+
+
 class RefundReconcileReadiness(BaseModel):
     """The refund reconcile sweep (services/refund_reconcile.py) and its last pass.
 
@@ -1311,6 +1332,7 @@ class ReadinessResponse(BaseModel):
     pdax: str  # "configured" | "unconfigured" — informational
     cold_start: ColdStartReadiness  # informational, never gates readiness
     ratings: RatingsReadiness  # informational, never gates readiness
+    ratings_v3: RatingsV3Readiness  # informational, never gates readiness
     disputes: DisputesReadiness  # informational, never gates readiness
     escrow: EscrowReadiness  # informational, never gates readiness
     escrow_v3: EscrowV3Readiness  # informational, never gates readiness
@@ -1380,6 +1402,8 @@ async def readiness(
     # RatingsReadiness.
     writer = rating_writer.verdict()
     rating_writer.refresh_if_stale()
+    writer_v3 = rating_writer.verdict("v3")
+    rating_writer.refresh_if_stale("v3")
     sync = registry_sync.status()
     return ReadinessResponse(
         status="ready" if ready else "not_ready",
@@ -1394,6 +1418,9 @@ async def readiness(
             margin_bps=margin.margin_bps,
         ),
         ratings=RatingsReadiness(writer=writer.status, signer=writer.signer, scorer=writer.scorer),
+        ratings_v3=RatingsV3Readiness(
+            writer=writer_v3.status, signer=writer_v3.signer, ledger=rating_writer.ledger_id("v3") or None
+        ),
         disputes=_disputes_readiness(),
         escrow=_escrow_readiness(),
         # From memory: the v3 roles' cached check and the release sweeper (S2-30).

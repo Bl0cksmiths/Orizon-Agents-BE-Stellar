@@ -160,6 +160,14 @@ class MetricsStore(Protocol):
 
     async def count_events(self, contract: str) -> int: ...
 
+    async def ledger_v3_agents(self) -> set[str]:
+        """Every agent a stored ledger v3 event names (S2-33, OD-S33-A).
+
+        Read once at boot, so the merged reputation read skips the v3 RPC for
+        agents with no v3 evidence; one indexed SELECT DISTINCT.
+        """
+        ...
+
     async def record_outcomes(self, outcomes: Sequence[DispatchOutcome]) -> None:
         """Append dispatch outcomes, pruning those past 90 days at most hourly."""
         ...
@@ -292,6 +300,9 @@ class InMemoryMetricsStore:
     async def count_events(self, contract: str) -> int:
         return sum(1 for c, _ in self.events if c == contract)
 
+    async def ledger_v3_agents(self) -> set[str]:
+        return {row.agent_id for row in self.events.values() if row.kind == "ledger_v3" and row.agent_id is not None}
+
     async def record_outcomes(self, outcomes: Sequence[DispatchOutcome]) -> None:
         now = self._clock()
         if self._pruned_at is None or now - self._pruned_at >= PRUNE_INTERVAL_SECONDS:
@@ -362,8 +373,14 @@ class InMemoryMetricsStore:
                     if hold is not None and _v3_payer_counts(hold, frozenset({owner})):
                         jobs.add(_text(hold.data[2]))
                         stroops += int(c.data[2])
-        upheld = sum(1 for e in events if _upheld(e))
-        disputes = sum(1 for e in events if _dispute_seen(e))
+        refunded_holds = {
+            _text(e.data[0])
+            for e in self.events.values()
+            if e.agent_id == agent_id and e.kind != "ledger_v2" and _upheld(e)
+        }
+        ledger_v3_disputed = sum(1 for e in events if _ledger_v3_disputed(e) and _text(e.data[0]) not in refunded_holds)
+        upheld = sum(1 for e in events if _upheld(e)) + ledger_v3_disputed
+        disputes = sum(1 for e in events if _dispute_seen(e)) + ledger_v3_disputed
         return AgentMetrics(
             agent_id=agent_id,
             window_days=WINDOW_DAYS,
@@ -489,6 +506,11 @@ def _upheld(e: ChainEventRow) -> bool:
 def _dispute_seen(e: ChainEventRow) -> bool:
     """A v2 `dispute` rating (only upheld ones reach the chain), or a v3 `disputed`."""
     return (e.kind == "ledger_v2" and _upheld(e)) or _v3_event(e, "disputed")
+
+
+def _ledger_v3_disputed(e: ChainEventRow) -> bool:
+    """A ledger v3 `disputed`: recorded only for a refunded dispute (OD-E10), so an upheld one."""
+    return e.kind == "ledger_v3" and e.topic[:2] == ("v3", "disputed")
 
 
 def _positive(value: Any) -> bool:
@@ -766,6 +788,20 @@ SELECT count(*) FILTER (WHERE {_UPHELD_EVENT_SQL}) AS upheld,
    AND ({_UPHELD_EVENT_SQL}
         OR (kind IN ('escrow_v3', 'escrow_v3_usdc') AND topic[1] = 'v3' AND topic[2] = 'disputed'))
 """
+# Ledger v3's side of OD-E18 (S2-33), apart from the escrow SQL above. The
+# backend records a dispute on ledger v3 only when the resolve refunded
+# something (OD-E10), so a ledger v3 `disputed` (data: hold, job, payer) is an
+# upheld dispute. It counts only when no escrow v3 `resolved` that refunded
+# the same hold was read for the agent: that one is already counted above, and
+# the two are one dispute.
+_LEDGER_V3_DISPUTED_SQL = """
+SELECT count(*) FROM chain_events l
+ WHERE l.kind = 'ledger_v3' AND l.agent_id = $1 AND l.at >= $2 AND l.topic[1] = 'v3' AND l.topic[2] = 'disputed'
+   AND NOT EXISTS (SELECT 1 FROM chain_events r
+                    WHERE r.kind IN ('escrow_v3', 'escrow_v3_usdc') AND r.agent_id = l.agent_id
+                      AND r.topic[1] = 'v3' AND r.topic[2] = 'resolved' AND r.data->1 > '0'::jsonb
+                      AND r.data->>0 = l.data->>0)
+"""
 # Promotion (S2-11): distinct jobs paid to the agent from $2 and after its
 # last upheld dispute, v2 and v3 alike, each paid by a payer outside $3 — the
 # owner and the team register. Same fail-closed payer rules as
@@ -793,6 +829,8 @@ SELECT (SELECT at FROM upheld) AS last_upheld_at,
 """
 _SELECT_CURSORS_SQL = "SELECT contract, last_ledger, paging_token, updated_at FROM chain_cursor"
 _COUNT_EVENTS_SQL = "SELECT count(*) FROM chain_events WHERE contract = $1"
+# Served by chain_events_agent_idx (kind, agent_id, at).
+_LEDGER_V3_AGENTS_SQL = "SELECT DISTINCT agent_id FROM chain_events WHERE kind = 'ledger_v3' AND agent_id IS NOT NULL"
 _COUNT_OUTCOMES_SQL = "SELECT count(*) FROM dispatch_outcomes WHERE agent_id = $1"
 # S2-11's demotion read: the class filter sits in the WHERE, before the
 # LIMIT, so "the newest 10" are the newest 10 COUNTED. Served by
@@ -900,6 +938,11 @@ class PostgresMetricsStore:
             return int(await conn.fetchval(_COUNT_EVENTS_SQL, contract))
 
     @outage_boundary(STORE_NAME)
+    async def ledger_v3_agents(self) -> set[str]:
+        async with self._connection() as conn:
+            return {str(row["agent_id"]) for row in await conn.fetch(_LEDGER_V3_AGENTS_SQL)}
+
+    @outage_boundary(STORE_NAME)
     async def record_outcomes(self, outcomes: Sequence[DispatchOutcome]) -> None:
         now = self._clock()
         prune = self._pruned_at is None or now - self._pruned_at >= PRUNE_INTERVAL_SECONDS
@@ -973,6 +1016,7 @@ class PostgresMetricsStore:
             failures = await conn.fetchval(_DERIVE_FAILURES_SQL, agent_id, since)
             settled = await conn.fetchrow(_DERIVE_SETTLED_SQL, agent_id, since, owner) if owner else None
             disputes = await conn.fetchrow(_DERIVE_DISPUTES_SQL, agent_id, since)
+            ledger_v3_disputed = int(await conn.fetchval(_LEDGER_V3_DISPUTED_SQL, agent_id, since))
         return AgentMetrics(
             agent_id=agent_id,
             window_days=WINDOW_DAYS,
@@ -980,8 +1024,8 @@ class PostgresMetricsStore:
             delivered=dispatch["delivered"],
             fail_by_class={str(k): int(v) for k, v in json.loads(failures).items()},
             p90_ms=dispatch["p90_ms"],
-            upheld_disputes=int(disputes["upheld"]),
-            disputes=int(disputes["disputes"]),
+            upheld_disputes=int(disputes["upheld"]) + ledger_v3_disputed,
+            disputes=int(disputes["disputes"]) + ledger_v3_disputed,
             settled_jobs=settled["jobs"] if settled else 0,
             settled_stroops=int(settled["stroops"]) if settled else 0,
             last_seen_at=dispatch["last_seen_at"],

@@ -36,7 +36,7 @@ from stellar_sdk.soroban_rpc import EventFilter, EventFilterType, EventInfo, Get
 
 from ..config import settings
 from ..stellar import client as sc
-from . import activity, agent_metrics
+from . import activity, agent_metrics, reputation_svc
 from .agent_metrics import MetricsStore, StoredCursor
 
 logger = logging.getLogger(__name__)
@@ -393,7 +393,25 @@ class ChainIngester:
             return False
         self._store_ok()
         self._loaded = True
+        await self._seed_v3_evidence()
         return True
+
+    async def _seed_v3_evidence(self) -> None:
+        """Tell the reputation read which agents ledger v3 already holds evidence
+        for (OD-S33-A), once, on the boot read of the store. A failed seed is
+        logged and left: the read then asks ledger v3 about every agent."""
+        if not any(w.kind == "ledger_v3" for w in watched_contracts()):
+            return
+        try:
+            agents = await self._db().ledger_v3_agents()
+        except Exception as e:
+            logger.warning(
+                "chain ingest: could not read the agents ledger v3 holds evidence for (%s); "
+                "reputation reads ask ledger v3 about every agent",
+                type(e).__name__,
+            )
+            return
+        reputation_svc.seed_v3_evidence(agents)
 
     def _cursor(self, watched: Watched) -> _Cursor:
         cur = self._cursors.get(watched.contract)
@@ -520,6 +538,10 @@ class ChainIngester:
         cursor waits for a request or the hourly write (the RPC keeps the
         events for seven days). Either way memory stays bounded.
         """
+        for row in rows:
+            # OD-S33-A: an agent ledger v3 now names is read there from here on.
+            if row.kind == "ledger_v3" and row.agent_id is not None:
+                reputation_svc.note_v3_evidence(row.agent_id)
         if rows:
             if self._held() + len(rows) > BUFFER_MAX_ROWS and (self._idle() or not await self._write_all()):
                 logger.debug(

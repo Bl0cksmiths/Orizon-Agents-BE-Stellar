@@ -66,6 +66,7 @@ AUTH: dict[tuple[str, str], str] = {
     ("POST", "/api/stellar/build/authorize"): PUBLIC_UNSIGNED,
     ("POST", "/api/stellar/build/reclaim"): PUBLIC_UNSIGNED,
     ("POST", "/api/stellar/build/open-dispute"): PUBLIC_UNSIGNED,
+    ("POST", "/api/stellar/build/rate"): PUBLIC_UNSIGNED,
     ("POST", "/api/stellar/submit"): "public: relays an envelope the caller already signed; the chain verifies it",
     ("POST", "/api/stellar/server/charge"): OPERATOR_KEY,
     ("POST", "/api/stellar/server/seal"): OPERATOR_KEY_FAIL_CLOSED,

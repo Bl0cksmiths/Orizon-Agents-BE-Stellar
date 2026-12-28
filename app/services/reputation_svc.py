@@ -85,8 +85,10 @@ import asyncio
 import logging
 import math
 import time
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, Literal
 
@@ -693,6 +695,206 @@ def _rep_cache_key(agent_id: str) -> str:
     return f"repstate:{agent_id}"
 
 
+async def _read_state(ledger: str, agent_id: str, *, absent_is_zero: bool = False) -> dict[str, Any]:
+    """One `rep_state` read of `agent_id` on `ledger`, checked. Raises on failure.
+
+    `absent_is_zero` is the legacy side of a merged read (OD-E25): an empty
+    answer there means the frozen ledger holds nothing for the agent, which is
+    zero evidence, not a failed read.
+
+    load_source=False: a view read needs no sequence number, so the
+    load_account hop is skipped and each read is ONE round trip, not two
+    (client.simulate_read). That halves the per-read latency the batch
+    deadline has to cover.
+    """
+    from ..stellar import client as sc
+
+    raw = await asyncio.get_running_loop().run_in_executor(
+        _read_pool(),
+        partial(sc.simulate_read, ledger, "rep_state", [sc.sym(agent_id)], load_source=False),
+    )
+    if raw is None and absent_is_zero:
+        return dict(_ZERO_STATE)
+    # Refused HERE, inside the cache's producer, so the cache records a
+    # failure — negatively cached for its short window and retried after it —
+    # rather than storing the bad payload as a success that every hit then
+    # reads as degraded for the full TTL. `simulate_read` returns None for an
+    # empty result set, which is the reachable case; an out-of-range state is
+    # refused the same way.
+    _checked_state(raw)
+    return raw
+
+
+_ZERO_STATE: dict[str, int] = dict.fromkeys(_STATE_FIELDS, 0)
+
+
+def _legacy_cache_key(agent_id: str) -> str:
+    """The inner cache key for the legacy ledger's side of a merged read.
+
+    Only ever read through the merged key's producer (`_merged_state`), so
+    `_read_rep`, `_stale_info` and `invalidate_rep` still know one key per
+    agent and stale, superseded and degraded handling work unchanged.
+    """
+    return f"repstate:legacy:{agent_id}"
+
+
+def _merge_states(legacy: Any, v3: Any) -> dict[str, int]:
+    """Add two ledgers' decayed states field by field (R-05: plain sums).
+
+    Both `rep_state` views decay to the same now on the same weekly epoch, so
+    the decayed sums add; `count` and `disputed` are lifetime counters and add
+    as they are. Each side is checked, and so is the sum, before it is scored.
+    """
+    a = _checked_state(legacy)
+    b = _checked_state(v3)
+    merged = {field: x + y for field, x, y in zip(_STATE_FIELDS, a, b, strict=True)}
+    _checked_state(merged)
+    return merged
+
+
+# The legacy side's hour-long entries (OD-E13) live in their own LRU, not in
+# the process cache: that one holds 512 entries and, past them, evicts the
+# soonest to expire first, so with ~1,740 agents the hour-long legacy entries
+# would push out every 15 s merged entry the read path is built on. Sized for
+# the registry with headroom; past it, the least recently read agent's entry
+# goes, which costs that agent one more legacy read and is never a wrong answer.
+LEGACY_CACHE_MAX = 4096
+
+
+@dataclass
+class _LegacyEntry:
+    value: dict[str, Any]
+    # Monotonic time it expires at.
+    expiry: float
+    # A legacy rating landed after it was read (`invalidate_rep`).
+    superseded: bool = False
+
+
+_legacy_entries: OrderedDict[str, _LegacyEntry] = OrderedDict()
+# Bumped by each legacy invalidation, so a read that started before a rating
+# landed never stores its older answer. One int per agent rated on the legacy
+# ledger in this process's life.
+_legacy_fences: dict[str, int] = {}
+
+
+def _legacy_stored(agent_id: str) -> _LegacyEntry | None:
+    """The last legacy value read for `agent_id` — fresh, expired or superseded — or None."""
+    return _legacy_entries.get(agent_id)
+
+
+def _remember_legacy(agent_id: str, state: dict[str, Any], expiry: float) -> None:
+    _legacy_entries[agent_id] = _LegacyEntry(dict(state), expiry)
+    _legacy_entries.move_to_end(agent_id)
+    while len(_legacy_entries) > LEGACY_CACHE_MAX:
+        _legacy_entries.popitem(last=False)
+
+
+def _supersede_legacy(agent_id: str) -> None:
+    """A legacy rating landed: no stored legacy value is current, and no read in flight may store one."""
+    _legacy_fences[agent_id] = _legacy_fences.get(agent_id, 0) + 1
+    entry = _legacy_entries.get(agent_id)
+    if entry is not None:
+        entry.superseded = True
+
+
+def reset_legacy_cache() -> None:
+    """Forget every legacy entry and fence (tests)."""
+    _legacy_entries.clear()
+    _legacy_fences.clear()
+
+
+async def _legacy_state(agent_id: str) -> dict[str, Any]:
+    """The legacy ledger's side of a merged read, by OD-E25's rule.
+
+    An agent the legacy ledger holds nothing for reads as zero, and an
+    archived entry is no failure (simulation reads it). A read that fails
+    serves the last legacy value stored, at any age: that ledger is frozen, so
+    an old read of it is still its answer — unless a legacy rating has landed
+    since (the entry is superseded), or none was ever stored. Then the whole
+    read fails and takes the stale-then-degraded path.
+
+    Kept `REPUTATION_LEGACY_READ_TTL_SECONDS` (an hour, OD-E13) in
+    `_legacy_entries`. The process cache is used only to share one read among
+    concurrent callers and for its short negative cache; it keeps no value.
+    """
+    from ..stellar import cache as rcache
+    from ..stellar import client as sc
+
+    now = time.monotonic()
+    entry = _legacy_entries.get(agent_id)
+    if entry is not None and entry.expiry > now and not entry.superseded:
+        _legacy_entries.move_to_end(agent_id)
+        return dict(entry.value)
+    fence = _legacy_fences.get(agent_id, 0)
+    producer = partial(_read_state, sc.contract_ids().reputation_ledger, agent_id, absent_is_zero=True)
+    try:
+        state: dict[str, Any] = await rcache.get_or_set(_legacy_cache_key(agent_id), 0.0, producer)
+    except Exception:
+        last = _legacy_entries.get(agent_id)
+        if last is None or last.superseded:
+            raise
+        return dict(last.value)
+    if _legacy_fences.get(agent_id, 0) == fence:
+        _remember_legacy(agent_id, state, time.monotonic() + settings.reputation_legacy_read_ttl_seconds)
+    return dict(state)
+
+
+async def _merged_state(agent_id: str) -> dict[str, int]:
+    """Both ledgers' evidence for one agent, summed. Raises when either fails.
+
+    A v3 failure always fails the read: a half-merged score would understate
+    an agent with evidence there, which is worse than a stale one. The two
+    reads run together, so a cold merge costs one read's latency, not two.
+    """
+    sides: tuple[dict[str, Any] | BaseException, dict[str, Any] | BaseException] = await asyncio.gather(
+        _legacy_state(agent_id),
+        _read_state(settings.reputation_ledger_v3.strip(), agent_id),
+        return_exceptions=True,
+    )
+    legacy, v3 = sides
+    if isinstance(v3, BaseException):
+        raise v3
+    if isinstance(legacy, BaseException):
+        raise legacy
+    return _merge_states(legacy, v3)
+
+
+# ── Who may hold ledger v3 evidence (OD-S33-A) ──────────────────
+# The full-registry page batch already runs past its deadline for most agents,
+# and a merged read doubles its cold RPCs. Almost no agent holds v3 evidence,
+# so the v3 read is skipped for agents known to hold none. Known means seeded:
+# once at boot from the stored ledger v3 events (chain_ingest), then added to
+# by the ingester's new rows and by our own v3 ratings (`invalidate_rep`).
+# Until the seed lands every agent is read on both ledgers, so a missing seed
+# costs RPC, never evidence.
+_v3_evidence: set[str] = set()
+_v3_evidence_seeded = False
+
+
+def seed_v3_evidence(agent_ids: Iterable[str]) -> None:
+    """Record the agents the stored ledger v3 events name, and start skipping
+    the v3 read for every other agent."""
+    global _v3_evidence_seeded
+    _v3_evidence.update(agent_ids)
+    _v3_evidence_seeded = True
+
+
+def note_v3_evidence(agent_id: str) -> None:
+    """Record that ledger v3 now holds evidence for `agent_id`."""
+    _v3_evidence.add(agent_id)
+
+
+def reset_v3_evidence() -> None:
+    """Forget the seed and every note (tests, and a process that unsets the ledger)."""
+    global _v3_evidence_seeded
+    _v3_evidence.clear()
+    _v3_evidence_seeded = False
+
+
+def _may_hold_v3_evidence(agent_id: str) -> bool:
+    return not _v3_evidence_seeded or agent_id in _v3_evidence
+
+
 async def _read_rep(agent_id: str) -> tuple[RepInfo, str | None]:
     """Core single-agent read: returns (info, failure).
 
@@ -708,29 +910,15 @@ async def _read_rep(agent_id: str) -> tuple[RepInfo, str | None]:
     from ..stellar import cache as rcache
     from ..stellar import client as sc
 
-    async def _read() -> dict[str, Any]:
-        # load_source=False: a view read needs no sequence number, so the
-        # load_account hop is skipped and each read is ONE round trip, not two
-        # (client.simulate_read). That halves the per-read latency the batch
-        # deadline has to cover.
-        raw = await asyncio.get_running_loop().run_in_executor(
-            _read_pool(),
-            partial(
-                sc.simulate_read,
-                sc.contract_ids().reputation_ledger,
-                "rep_state",
-                [sc.sym(agent_id)],
-                load_source=False,
-            ),
-        )
-        # Refused HERE, inside the producer, so the cache records a failure —
-        # negatively cached for its short window and retried after it — rather
-        # than storing the bad payload as a success that every hit then reads
-        # as degraded for the full TTL. `simulate_read` returns None for an
-        # empty result set, which is the reachable case; an out-of-range state
-        # is refused the same way.
-        _checked_state(raw)
-        return raw
+    # With ledger v3 set the one cached state is the merged one (OD-E13);
+    # unset, it is the legacy read exactly as before.
+    if settings.reputation_ledger_v3.strip():
+        if _may_hold_v3_evidence(agent_id):
+            _read = partial(_merged_state, agent_id)
+        else:
+            _read = partial(_legacy_state, agent_id)
+    else:
+        _read = partial(_read_state, sc.contract_ids().reputation_ledger, agent_id)
 
     try:
         state = await rcache.get_or_set(_rep_cache_key(agent_id), settings.reputation_read_ttl_seconds, _read)
@@ -990,7 +1178,7 @@ def _notify_change(agent_id: str) -> None:
             logger.warning("reputation change listener failed for %s: %s", agent_id, _describe(e))
 
 
-def invalidate_rep(agent_id: str) -> None:
+def invalidate_rep(agent_id: str, *, ledger: Literal["legacy", "v3"] = "legacy") -> None:
     """Retire the cached rep_state for one agent, so the next read goes back
     to the ledger.
 
@@ -1027,9 +1215,18 @@ def invalidate_rep(agent_id: str) -> None:
     `_read_rep`. Nothing downstream memoises a RepInfo — every decompose takes
     a fresh `fetch_reps` snapshot, and the stamps on a plan already stored
     record what THAT plan was judged on, not a score anything reuses.
+
+    `ledger` names where the rating landed. A legacy rating (a v2 run, a v2
+    dispute rating) also retires the merged read's inner legacy entry, so its
+    long TTL can never hide it; a ledger v3 rating leaves that entry alone.
     """
     from ..stellar import cache as rcache
 
+    if ledger == "v3":
+        note_v3_evidence(agent_id)
     rcache.invalidate(_rep_cache_key(agent_id))
+    if ledger == "legacy":
+        _supersede_legacy(agent_id)
+        rcache.invalidate(_legacy_cache_key(agent_id))
     _schedule_refresh(agent_id)
     _notify_change(agent_id)
