@@ -78,6 +78,7 @@ def test_v3_view_carries_each_step_hold() -> None:
     rows = [hold(0), hold(1, "resolved", refund_bps=5_000, refund_stroops=600_000, paid_stroops=600_000)]
     view = SettlementView.of(settlement(), holds=rows)
     assert view.escrow_version == 3
+    assert view.escrow_contract == ESCROW
     first, second = view.steps
     assert (first.hold_id_hex, first.hold_state, first.release_after) == (
         rows[0].hold_id_hex,
@@ -99,6 +100,7 @@ def test_held_past_release_after_reads_release_due() -> None:
 def test_v2_view_has_no_hold_fields() -> None:
     view = SettlementView.of(settlement(v3=False))
     assert view.escrow_version is None
+    assert view.escrow_contract is None
     assert all(s.hold_id_hex is None and s.hold_state is None for s in view.steps)
 
 
