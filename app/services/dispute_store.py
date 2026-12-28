@@ -371,6 +371,86 @@ CREATE TABLE IF NOT EXISTS refund_claims (
 );
 """
 
+# Escrow v3's holds (S2-30, ADR 0020): one row per paid step a v3 `settle`
+# wrote, mirroring `hold(hold_id)` on chain.
+#
+# The one MUTABLE table in this store, and deliberately so. `dispute_events`
+# and `workflow_settlements` are evidence and never change; a hold is a cache
+# of chain state that the chain itself serializes — every second move out of a
+# state is BadState on chain — so a compare-and-set UPDATE on `state` is safe,
+# and a receipt needs one indexed row per step rather than a fold over events.
+# The audit trail of a hold is the chain's own events, which the ingester
+# copies into `chain_events`.
+#
+# Keyed on (escrow, hold_id_hex): a hold id is sha256(auth ‖ index) and names
+# no escrow, so the same id can exist on both v3 instances (R-04's finding).
+# Money is BIGINT stroops — a hold is at most one step's price — and time is
+# the ledger's seconds, as the contract stores it. `release_after_estimated`
+# marks a window the backend could not read back at settle (a failed hold
+# read): the sweeper re-reads the hold before it releases anything.
+#
+# `release_attempts` and `last_error` are the sweeper's bookkeeping; while the
+# API is idle it keeps them in memory and writes them on the next activity
+# (OD-E20), so they can lag the chain and are never read as its state.
+#
+# The partial index serves the sweeper's one boot read, the holds that can
+# still move (held or disputed); the other two serve the receipt.
+_CREATE_ESCROW_HOLDS_SQL = """
+CREATE TABLE IF NOT EXISTS escrow_holds (
+    escrow           TEXT NOT NULL,
+    hold_id_hex      TEXT NOT NULL,
+    auth_id_hex      TEXT NOT NULL,
+    job_id_hex       TEXT NOT NULL,
+    task_id          TEXT NOT NULL,
+    step_index       INTEGER NOT NULL,
+    hold_index       INTEGER NOT NULL,
+    agent_id         TEXT NOT NULL,
+    owner            TEXT NOT NULL,
+    payer            TEXT NOT NULL,
+    amount_stroops   BIGINT NOT NULL CHECK (amount_stroops > 0),
+    release_after    BIGINT NOT NULL,
+    release_after_estimated BOOLEAN NOT NULL DEFAULT FALSE,
+    state            TEXT NOT NULL CHECK (state IN ('held', 'disputed', 'released', 'resolved')),
+    settle_tx        TEXT NOT NULL,
+    dispute_tx       TEXT,
+    reason_hash_hex  TEXT,
+    resolve_tx       TEXT,
+    refund_bps       INTEGER CHECK (refund_bps BETWEEN 0 AND 10000),
+    refund_stroops   BIGINT,
+    paid_stroops     BIGINT,
+    release_tx       TEXT,
+    release_attempts INTEGER NOT NULL DEFAULT 0,
+    last_error       TEXT,
+    updated_at       DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (escrow, hold_id_hex)
+);
+CREATE INDEX IF NOT EXISTS escrow_holds_open_idx
+    ON escrow_holds (release_after) WHERE state IN ('held', 'disputed');
+CREATE INDEX IF NOT EXISTS escrow_holds_job_idx
+    ON escrow_holds (job_id_hex, step_index);
+CREATE INDEX IF NOT EXISTS escrow_holds_task_idx
+    ON escrow_holds (task_id, step_index);
+"""
+
+# The text behind an on-chain `reason_hash` (S2-30). The buyer's reason never
+# goes on chain, only its sha256; this keeps the words, stashed when the
+# open_dispute transaction is BUILT, and read when the chain says the hold is
+# Disputed. A stash alone opens nothing. Keyed by the hash as well as the
+# hold, so a rebuilt transaction with other words never overwrites the words
+# a landed one committed to; a second identical stash is a no-op.
+_CREATE_DISPUTE_REASONS_SQL = """
+CREATE TABLE IF NOT EXISTS dispute_reasons (
+    escrow          TEXT NOT NULL,
+    hold_id_hex     TEXT NOT NULL,
+    reason_hash_hex TEXT NOT NULL,
+    payer           TEXT NOT NULL,
+    reason          TEXT NOT NULL,
+    created_at      DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (escrow, hold_id_hex, reason_hash_hex)
+);
+"""
+
+
 # The reconciliation queue, oldest claim first — every payout that started and
 # has not finished, which on this path means every buyer who may be waiting on
 # a transfer nobody is going to retry for them.
@@ -1658,7 +1738,7 @@ class PostgresDisputeStore:
                 # own rationale above it. asyncpg runs argument-less queries
                 # through the simple protocol, which is what lets one execute()
                 # carry a table and its indexes together.
-                # All three in one transaction under the DDL lock, so a deploy's
+                # All of them in one transaction under the DDL lock, so a deploy's
                 # old and new process cannot race each other's CREATEs.
                 await create_schema(
                     pool,
@@ -1666,6 +1746,8 @@ class PostgresDisputeStore:
                     _CREATE_SETTLEMENTS_SQL,
                     _CREATE_DISPUTES_SQL,
                     _CREATE_REFUND_CLAIMS_SQL,
+                    _CREATE_ESCROW_HOLDS_SQL,
+                    _CREATE_DISPUTE_REASONS_SQL,
                     timeout=_POOL_COMMAND_TIMEOUT,
                     acquire_timeout=_POOL_ACQUIRE_TIMEOUT,
                 )
