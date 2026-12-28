@@ -2239,6 +2239,8 @@ def _payout_plan(
     unpaid_agents: Mapping[str, str],
     cap: int | None = None,
     payees: Mapping[str, str] | None = None,
+    *,
+    merge: bool = True,
 ) -> _PayoutPlan:
     """Build `settle`'s payouts from the steps that DELIVERED, and nothing else.
 
@@ -2272,6 +2274,10 @@ def _payout_plan(
     `payees` is each agent's confirmed owner, recorded on its paid steps so the
     receipt can say who was paid; an agent missing from it is paid all the
     same (the escrow resolves the owner itself), with no payee recorded.
+
+    `merge=False` is escrow v3's rule (S2-30): each payout becomes one hold,
+    and a hold is what a buyer disputes, so steps are never merged — a run
+    with more paid steps than one settle accepts is refused whole instead.
     """
     from ..stellar import client as sc
 
@@ -2285,6 +2291,10 @@ def _payout_plan(
         for index, agent_id, amount in paid:
             steps.append(_StepPayout(index, agent_id, amount, len(payouts), payee=payees.get(agent_id)))
             payouts.append(sc.Payout(agent_id, amount))
+    elif not merge:
+        raise _PayoutRefused(
+            f"{len(paid)} steps are paid, more than the {sc.MAX_SETTLE_PAYOUTS} holds one v3 settle writes"
+        )
     else:
         payouts = _merged_payouts(paid, payees, steps)
     return _PayoutPlan(tuple(payouts), tuple(sorted(steps, key=lambda s: s.step_index)), clamped, cap)
