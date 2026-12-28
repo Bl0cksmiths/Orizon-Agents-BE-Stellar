@@ -38,6 +38,7 @@ from ..services import (
     authorization_guard,
     dispute_svc,
     escrow_v3,
+    rating_v3,
     registry_sync,
     reputation_svc,
     settlement_svc,
@@ -1212,6 +1213,82 @@ async def build_open_dispute(req: OpenDisputeBuildReq) -> OpenDisputeXdrResponse
         reason_hash_hex=build.reason_hash_hex,
         reason=build.reason,
         release_after=build.release_after,
+    )
+
+
+class RateBuildReq(BaseModel):
+    payer: str = Field(..., pattern=STELLAR_ADDRESS_PATTERN)
+    # A hold id names no escrow, so the escrow travels with it (R-04).
+    escrow_contract: str = Field(..., pattern=r"^C[A-Z2-7]{55}$")
+    hold_id_hex: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    # The ledger's 0–100 scale; the receipt maps 1–5 stars to 20..100 (OD-E12).
+    rating: int = Field(..., ge=0, le=100)
+
+
+class RateXdrResponse(BaseModel):
+    """The unsigned ledger v3 `rate`, and every argument the browser checks it against.
+
+    The browser refuses the build unless the ledger and escrow are its own
+    pins, the hold and rating the ones it asked for, and `xdr` decodes to that
+    one call. No amount travels: the ledger reads it from the receipt.
+    """
+
+    xdr: str
+    ledger_contract: str
+    escrow_contract: str
+    hold_id_hex: str
+    rating: int
+
+
+@router.post(
+    "/build/rate",
+    response_model=RateXdrResponse,
+    responses=with_store_outage(
+        {
+            400: _BUILD_FAILED,
+            403: {"model": ErrorEnvelope, "description": "`not_the_payer` — another wallet paid for this step."},
+            404: {"model": ErrorEnvelope, "description": "`unknown_hold` — no escrow v3 hold with that id here."},
+            409: {
+                "model": ErrorEnvelope,
+                "description": (
+                    "`rating_after_resolution` (the hold is disputed), `nothing_to_rate` (fully refunded), "
+                    "`already_rated`, or `own_agent` (the agent owner's own wallet)."
+                ),
+            },
+            422: {"model": ErrorEnvelope, "description": "A malformed body, or a rating off the 0–100 scale."},
+            503: {
+                "model": ErrorEnvelope,
+                "description": "`ratings_unavailable` — buyer ratings are switched off, or ledger v3 is not set.",
+            },
+        },
+        DISPUTE_STORE_NAME,
+    ),
+)
+async def build_rate(req: RateBuildReq) -> RateXdrResponse:
+    """Build unsigned XDR for ReputationLedger v3 `rate(payer, escrow, hold_id, rating)`. The payer signs.
+
+    Every rule is `rating_v3.build_rate`'s; refusals name only rules and what
+    the receipt already publishes. The signed transaction goes through
+    `POST /api/stellar/submit`, whose `rate` hook records it on the hold.
+    """
+    try:
+        build = await rating_v3.build_rate(
+            payer=req.payer, escrow=req.escrow_contract, hold_id_hex=req.hold_id_hex, rating=req.rating
+        )
+    except rating_v3.RatingRefusal as e:
+        logger.info("rate build refused: hold=%s reason=%s", req.hold_id_hex, e.code)
+        raise CodedHTTPException(e.status_code, e.code, e.message) from None
+    except StoreUnavailable:
+        raise
+    except Exception as e:
+        logger.exception("rate build failed: hold=%s", req.hold_id_hex)
+        raise HTTPException(400, "build_failed") from e
+    return RateXdrResponse(
+        xdr=build.xdr,
+        ledger_contract=build.ledger_contract,
+        escrow_contract=build.escrow_contract,
+        hold_id_hex=build.hold_id_hex,
+        rating=build.rating,
     )
 
 
