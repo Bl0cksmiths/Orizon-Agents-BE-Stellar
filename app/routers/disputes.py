@@ -436,6 +436,25 @@ class CreditPolicy(BaseModel):
         )
 
 
+class EscrowCreditPolicy(BaseModel):
+    """The terms a dispute on an escrow v3 run is decided under.
+
+    The step's payout is still held in the escrow, so a refund comes out of it
+    on chain, in the share the arbiter's `resolve` names (`refund_bps`), up to
+    the whole hold. There is no platform credit and no fixed fraction, so
+    `credited_fraction` is null rather than a number nobody would be paid.
+    `funded_by` is what `CreditPolicy`'s docstring promised: a widened answer
+    that is its own literal, so a client written for the platform's terms
+    refuses this one instead of misreading it.
+    """
+
+    credited_fraction: None = None
+    funded_by: Literal["escrow"] = "escrow"
+    adjudicated_by: Literal["arbiter"] = "arbiter"
+    # The contract caps `resolve` at 10,000 bps: all of the hold.
+    max_refund_bps: int = 10_000
+
+
 # Who a paid step's money went to: the platform treasury (a built-in agent,
 # ADR 0016) or an operator's wallet.
 PayeeRole = Literal["platform_treasury", "operator"]
@@ -629,7 +648,9 @@ class SettlementView(BaseModel):
     charge_tx: str | None
     proof_tx: str | None
     steps: list[SettlementStepView]
-    policy: CreditPolicy
+    # Escrow v2's platform credit, or escrow v3's arbiter-decided refund from
+    # the held payout; `funded_by` tells them apart.
+    policy: CreditPolicy | EscrowCreditPolicy
     # What every amount on this receipt is in, from the network config:
     # native XLM on testnet. Never assume USDC from the `*_usdc` field names.
     asset: AssetInfo = Field(default_factory=lambda: money.configured_asset() or money.UNKNOWN)
@@ -655,7 +676,7 @@ class SettlementView(BaseModel):
             charge_tx=record.charge_tx,
             proof_tx=record.proof_tx,
             steps=steps,
-            policy=CreditPolicy.in_force(fraction),
+            policy=EscrowCreditPolicy() if dispute_svc.is_v3_settlement(record) else CreditPolicy.in_force(fraction),
             totals=SettlementTotals.of(record, steps),
         )
 
