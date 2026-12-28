@@ -133,6 +133,24 @@ def test_the_same_page_twice_stores_once(make_store: Callable[[], MetricsStore])
     _run(make_store, body)
 
 
+def test_ledger_v3_agents_are_the_agents_its_events_name(make_store: Callable[[], MetricsStore]) -> None:
+    ledger_v3 = "CLEDGERV3"
+    rows = [
+        _row("e-1", contract=ledger_v3, kind="ledger_v3", topic=("v3", "rated", "agt_a"), agent_id="agt_a"),
+        _row("e-2", contract=ledger_v3, kind="ledger_v3", topic=("v3", "disputed", "agt_b"), agent_id="agt_b"),
+        _row("e-3", contract=ledger_v3, kind="ledger_v3", topic=("v3", "rated", "agt_a"), agent_id="agt_a"),
+        _row("e-4", contract=ledger_v3, kind="ledger_v3", topic=("v3", "allow"), agent_id=None),
+        _row("e-5"),
+    ]
+
+    async def body(store: MetricsStore) -> None:
+        assert await store.ledger_v3_agents() == set()
+        await store.append_events(rows, contract=ledger_v3, last_ledger=6_200_000, paging_token="t1")
+        assert await store.ledger_v3_agents() == {"agt_a", "agt_b"}
+
+    _run(make_store, body)
+
+
 def test_two_same_topic_events_in_one_tx_are_both_kept(make_store: Callable[[], MetricsStore]) -> None:
     """One agent serving two steps of one settle: two `charged` events with the
     same contract, transaction, topic and ledger. Only the event id differs."""
