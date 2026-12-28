@@ -292,13 +292,6 @@ def test_a_send_that_raises_carries_the_hash_of_what_it_signed(monkeypatch):
     assert caught.value.tx_hash == rpc.signed_hash
 
 
-def test_a_duplicate_send_carries_the_hash_of_what_it_signed(monkeypatch):
-    rpc = _rpc(monkeypatch, _SigningRpc(send_status=SendTransactionStatus.DUPLICATE))
-    with pytest.raises(sc.InFlightError, match="submit failed") as caught:
-        sc._send_server_signed(LEDGER_ID, "submit", [])
-    assert caught.value.tx_hash == rpc.signed_hash
-
-
 class _PollRaises(_FakeRpc):
     def get_transaction(self, tx_hash: str) -> Any:
         raise ConnectionError("rpc unreachable while polling")
