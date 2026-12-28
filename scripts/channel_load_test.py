@@ -31,7 +31,9 @@ Runs (S2-22 review D-13; team wallets only):
         --fee-source-from-stellar-cli orizon-testnet-settler --send > load-stage-a.json
 
     # stage C: two processes at once on the same 4 channels, 8 transfers each;
-    # proves two processes never collide (expect switches_total > 0).
+    # proves two processes never collide (expect switches_total > 0). Each
+    # process adds its index to the amount (1 and 2 stroops), so the two never
+    # build byte-identical transactions on one channel and sequence.
     python scripts/channel_load_test.py --stage a --n 8 --processes 2 \\
         --keys-from-stellar-cli orizon-chan-1,orizon-chan-2,orizon-chan-3,orizon-chan-4 \\
         --fee-source-from-stellar-cli orizon-testnet-settler --send > load-stage-c.json
@@ -388,8 +390,17 @@ async def run_legacy(source: Keypair, sink: str, n: int, amount: int, start_at: 
     }
 
 
-async def run_stage_a(platform: str, sink: str, n: int, amount: int, start_at: float | None) -> dict[str, Any]:
-    """`n` transfers platform -> sink at once, through the backend's own submit path."""
+async def run_stage_a(
+    platform: str, sink: str, n: int, amount: int, start_at: float | None, process_index: int
+) -> dict[str, Any]:
+    """`n` transfers platform -> sink at once, through the backend's own submit path.
+
+    Each transfer moves `amount` plus this process's index, so stage C's
+    processes never build byte-identical transactions on one channel and
+    sequence: that would be one transaction, answered DUPLICATE to the second
+    sender, where stage C sets out to show two colliding on the channel.
+    """
+    amount += process_index
     sac = Asset.native().contract_id(sc.network_passphrase())
     args = [scval.to_address(platform), scval.to_address(sink), scval.to_int128(amount)]
     await wait_until(start_at)
@@ -402,6 +413,8 @@ async def run_stage_a(platform: str, sink: str, n: int, amount: int, start_at: f
         "platform": platform,
         "sink": sink,
         "contract": sac,
+        "amount": amount,
+        "process_index": process_index,
         **summarize(outcomes),
         **pool_counters(),
         "transactions": [asdict(o) for o in outcomes],
@@ -445,8 +458,9 @@ async def run_stage_b(platform: str, payer: Keypair, escrow: str, agent_id: str,
 # ── stage C: processes at once ──────────────────────────────────────────
 
 
-def child_argv(argv: Sequence[str], start_at: float) -> list[str]:
-    """This run's own arguments for one child: no `--processes`, one shared start time."""
+def child_argv(argv: Sequence[str], start_at: float, index: int) -> list[str]:
+    """This run's own arguments for one child: no `--processes`, one shared
+    start time, and the child's own index, which stage A adds to its amount."""
     out: list[str] = []
     skip = False
     for arg in argv:
@@ -459,7 +473,15 @@ def child_argv(argv: Sequence[str], start_at: float) -> list[str]:
         if arg.startswith("--processes="):
             continue
         out.append(arg)
-    return [sys.executable, str(Path(__file__).resolve()), *out, "--start-at", f"{start_at:.3f}"]
+    return [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        *out,
+        "--start-at",
+        f"{start_at:.3f}",
+        "--process-index",
+        str(index),
+    ]
 
 
 def spawn(argv: list[str]) -> subprocess.Popen[str]:
@@ -469,7 +491,7 @@ def spawn(argv: list[str]) -> subprocess.Popen[str]:
 def run_processes(argv: Sequence[str], processes: int, lead_seconds: float) -> dict[str, Any]:
     """Run this stage in `processes` processes started together; merge their reports."""
     start_at = time.time() + lead_seconds
-    children = [spawn(child_argv(argv, start_at)) for _ in range(processes)]
+    children = [spawn(child_argv(argv, start_at, index)) for index in range(processes)]
     reports: list[dict[str, Any]] = []
     for child in children:
         out, _ = child.communicate()
@@ -512,6 +534,7 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--legacy-source-from-stellar-cli", help="legacy run: the one team account to send from")
     p.add_argument("--payer-from-stellar-cli", help="stage B: stellar-cli identity of the payer")
     p.add_argument("--start-at", type=float, help=argparse.SUPPRESS)
+    p.add_argument("--process-index", type=int, default=0, help=argparse.SUPPRESS)
     p.add_argument("--lead-seconds", type=float, default=15.0, help="stage C: time for the processes to start")
     p.add_argument("--send", action="store_true", help="send for real; without it, print the plan only")
     p.add_argument("--json", action="store_true", help="accepted for the runbook's commands; the report is always JSON")
@@ -533,7 +556,9 @@ async def run(args: argparse.Namespace, keys: Keys, wallets: dict[str, str]) -> 
         raise Refused("pool mode needs channel accounts: pass --keys-from-stellar-cli or set CHANNEL_ACCOUNT_SECRETS")
     platform = sc.signer_public_key()
     if args.stage == "a":
-        return await run_stage_a(platform, args.sink or default_sink(wallets), args.n, amount, args.start_at)
+        return await run_stage_a(
+            platform, args.sink or default_sink(wallets), args.n, amount, args.start_at, args.process_index
+        )
     if keys.payer is None:
         raise Refused("stage B needs --payer-from-stellar-cli")
     if not args.escrow:

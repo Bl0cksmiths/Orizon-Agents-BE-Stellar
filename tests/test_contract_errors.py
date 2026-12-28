@@ -121,8 +121,9 @@ def test_any_other_simulation_failure_stays_a_plain_runtime_error(monkeypatch):
 # Every raise on the backend-signed submit path is on one side of
 # `sendTransaction` or the other. Before it, no transaction exists anywhere
 # but this process, so nothing can land later: that is `NotSubmittedError`.
-# After it — a send that raised, a DUPLICATE, a poll that lost track — the
-# transaction may be on its way, and must never be reported as refused.
+# After it — a send that raised, a poll that lost track — the transaction may
+# be on its way, and must never be reported as refused. (A DUPLICATE is not
+# a failure at all: it is polled like PENDING, tests/test_duplicate_send.py.)
 
 HOST_SIMULATION_ERROR = (
     "HostError: Error(Value, InvalidInput)\n\nEvent log (newest first):\n   0: [Diagnostic Event] "
@@ -259,14 +260,6 @@ def test_a_send_the_rpc_refused_is_not_submitted(monkeypatch, status):
         sc._send_server_signed(LEDGER_ID, "submit", [])
 
 
-def test_a_duplicate_send_may_still_land_and_is_not_called_refused(monkeypatch):
-    """DUPLICATE says an identical transaction is already pending. It may land."""
-    _rpc(monkeypatch, _FakeRpc(send_status=SendTransactionStatus.DUPLICATE))
-    with pytest.raises(RuntimeError, match="submit failed") as caught:
-        sc._send_server_signed(LEDGER_ID, "submit", [])
-    assert not isinstance(caught.value, sc.NotSubmittedError)
-
-
 def test_a_send_that_raises_may_still_land_and_is_not_called_refused(monkeypatch):
     """The request may have reached the RPC before the connection dropped."""
     rpc = _rpc(monkeypatch, _FakeRpc(fail_at="send_raises"))
@@ -297,13 +290,6 @@ def test_a_send_that_raises_carries_the_hash_of_what_it_signed(monkeypatch):
         sc._send_server_signed(LEDGER_ID, "submit", [])
     assert rpc.signed_hash is not None
     assert len(rpc.signed_hash) == 64
-    assert caught.value.tx_hash == rpc.signed_hash
-
-
-def test_a_duplicate_send_carries_the_hash_of_what_it_signed(monkeypatch):
-    rpc = _rpc(monkeypatch, _SigningRpc(send_status=SendTransactionStatus.DUPLICATE))
-    with pytest.raises(sc.InFlightError, match="submit failed") as caught:
-        sc._send_server_signed(LEDGER_ID, "submit", [])
     assert caught.value.tx_hash == rpc.signed_hash
 
 

@@ -622,9 +622,10 @@ class NotSubmittedError(RuntimeError):
     stand is refused the same way.
 
     Anything that can fail AFTER the send was attempted is NOT this — a send
-    that raised, a `DUPLICATE`, a poll that lost track — because the
-    transaction may be on its way; those stay plain exceptions and a caller
-    must keep treating them as "may still land".
+    that raised, a poll that lost track — because the transaction may be on
+    its way; those stay plain exceptions and a caller must keep treating them
+    as "may still land". A `DUPLICATE` answer is no failure at all: the same
+    bytes are already pending, and the hash is polled as after `PENDING`.
 
     Still a RuntimeError, so every existing `except` keeps catching it.
     """
@@ -650,9 +651,9 @@ class InFlightError(RuntimeError):
 
     The opposite of `NotSubmittedError`, and raised only once the transaction
     is signed: the send raised (the request may have reached the RPC before
-    the connection dropped), the RPC answered `DUPLICATE` (an identical
-    transaction is already pending), or the status poll itself raised. Any of
-    these may still land, so a caller must keep treating it as in flight.
+    the connection dropped), or the status poll itself raised. Either may
+    still land, so a caller must keep treating it as in flight. (A `DUPLICATE`
+    send is not one of these: its hash is polled to an outcome.)
 
     What it adds over a bare exception is `tx_hash`, the hash of the signed
     transaction. It is known the moment the envelope is signed, and it is the
@@ -691,15 +692,14 @@ def _before_send(stage: str) -> Iterator[None]:
         raise NotSubmittedError(f"{stage} failed: {e}") from e
 
 
-# The send answers that mean the RPC refused the transaction and holds nothing
-# of it. `DUPLICATE` is missing on purpose: it says an identical transaction is
-# already pending, which may yet land.
-_SEND_REFUSED = frozenset({SendTransactionStatus.ERROR, SendTransactionStatus.TRY_AGAIN_LATER})
-
-
-def _send_refusal(message: str, status: Any) -> RuntimeError:
-    """The exception for a send answered with something other than PENDING."""
-    return NotSubmittedError(message) if status in _SEND_REFUSED else RuntimeError(message)
+# The send answers that leave the transaction with the RPC, to be polled by its
+# hash. `DUPLICATE` says these exact bytes are already pending: another send of
+# the same envelope got there first (a retried request, or a second process
+# that built the identical transaction on the same source and sequence). Same
+# bytes, same hash, so its outcome is that hash's, polled like `PENDING`;
+# nothing is rebuilt, re-signed or re-fee'd. The other two answers, `ERROR` and
+# `TRY_AGAIN_LATER`, are refusals: the RPC holds nothing of the transaction.
+_SEND_ACCEPTED = frozenset({SendTransactionStatus.PENDING, SendTransactionStatus.DUPLICATE})
 
 
 def _prepare_or_contract_error(server: SorobanServer, tx: Any) -> Any:
@@ -784,10 +784,10 @@ def _send_server_signed(
             sent = server.send_transaction(tx)
         except Exception as e:
             raise InFlightError(f"send failed: {e}", tx_hash) from e
-        if sent.status != SendTransactionStatus.PENDING:
-            if sent.status in _SEND_REFUSED:
-                raise NotSubmittedError(f"submit failed: {sent.error_result_xdr}")
-            raise InFlightError(f"submit failed: {sent.error_result_xdr}", tx_hash)
+        if sent.status not in _SEND_ACCEPTED:
+            raise NotSubmittedError(f"submit failed: {sent.error_result_xdr}")
+        if sent.status == SendTransactionStatus.DUPLICATE:
+            span["duplicate"] = True
         span["stage"] = "pending"
         span["tx"] = sent.hash
     return sent.hash
@@ -1046,10 +1046,12 @@ def _send_signed_xdr(signed_xdr: str) -> str:
     with _rpc_span("submit-signed", _short(tx_hash), slow_ms=SLOW_SUBMIT_MS, notable=True) as span:
         span["src"] = _short(src)
         sent = server.send_transaction(env)
-        if sent.status != SendTransactionStatus.PENDING:
+        if sent.status not in _SEND_ACCEPTED:
             detail = f"status={sent.status} error={getattr(sent, 'error_result_xdr', None)} hash={sent.hash}"
             logger.error("[stellar.submit] send failed: %s", detail)
-            raise _send_refusal(f"submit failed ({detail})", sent.status)
+            raise NotSubmittedError(f"submit failed ({detail})")
+        if sent.status == SendTransactionStatus.DUPLICATE:
+            span["duplicate"] = True
         span["stage"] = "pending"
     return sent.hash
 

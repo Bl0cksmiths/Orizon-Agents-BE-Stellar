@@ -236,6 +236,24 @@ def test_stage_a_sends_n_transfers_from_the_platform_to_the_sink(monkeypatch, cl
     assert not any(secret in out + err for secret in _secrets(cli))
 
 
+def test_a_stage_c_process_sends_its_own_amount(monkeypatch, cli, no_signing_key, capsys) -> None:
+    """Two processes sending the same transfer can build byte-identical
+    transactions on one channel and sequence: one transaction, answered
+    DUPLICATE to the second sender, not the collision stage C exists to show
+    (Week 2's 15/16). Each process adds its index to the amount instead."""
+    submit = _Submit([_ok(n) for n in range(2)])
+    monkeypatch.setattr(sc, "invoke_with_server_key_async", submit)
+
+    code = load.main(["--stage", "a", "--n", "2", "--process-index", "1", *POOL_KEYS, "--send"])
+
+    report = json.loads(capsys.readouterr().out)
+    platform = cli.identities["settler"].public_key
+    expected = [scval.to_address(platform), scval.to_address(SINK), scval.to_int128(2)]
+    assert code == 0
+    assert submit.calls == [(NATIVE_SAC, "transfer", expected)] * 2
+    assert (report["amount"], report["process_index"]) == (2, 1)
+
+
 def _fee_bumped(channel: Keypair, sequence: int, fee_source: str) -> tuple[str, str]:
     """A channel's transfer inside a fee bump: (outer hash, envelope XDR)."""
     from stellar_sdk import Account, TransactionBuilder
@@ -459,6 +477,11 @@ class _Child:
         return json.dumps(self.report), None
 
 
+def _without_index(argv: list[str]) -> list[str]:
+    at = argv.index("--process-index")
+    return argv[:at] + argv[at + 2 :]
+
+
 def test_stage_c_starts_the_processes_together_and_merges_their_reports(monkeypatch, cli, capsys) -> None:
     spawned: list[list[str]] = []
     reports = [
@@ -477,7 +500,10 @@ def test_stage_c_starts_the_processes_together_and_merges_their_reports(monkeypa
     report = json.loads(capsys.readouterr().out)
     assert code == 0
     assert len(spawned) == 2
-    assert spawned[0] == spawned[1]
+    # The same run in each, but each with its own index, so the two never
+    # build byte-identical transfers (test_a_stage_c_process_sends_its_own_amount).
+    assert [argv[argv.index("--process-index") + 1] for argv in spawned] == ["0", "1"]
+    assert [_without_index(argv) for argv in spawned] == [_without_index(spawned[0])] * 2
     child = spawned[0]
     assert "--processes" not in child
     assert child[child.index("--keys-from-stellar-cli") + 1] == "chan-1,chan-2,chan-3,chan-4"

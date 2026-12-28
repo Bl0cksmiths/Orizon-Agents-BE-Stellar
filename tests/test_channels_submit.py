@@ -268,13 +268,18 @@ def test_sequence_cache_skips_load_account_on_the_second_submit(monkeypatch, poo
 # ── what may and may not be in flight ───────────────────────────
 
 
-def test_duplicate_is_in_flight_with_outer_hash(monkeypatch, pool) -> None:
+def test_duplicate_is_already_submitted_with_outer_hash(monkeypatch, pool) -> None:
+    """DUPLICATE: these exact bytes are already pending (stage C's twin from a
+    second process), so the hash goes back to be polled and the sequence
+    number counts as used, as after PENDING."""
     rpc = _rpc(monkeypatch, FakeRpc([(SendTransactionStatus.DUPLICATE, None)]))
+    ch = pool.channels[0]
 
-    with pytest.raises(sc.InFlightError) as caught:
-        _send(pool.channels[0])
+    tx_hash, _ = _send(ch)
 
-    assert caught.value.tx_hash == rpc.sent[0].hash_hex()
+    [envelope] = rpc.sent
+    assert tx_hash == envelope.hash_hex()
+    assert ch.next_seq == LEDGER_SEQ + 2
 
 
 def test_send_exception_is_in_flight_with_outer_hash(monkeypatch, pool) -> None:
@@ -523,6 +528,25 @@ def test_invoke_returns_the_polled_result_and_frees_the_channel(monkeypatch, poo
     assert result == {"hash": outer, "status": "SUCCESS", "ledger": 7, "result": None}
     assert polled == [outer]
     assert used.mode == "pool"
+    assert [ch.state for ch in used.channels] == ["free"] * 4
+    assert used.channels[0].next_seq == LEDGER_SEQ + 2
+
+
+@pytest.mark.parametrize("outcome", ["SUCCESS", "FAILED"])
+def test_a_duplicate_is_polled_like_a_pending_send_and_frees_the_channel(monkeypatch, pool, outcome) -> None:
+    """Stage C: the twin landed, so this caller answers that hash's outcome.
+    One send: no rebuild, no second signature, no other channel, no new fee."""
+    rpc = _rpc(monkeypatch, FakeRpc([(SendTransactionStatus.DUPLICATE, None)]))
+    polled = _poll(monkeypatch, outcome)
+
+    result, used = _invoke()
+
+    [envelope] = rpc.sent
+    outer = envelope.hash_hex()
+    assert result == {"hash": outer, "status": outcome, "ledger": 7, "result": None}
+    assert polled == [outer]
+    assert envelope.transaction.fee == channels.FEE_BUMP_BASE_FEE * 2 + RESOURCE_FEE
+    assert used.switches == 0
     assert [ch.state for ch in used.channels] == ["free"] * 4
     assert used.channels[0].next_seq == LEDGER_SEQ + 2
 
