@@ -285,7 +285,7 @@ async def _execute_paid(
             return await _refuse_expired(plan, auth_id_hex, payer)
         # Read, never guessed, before any paid run: an unreadable version is a
         # 503 here, where `execute_plan` would read it as v1 and skip its check.
-        enforced = await guard.escrow_version() >= 2
+        enforced = await guard.escrow_version(auth_id_hex) >= 2
         if enforced:
             guard.claim(auth_id_hex)
         try:
