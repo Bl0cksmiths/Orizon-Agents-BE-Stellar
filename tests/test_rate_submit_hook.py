@@ -21,7 +21,7 @@ from stellar_sdk import Account, Keypair, Network, StrKey, TransactionBuilder
 from app.config import settings
 from app.main import app
 from app.routers import stellar as stellar_router
-from app.services import dispute_store, rating_v3, reputation_svc
+from app.services import dispute_store, dispute_svc, rating_v3, reputation_svc
 from app.services.dispute_store import InMemoryDisputeStore
 from app.services.escrow_v3 import Invocation
 from app.stellar import client as sc
@@ -126,6 +126,7 @@ def test_a_double_submit_of_one_envelope_records_one_rating(store, monkeypatch) 
 def booted(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     dispute_store._store = None
     monkeypatch.setattr(stellar_router, "SUBMIT_HOOKS", {})
+    monkeypatch.setattr(dispute_svc, "ON_RESOLVED", [])
     monkeypatch.setattr(settings, "escrow_v3_contract", "")
     monkeypatch.setattr(settings, "escrow_v3_usdc_contract", "")
     yield
