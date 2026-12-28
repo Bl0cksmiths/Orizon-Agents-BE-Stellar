@@ -160,6 +160,14 @@ class MetricsStore(Protocol):
 
     async def count_events(self, contract: str) -> int: ...
 
+    async def ledger_v3_agents(self) -> set[str]:
+        """Every agent a stored ledger v3 event names (S2-33, OD-S33-A).
+
+        Read once at boot, so the merged reputation read skips the v3 RPC for
+        agents with no v3 evidence; one indexed SELECT DISTINCT.
+        """
+        ...
+
     async def record_outcomes(self, outcomes: Sequence[DispatchOutcome]) -> None:
         """Append dispatch outcomes, pruning those past 90 days at most hourly."""
         ...
@@ -288,6 +296,9 @@ class InMemoryMetricsStore:
 
     async def count_events(self, contract: str) -> int:
         return sum(1 for c, _ in self.events if c == contract)
+
+    async def ledger_v3_agents(self) -> set[str]:
+        return {row.agent_id for row in self.events.values() if row.kind == "ledger_v3" and row.agent_id is not None}
 
     async def record_outcomes(self, outcomes: Sequence[DispatchOutcome]) -> None:
         now = self._clock()
@@ -689,6 +700,8 @@ SELECT (SELECT at FROM upheld) AS last_upheld_at,
 """
 _SELECT_CURSORS_SQL = "SELECT contract, last_ledger, paging_token, updated_at FROM chain_cursor"
 _COUNT_EVENTS_SQL = "SELECT count(*) FROM chain_events WHERE contract = $1"
+# Served by chain_events_agent_idx (kind, agent_id, at).
+_LEDGER_V3_AGENTS_SQL = "SELECT DISTINCT agent_id FROM chain_events WHERE kind = 'ledger_v3' AND agent_id IS NOT NULL"
 _COUNT_OUTCOMES_SQL = "SELECT count(*) FROM dispatch_outcomes WHERE agent_id = $1"
 # S2-11's demotion read: the class filter sits in the WHERE, before the
 # LIMIT, so "the newest 10" are the newest 10 COUNTED. Served by
@@ -794,6 +807,11 @@ class PostgresMetricsStore:
     async def count_events(self, contract: str) -> int:
         async with self._connection() as conn:
             return int(await conn.fetchval(_COUNT_EVENTS_SQL, contract))
+
+    @outage_boundary(STORE_NAME)
+    async def ledger_v3_agents(self) -> set[str]:
+        async with self._connection() as conn:
+            return {str(row["agent_id"]) for row in await conn.fetch(_LEDGER_V3_AGENTS_SQL)}
 
     @outage_boundary(STORE_NAME)
     async def record_outcomes(self, outcomes: Sequence[DispatchOutcome]) -> None:
