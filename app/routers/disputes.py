@@ -688,6 +688,10 @@ class SettlementView(BaseModel):
     totals: SettlementTotals | None = None
     # 3 when the run settled on escrow v3 (its auth id is 32 bytes); null before.
     escrow_version: int | None = None
+    # The escrow v3 instance the run's holds sit on (C…): the one its authorize
+    # named, so every hold of a run shares it. Null before v3 and on a run that
+    # holds nothing. The frontend picks the pinned escrow (XLM or USDC) by it.
+    escrow_contract: str | None = None
 
     @classmethod
     def of(cls, record: SettlementRecord, holds: Sequence[HoldRow] = ()) -> SettlementView:
