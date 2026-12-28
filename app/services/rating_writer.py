@@ -42,6 +42,11 @@ from ..stellar import client as sc
 logger = logging.getLogger(__name__)
 
 WriterStatus = Literal["disabled", "no_signer", "scorer", "not_scorer", "unchecked"]
+# Which ledger a verdict is about (S2-33): the legacy ReputationLedger every v2
+# run still rates, or the receipt-bound ledger v3. Both take ratings only from
+# their stored Scorer, kept in instance storage under the same `Scorer` key,
+# so one read serves both. Every caller that names none means the legacy one.
+Ledger = Literal["legacy", "v3"]
 
 
 @dataclass(frozen=True)
@@ -58,9 +63,15 @@ class ConfigGap:
 _REPUTATION_OFF = ConfigGap("disabled", "REPUTATION_ENABLED is false", "reputation is disabled")
 _NO_LEDGER = ConfigGap("disabled", "STELLAR_REPUTATION_LEDGER is unset", "no reputation ledger is configured")
 _NO_KEY = ConfigGap("no_signer", "STELLAR_SIGNING_KEY is unset", "no signing key is configured")
+_NO_LEDGER_V3 = ConfigGap("disabled", "REPUTATION_LEDGER_V3 is unset", "no receipt-bound ledger is configured")
 
 
-def config_gap() -> ConfigGap | None:
+def ledger_id(ledger: Ledger = "legacy") -> str:
+    """The contract id configured for `ledger`, or "" when none is."""
+    return (settings.reputation_ledger_v3 if ledger == "v3" else settings.stellar_reputation_ledger).strip()
+
+
+def config_gap(ledger: Ledger = "legacy") -> ConfigGap | None:
     """The first missing setting that stops ratings, or None when all are set.
 
     Presence only, in the order an operator would fix them — and exactly the
@@ -69,8 +80,8 @@ def config_gap() -> ConfigGap | None:
     """
     if not settings.reputation_enabled:
         return _REPUTATION_OFF
-    if not settings.stellar_reputation_ledger:
-        return _NO_LEDGER
+    if not ledger_id(ledger):
+        return _NO_LEDGER_V3 if ledger == "v3" else _NO_LEDGER
     if not settings.stellar_signing_key:
         return _NO_KEY
     return None
@@ -108,11 +119,24 @@ class _ScorerRead:
     error: str | None = None
 
 
-# The last attempt, whatever its outcome. None until the first one resolves.
+# The last attempt per ledger, whatever its outcome. None until one resolves.
 _last_read: _ScorerRead | None = None
+_last_read_v3: _ScorerRead | None = None
 
 
-async def _read_scorer(ledger: str) -> None:
+def _stored_read(ledger: Ledger) -> _ScorerRead | None:
+    return _last_read_v3 if ledger == "v3" else _last_read
+
+
+def _store_read(ledger: Ledger, read: _ScorerRead) -> None:
+    global _last_read, _last_read_v3
+    if ledger == "v3":
+        _last_read_v3 = read
+    else:
+        _last_read = read
+
+
+async def _read_scorer(contract: str, ledger: Ledger = "legacy") -> None:
     """Read `ledger`'s stored Scorer once and remember the outcome. Never raises.
 
     `sc.ledger_scorer` is blocking (stellar-sdk is synchronous), so it runs on
@@ -120,17 +144,17 @@ async def _read_scorer(ledger: str) -> None:
     thread it leaves behind runs on until the client's own HTTP timeouts end
     it, which is why this bound sits above theirs rather than replacing them.
     """
-    global _last_read
     try:
-        scorer = await asyncio.wait_for(asyncio.to_thread(sc.ledger_scorer, ledger), SCORER_READ_TIMEOUT_SECONDS)
+        scorer = await asyncio.wait_for(asyncio.to_thread(sc.ledger_scorer, contract), SCORER_READ_TIMEOUT_SECONDS)
     except TimeoutError:
-        _last_read = _ScorerRead(ledger, time.monotonic(), error=f"timed out after {SCORER_READ_TIMEOUT_SECONDS:g}s")
+        read = _ScorerRead(contract, time.monotonic(), error=f"timed out after {SCORER_READ_TIMEOUT_SECONDS:g}s")
     except Exception as e:
         # The client's RPC span has already logged this at ERROR, text and
         # all; the verdict keeps the type alone.
-        _last_read = _ScorerRead(ledger, time.monotonic(), error=type(e).__name__)
+        read = _ScorerRead(contract, time.monotonic(), error=type(e).__name__)
     else:
-        _last_read = _ScorerRead(ledger, time.monotonic(), scorer=scorer)
+        read = _ScorerRead(contract, time.monotonic(), scorer=scorer)
+    _store_read(ledger, read)
 
 
 # ── the verdict ─────────────────────────────────────────────────
@@ -176,20 +200,20 @@ def _signer() -> str | None:
         return None
 
 
-def verdict() -> WriterVerdict:
-    """The verdict from config and the last chain read. Never does I/O.
+def verdict(ledger: Ledger = "legacy") -> WriterVerdict:
+    """The verdict for `ledger` from config and its last chain read. Never does I/O.
 
     A read older than its TTL is still reported — it is the best this process
     knows — until `check()` or `refresh_if_stale()` replaces it.
     """
-    gap = config_gap()
+    gap = config_gap(ledger)
     if gap is not None:
         return WriterVerdict(gap.status, gap=gap)
     signer = _signer()
     if signer is None:
         return WriterVerdict("no_signer", gap=_BAD_KEY)
-    read = _last_read
-    if read is None or read.ledger != settings.stellar_reputation_ledger:
+    read = _stored_read(ledger)
+    if read is None or read.ledger != ledger_id(ledger):
         return WriterVerdict("unchecked", signer=signer, read_error="not read yet")
     if read.error is not None:
         return WriterVerdict("unchecked", signer=signer, read_error=read.error)
@@ -202,58 +226,62 @@ def verdict() -> WriterVerdict:
 
 # ── keeping it current ──────────────────────────────────────────
 
-# The read in flight, shared by everyone who wants one — the startup check and
-# any number of probes — so concurrent askers cost a single RPC call.
+# The read in flight per ledger, shared by everyone who wants one — the startup
+# check and any number of probes — so concurrent askers cost a single RPC call.
 _read_task: asyncio.Task[None] | None = None
+_read_task_v3: asyncio.Task[None] | None = None
 
 
-def _needs_read() -> bool:
+def _needs_read(ledger: Ledger = "legacy") -> bool:
     """Whether the chain decides the verdict and the cached read cannot answer."""
-    if config_gap() is not None or _signer() is None:
+    if config_gap(ledger) is not None or _signer() is None:
         return False
-    read = _last_read
-    if read is None or read.ledger != settings.stellar_reputation_ledger:
+    read = _stored_read(ledger)
+    if read is None or read.ledger != ledger_id(ledger):
         return True
     ttl = SCORER_TTL_SECONDS if read.error is None else UNCHECKED_RETRY_SECONDS
     return time.monotonic() - read.at >= ttl
 
 
-def _start_read() -> asyncio.Task[None]:
-    """The read in flight on this loop, starting one if there is none."""
-    global _read_task
+def _start_read(ledger: Ledger = "legacy") -> asyncio.Task[None]:
+    """The read in flight on this loop for `ledger`, starting one if there is none."""
+    global _read_task, _read_task_v3
     loop = asyncio.get_running_loop()
-    task = _read_task
+    task = _read_task_v3 if ledger == "v3" else _read_task
     if task is None or task.done() or task.get_loop() is not loop:
-        task = loop.create_task(_read_scorer(settings.stellar_reputation_ledger))
-        _read_task = task
+        task = loop.create_task(_read_scorer(ledger_id(ledger), ledger))
+        if ledger == "v3":
+            _read_task_v3 = task
+        else:
+            _read_task = task
     return task
 
 
-async def check() -> WriterVerdict:
+async def check(ledger: Ledger = "legacy") -> WriterVerdict:
     """The verdict, reading the chain first when the cached read cannot answer.
 
     Bounded by SCORER_READ_TIMEOUT_SECONDS and never raises: a read that fails
     or times out is the `unchecked` verdict, not an exception.
     """
-    if _needs_read():
-        await _start_read()
-    return verdict()
+    if _needs_read(ledger):
+        await _start_read(ledger)
+    return verdict(ledger)
 
 
-def refresh_if_stale() -> None:
+def refresh_if_stale(ledger: Ledger = "legacy") -> None:
     """Start a background read when the cached one cannot answer. Never waits.
 
     For /readiness, which stays free of live network calls: the probe reports
     what is cached, and this is what makes the next probe current.
     """
-    if _needs_read():
-        _start_read()
+    if _needs_read(ledger):
+        _start_read(ledger)
 
 
 # ── saying it at boot ───────────────────────────────────────────
 
 
-def report(v: WriterVerdict) -> None:
+def report(v: WriterVerdict, ledger: Ledger = "legacy") -> None:
     """Log the verdict as one line: INFO when ratings can land, WARNING otherwise.
 
     The healthy case speaks too, for the reason main.py's cold-start line does:
@@ -262,44 +290,51 @@ def report(v: WriterVerdict) -> None:
     opening source — both addresses when they disagree — and none can carry a
     secret: the signer is a public key, and read errors are type names.
     """
-    ledger = settings.stellar_reputation_ledger
+    contract = ledger_id(ledger)
+    name = "ReputationLedger v3" if ledger == "v3" else "ReputationLedger"
+    variable = "REPUTATION_LEDGER_V3" if ledger == "v3" else "STELLAR_REPUTATION_LEDGER"
     if v.status == "scorer":
         logger.info(
-            "ratings writer ok: signer %s is the Scorer of ReputationLedger %s, so wallet-authorized "
+            "ratings writer ok: signer %s is the Scorer of %s %s, so wallet-authorized "
             "runs will write their ratings on-chain (simulated runs never rate, by design).",
             v.signer,
-            ledger,
+            name,
+            contract,
         )
     elif v.status == "not_scorer" and v.scorer is not None:
         logger.warning(
-            "ratings writer BROKEN: STELLAR_SIGNING_KEY signs as %s, but ReputationLedger %s accepts "
+            "ratings writer BROKEN: STELLAR_SIGNING_KEY signs as %s, but %s %s accepts "
             "ratings only from its Scorer %s. Every rating submit will revert with Unauthorized, so no "
             "paid run adds on-chain evidence and every agent stays on the prior — while /readiness "
             "still reports the signer configured. Fix it on-chain: the ledger admin calls "
             "set_scorer(%s). Swapping STELLAR_SIGNING_KEY instead would also change the settler and "
             "sealer.",
             v.signer,
-            ledger,
+            name,
+            contract,
             v.scorer,
             v.signer,
         )
     elif v.status == "not_scorer":
         logger.warning(
-            "ratings writer BROKEN: ReputationLedger %s stores no Scorer on %s — no contract instance "
+            "ratings writer BROKEN: %s %s stores no Scorer on %s — no contract instance "
             "lives at that id on this network, or it is not a ReputationLedger. Every rating submit "
-            "will fail, so paid runs will not be rated. Check STELLAR_REPUTATION_LEDGER against the "
+            "will fail, so paid runs will not be rated. Check %s against the "
             "ledger deployed for STELLAR_NETWORK=%s.",
-            ledger,
+            name,
+            contract,
             settings.stellar_network,
+            variable,
             settings.stellar_network,
         )
     elif v.status == "unchecked":
         logger.warning(
-            "ratings writer unchecked: could not read the Scorer of ReputationLedger %s (%s), so "
+            "ratings writer unchecked: could not read the Scorer of %s %s (%s), so "
             "whether signer %s may rate is unknown. Paid runs still submit their ratings, and if the "
             "signer is not the Scorer each one reverts with Unauthorized. /readiness retries the read "
             "and reports ratings.writer once it lands.",
-            ledger,
+            name,
+            contract,
             v.read_error,
             v.signer,
         )
@@ -319,6 +354,10 @@ _report_task: asyncio.Task[None] | None = None
 
 async def _check_and_report() -> None:
     report(await check())
+    # The receipt-bound ledger is checked only once it is configured: unset,
+    # it is the rollout not yet reached, not a writer that is off.
+    if ledger_id("v3"):
+        report(await check("v3"), "v3")
 
 
 def start() -> None:
@@ -354,10 +393,12 @@ async def stop() -> None:
     Without this a shutdown inside a slow read leaves a pending task for the
     loop to destroy — the noise lifespan already goes out of its way to avoid.
     """
-    global _report_task, _read_task
+    global _report_task, _read_task, _read_task_v3
     loop = asyncio.get_running_loop()
-    tasks = [t for t in (_report_task, _read_task) if t is not None and not t.done() and t.get_loop() is loop]
-    _report_task = _read_task = None
+    tasks = [
+        t for t in (_report_task, _read_task, _read_task_v3) if t is not None and not t.done() and t.get_loop() is loop
+    ]
+    _report_task = _read_task = _read_task_v3 = None
     for task in tasks:
         task.cancel()
     for task in tasks:
