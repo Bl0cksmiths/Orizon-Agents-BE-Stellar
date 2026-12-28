@@ -198,6 +198,11 @@ async def _v3_escrow() -> str:
     return contract
 
 
+def _custody_version(auth_id_hex: str) -> int:
+    """The one escrow version an id of this width may be read on: 3 for 64 hex, else 2."""
+    return 3 if escrow_v3.is_v3_auth(auth_id_hex) else 2
+
+
 async def escrow_for(auth_id_hex: str) -> tuple[str, int]:
     """(escrow contract, version) for this authorization, chosen by its id's width. Raises a coded 503.
 
@@ -355,7 +360,9 @@ async def _read_enforced(auth_id_hex: str) -> tuple[int, OnChainAuthorization | 
     version = await escrow_version(auth_id_hex)
     if version == 1:
         return 1, None
-    if version not in (2, 3):
+    # A v2-width id on a configured escrow answering anything but 2 (a v3
+    # instance wired into the v2 slot, say) is not read as either.
+    if version != _custody_version(auth_id_hex):
         raise _unreadable(f"PaymentEscrow version {version} is not one this guard knows")
     auth = await read_authorization(auth_id_hex)
     if auth is None:
@@ -407,7 +414,7 @@ async def check_reclaimable(auth_id_hex: str, payer: str) -> OnChainAuthorizatio
         raise AuthorizationRefused(
             409, "reclaim_unsupported", "this escrow holds no custody, so there is nothing to reclaim"
         )
-    if version not in (2, 3):
+    if version != _custody_version(auth_id_hex):
         raise _unreadable(f"PaymentEscrow version {version} is not one this guard knows")
     key = auth_id_hex.lower()
     auth = await read_authorization(key)
