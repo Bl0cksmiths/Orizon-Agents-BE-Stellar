@@ -40,9 +40,10 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Sequence
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Security
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -54,12 +55,22 @@ from ..security import (
     CodedHTTPException,
     ErrorEnvelope,
     KeyedRateLimiter,
+    _operator_key_scheme,
+    check_operator_key,
     client_identity,
     request_id_var,
     require_adjudicator,
+    require_arbiter,
 )
 from ..services import dispute_read, dispute_svc, platform_treasury, refund_svc, task_persistence
-from ..services.dispute_store import STORE_NAME, DisputeRecord, DisputeStatus, SettlementRecord, SettlementStep
+from ..services.dispute_store import (
+    STORE_NAME,
+    DisputeRecord,
+    DisputeStatus,
+    HoldRow,
+    SettlementRecord,
+    SettlementStep,
+)
 from ..services.external_binding import dispute_read_message
 from ..services.store_errors import with_store_outage
 from ..state import state
@@ -458,6 +469,7 @@ class EscrowCreditPolicy(BaseModel):
 # Who a paid step's money went to: the platform treasury (a built-in agent,
 # ADR 0016) or an operator's wallet.
 PayeeRole = Literal["platform_treasury", "operator"]
+ReceiptHoldState = Literal["held", "disputed", "released", "resolved", "release_due"]
 
 
 class SettlementStepView(BaseModel):
@@ -515,10 +527,46 @@ class SettlementStepView(BaseModel):
     # record written before the payee was kept.
     payee: str | None = None
     payee_role: PayeeRole | None = None
+    # Escrow v3 (S2-30, ADR 0020): the step's hold, mirrored from the chain.
+    # All null on a pre-v3 settlement and on a v3 step that paid nothing.
+    # `hold_state` is the chain's lowercase state, except that a `held` hold
+    # past `release_after` reads `release_due`: due, not yet swept.
+    hold_id_hex: str | None = None
+    hold_state: ReceiptHoldState | None = None
+    release_after: int | None = None
+    release_tx: str | None = None
+    dispute_tx: str | None = None
+    resolve_tx: str | None = None
+    refund_bps: int | None = None
+    # What the resolve split the hold into: back to the buyer, and to the operator.
+    hold_refunded: Amount | None = None
+    hold_paid: Amount | None = None
 
     @classmethod
-    def of(cls, step: SettlementStep, fraction: float) -> SettlementStepView:
+    def of(cls, step: SettlementStep, fraction: float, hold: HoldRow | None = None) -> SettlementStepView:
         """Project a settled step onto the wire, pricing its credit under `fraction`."""
+        view = cls._of(step, fraction)
+        if hold is None:
+            return view
+        state: ReceiptHoldState = hold.state
+        if state == "held" and hold.release_after <= time.time():
+            state = "release_due"
+        return view.model_copy(
+            update={
+                "hold_id_hex": hold.hold_id_hex,
+                "hold_state": state,
+                "release_after": hold.release_after,
+                "release_tx": hold.release_tx,
+                "dispute_tx": hold.dispute_tx,
+                "resolve_tx": hold.resolve_tx,
+                "refund_bps": hold.refund_bps,
+                "hold_refunded": _amount(hold.refund_stroops),
+                "hold_paid": _amount(hold.paid_stroops),
+            }
+        )
+
+    @classmethod
+    def _of(cls, step: SettlementStep, fraction: float) -> SettlementStepView:
         planned = _planned_stroops(step)
         charged = None if step.paid_usdc is None else money.to_stroops(step.paid_usdc)
         returned = None if planned is None or charged is None else planned - charged
@@ -656,9 +704,11 @@ class SettlementView(BaseModel):
     asset: AssetInfo = Field(default_factory=lambda: money.configured_asset() or money.UNKNOWN)
     # Authorized / planned / charged / returned / surplus for the whole run.
     totals: SettlementTotals | None = None
+    # 3 when the run settled on escrow v3 (its auth id is 32 bytes); null before.
+    escrow_version: int | None = None
 
     @classmethod
-    def of(cls, record: SettlementRecord) -> SettlementView:
+    def of(cls, record: SettlementRecord, holds: Sequence[HoldRow] = ()) -> SettlementView:
         """Project a settlement onto the wire, with its credits priced.
 
         The fraction is read from settings ONCE, so every step's credit and the
@@ -666,7 +716,8 @@ class SettlementView(BaseModel):
         response.
         """
         fraction = settings.dispute_credited_fraction
-        steps = [SettlementStepView.of(s, fraction) for s in record.steps]
+        by_step = {h.step_index: h for h in holds}
+        steps = [SettlementStepView.of(s, fraction, by_step.get(s.step_index)) for s in record.steps]
         return cls(
             job_id_hex=record.job_id_hex,
             payer=record.payer,
@@ -678,6 +729,7 @@ class SettlementView(BaseModel):
             steps=steps,
             policy=EscrowCreditPolicy() if dispute_svc.is_v3_settlement(record) else CreditPolicy.in_force(fraction),
             totals=SettlementTotals.of(record, steps),
+            escrow_version=3 if dispute_svc.is_v3_settlement(record) else None,
         )
 
 
@@ -1187,7 +1239,11 @@ async def list_task_disputes(
         # Read after both lookups, so the clock the console corrects by is as
         # close to the moment the response leaves as this handler can get it.
         now=time.time(),
-        settlement=SettlementView.of(settlement) if settlement is not None else None,
+        settlement=(
+            SettlementView.of(settlement, await dispute_svc.holds_for_settlement(settlement))
+            if settlement is not None
+            else None
+        ),
         disputes=[DisputeResponse.of(d, free_text=free_text) for d in disputes],
         settlement_state=_settlement_state(task_id, settlement),
         seal=seal,
@@ -1335,10 +1391,28 @@ async def uphold_dispute(
     return DisputeResponse.of(record, free_text=True)
 
 
+async def require_rejector(
+    dispute_id: Annotated[str, Path(min_length=1, max_length=64)],
+    x_api_key: Annotated[str | None, Security(_operator_key_scheme)] = None,
+) -> None:
+    """`require_adjudicator`, with the refund switch read by the dispute's escrow version.
+
+    The key first, exactly as `require_adjudicator` (D-052). Then, for a v2
+    dispute (or an unknown id) the refund switch gates the reject as it always
+    has. A v3 dispute's reject is `resolve(0)` on chain, signed by the
+    arbiter and moving no platform money, so the switch does not gate it
+    (OD-E5); the service answers `arbiter_not_configured` when it cannot sign.
+    """
+    if not settings.dispute_refunds_enabled and await dispute_svc.is_v3_dispute_id(dispute_id):
+        check_operator_key(x_api_key, unconfigured="adjudication_not_configured", log_unconfigured=None)
+        return
+    await require_adjudicator(x_api_key)
+
+
 @router.post(
     "/disputes/{dispute_id}/reject",
     summary="Reject a dispute, with a reason the buyer is shown",
-    dependencies=[Depends(require_adjudicator)],
+    dependencies=[Depends(require_rejector)],
     # No 502/504: nothing here signs, so there is no ledger for it to report
     # on. Its own 422 — `rejection_reason_required`, a note that cleaned to
     # nothing — shares the row `include_router` already merges in.
@@ -1414,4 +1488,79 @@ async def reject_dispute(
     )
     # `uphold_dispute`'s reason: the operator key, and the note is the
     # adjudicator's own, written moments ago in this request.
+    return DisputeResponse.of(record, free_text=True)
+
+
+class ResolveDisputeReq(BaseModel):
+    """The arbiter's split of a disputed escrow v3 hold, and why (OD-E6).
+
+    `refund_bps` of the hold goes back to the buyer and the rest to the
+    operator, on chain, in one `resolve`. The note is required: its sha256 is
+    the resolve's reason hash, and the buyer reads it as the dispute's answer.
+    """
+
+    refund_bps: int = Field(..., ge=0, le=10_000, description="Basis points of the hold refunded to the buyer.")
+    note: str = Field(
+        ...,
+        min_length=1,
+        max_length=dispute_svc.MAX_REASON_CHARS,
+        description="Why, SHOWN TO THE BUYER; its sha256 is recorded on chain.",
+    )
+
+
+_RESOLVE_RESPONSES: dict[int | str, dict[str, object]] = {
+    401: _ADJUDICATION_RESPONSES[401],
+    404: _ADJUDICATION_RESPONSES[404],
+    409: {
+        "model": ErrorEnvelope,
+        "description": ("`use_uphold` (a v2 dispute), `already_adjudicated` (with the record) or `hold_unknown`."),
+    },
+    502: {"model": ErrorEnvelope, "description": "`resolve_failed` — the resolve did not land; the dispute is open."},
+    503: {
+        "model": ErrorEnvelope,
+        "description": (
+            "`adjudication_not_configured`, `arbiter_not_configured`, `arbiter_mismatch` or "
+            "`escrow_unreadable` — the operator's, never the caller's."
+        ),
+    },
+    504: {
+        "model": ErrorEnvelope,
+        "description": "`resolve_unconfirmed` — the outcome is not read yet; the dispute stays resolving.",
+    },
+}
+
+
+@router.post(
+    "/disputes/{dispute_id}/resolve",
+    summary="Resolve an escrow v3 dispute on chain",
+    response_model=DisputeResponse,
+    dependencies=[Depends(require_arbiter)],
+    responses=with_store_outage(_RESOLVE_RESPONSES, STORE_NAME),
+)
+async def resolve_dispute(
+    body: ResolveDisputeReq,
+    dispute_id: Annotated[str, Path(min_length=1, max_length=64)],
+) -> DisputeResponse | JSONResponse:
+    """Split a disputed v3 hold between the buyer and the operator, signed by the arbiter.
+
+    Everything about the money is `dispute_svc.resolve`'s: the outcome is read
+    back from the hold, never inferred from an error. A repeat resolve answers
+    409 `already_adjudicated` with the record, so a retry shows what happened.
+    """
+    try:
+        record = await dispute_svc.resolve(dispute_id, refund_bps=body.refund_bps, note=body.note)
+    except dispute_svc.DisputeError as e:
+        logger.warning("resolve refused: dispute_id=%s reason=%s", dispute_id, e.code)
+        if e.existing is not None:
+            return _duplicate_envelope(e, e.existing)
+        raise _refuse(e) from None
+    logger.info(
+        "dispute resolved: id=%s job_id=%s task_id=%s step=%d status=%s refund_tx=%s",
+        record.id,
+        record.job_id_hex,
+        record.task_id,
+        record.step_index,
+        record.status,
+        record.refund_tx,
+    )
     return DisputeResponse.of(record, free_text=True)

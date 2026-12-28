@@ -446,3 +446,26 @@ def test_reconcile_resolved_finishes_an_open_dispute(monkeypatch: pytest.MonkeyP
     dispute = open_v3(chain)
     finished = asyncio.run(dispute_svc.reconcile_resolved(chain_hold("resolved", refunded=600_000)))
     assert finished is not None and finished.id == dispute.id and finished.status == "refunded"
+
+
+def test_submit_hook_twice_for_one_hash_is_a_no_op(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A DUPLICATE send is polled to its outcome, so a double /submit of one
+    # envelope runs the hook on both requests: the second must change nothing.
+    seed()
+    chain = Chain(monkeypatch, chain_hold())
+    built = build()
+    chain.hold = replace(chain.hold, state="disputed")  # type: ignore[arg-type]
+    inv = escrow_v3.Invocation(ESCROW, "open_dispute", [PAYER, HOLD.hex(), built.reason_hash_hex], PAYER)
+    result = {"hash": "dd" * 32, "status": "SUCCESS"}
+    store = dispute_store.get_dispute_store()
+
+    first = asyncio.run(dispute_svc.adopt_submitted_dispute(inv, result))
+    row_after_first = asyncio.run(store.get_hold(ESCROW, HOLD.hex()))
+    second = asyncio.run(dispute_svc.adopt_submitted_dispute(inv, result))
+    row_after_second = asyncio.run(store.get_hold(ESCROW, HOLD.hex()))
+
+    assert first is not None and first == second
+    assert len(asyncio.run(store.list_disputes_for_task(TASK))) == 1
+    assert row_after_first is not None and row_after_second is not None
+    # Not even its timestamp moves: no second transition.
+    assert row_after_second == row_after_first

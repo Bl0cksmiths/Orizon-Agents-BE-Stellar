@@ -1954,6 +1954,19 @@ async def _is_v3_dispute(dispute: DisputeRecord) -> bool:
     return is_v3_settlement(await get_dispute_store().get_settlement(dispute.job_id_hex))
 
 
+async def holds_for_settlement(settlement: SettlementRecord) -> list[HoldRow]:
+    """A v3 settlement's hold rows for the receipt; a pre-v3 one reads none and touches no table."""
+    if not is_v3_settlement(settlement):
+        return []
+    return list(await get_dispute_store().holds_for_task(settlement.task_id))
+
+
+async def is_v3_dispute_id(dispute_id: str) -> bool:
+    """Whether a dispute id names a v3 dispute; False for an unknown id (the v2 gate then answers)."""
+    dispute = await get_dispute_store().get_dispute(dispute_id)
+    return dispute is not None and await _is_v3_dispute(dispute)
+
+
 def _refuse_onchain(job_id_hex: str, step_index: int) -> DisputeError:
     return _refuse(
         "dispute_onchain",
@@ -2043,14 +2056,21 @@ async def adopt_onchain_dispute(
     if row is None:
         logger.warning("v3 dispute on a hold this backend did not settle: hold=%s", hold.hold_id.hex()[:16])
         return None
-    await store.cas_hold_state(
-        row.escrow,
-        row.hold_id_hex,
-        expected=("held", "disputed"),
-        new="disputed",
-        dispute_tx=open_tx,
-        reason_hash_hex=reason_hash_hex,
+    # Written only when it adds something: a second adopt of one transaction
+    # (a DUPLICATE send polled on both requests, or the sweeper after the
+    # hook) leaves the row exactly as the first one did.
+    fills = (open_tx is not None and row.dispute_tx is None) or (
+        reason_hash_hex is not None and row.reason_hash_hex is None
     )
+    if row.state == "held" or (row.state == "disputed" and fills):
+        await store.cas_hold_state(
+            row.escrow,
+            row.hold_id_hex,
+            expected=("held", "disputed"),
+            new="disputed",
+            dispute_tx=open_tx,
+            reason_hash_hex=reason_hash_hex,
+        )
     existing = await store.find_dispute(row.job_id_hex, row.step_index)
     if existing is not None:
         return existing

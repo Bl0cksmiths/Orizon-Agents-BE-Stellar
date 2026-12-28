@@ -56,6 +56,7 @@ AUTH: dict[tuple[str, str], str] = {
     ("POST", "/api/disputes"): WALLET_SIGNATURE,
     ("POST", "/api/disputes/{dispute_id}/uphold"): OPERATOR_KEY_FAIL_CLOSED,
     ("POST", "/api/disputes/{dispute_id}/reject"): OPERATOR_KEY_FAIL_CLOSED,
+    ("POST", "/api/disputes/{dispute_id}/resolve"): OPERATOR_KEY_FAIL_CLOSED,
     ("POST", "/api/payments/x402"): "public: a simulated 402 handshake; stores and moves nothing",
     ("POST", "/api/stellar/agents/sync"): "public: re-reads the public registry, single-flight and rate-limited",
     ("POST", "/api/stellar/reputation/{agent_id}/invalidate"): OPERATOR_KEY_FAIL_CLOSED,
