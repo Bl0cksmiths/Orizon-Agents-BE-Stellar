@@ -622,9 +622,10 @@ class NotSubmittedError(RuntimeError):
     stand is refused the same way.
 
     Anything that can fail AFTER the send was attempted is NOT this — a send
-    that raised, a `DUPLICATE`, a poll that lost track — because the
-    transaction may be on its way; those stay plain exceptions and a caller
-    must keep treating them as "may still land".
+    that raised, a poll that lost track — because the transaction may be on
+    its way; those stay plain exceptions and a caller must keep treating them
+    as "may still land". A `DUPLICATE` answer is no failure at all: the same
+    bytes are already pending, and the hash is polled as after `PENDING`.
 
     Still a RuntimeError, so every existing `except` keeps catching it.
     """
