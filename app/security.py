@@ -68,6 +68,8 @@ class ErrorBody(BaseModel):
     code: str
     message: str
     request_id: str
+    # Only on a refusal about an on-chain object: its public state (S2-30).
+    state: str | None = None
 
 
 class ErrorEnvelope(BaseModel):
@@ -106,9 +108,13 @@ class CodedHTTPException(HTTPException):
     `main` imports the routers, so the routers cannot import it back.
     """
 
-    def __init__(self, status_code: int, code: str, message: str) -> None:
+    def __init__(self, status_code: int, code: str, message: str, *, state: str | None = None) -> None:
         super().__init__(status_code=status_code, detail=code)
         self.message = message
+        # The public state of the on-chain object the refusal is about (a v3
+        # hold's `held`/`disputed`/`released`/`resolved`, or `missing`),
+        # rendered as `error.state` so a client can tell its cases apart.
+        self.state = state
 
 
 # Credential-bearing query values (the SSE routes take `?token=`) must not
