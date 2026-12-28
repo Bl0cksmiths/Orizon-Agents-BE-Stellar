@@ -757,6 +757,14 @@ async def _settle_paid_run(
         # `release_authorization` sends on the escrow the id names.
         run.settle_attempted = True
         run.charge_tx = await release_authorization(auth_id_hex, reason="nothing_delivered")
+        if run.charge_tx:
+            await _emit(
+                task_id,
+                start,
+                "cost",
+                f"x402 settle → nothing paid, custody released to the buyer · tx {run.charge_tx[:10]}…",
+                settlement="released",
+            )
         return unsettled_job_id(task_id)
     if run.succeeded == 0 and await _escrow_version() >= 2:
         # v2 holds the buyer's funds in custody from `authorize`, so
