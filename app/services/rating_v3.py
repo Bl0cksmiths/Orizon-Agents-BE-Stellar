@@ -21,11 +21,18 @@ scorer is the platform key (OD-D6), the operation's source. A split scorer key
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
+from dataclasses import dataclass
 from typing import Any
 
+from ..config import settings
 from ..stellar import client as sc
 from . import rating_writer
+from .dispute_store import get_dispute_store
+
+logger = logging.getLogger(__name__)
 
 # ReputationLedger v3's `Error` enum by discriminant: the legacy codes kept,
 # plus the three receipt checks. The contract's own names, so a trace line
@@ -130,3 +137,63 @@ def error_token(exc: BaseException) -> str:
     if isinstance(exc, sc.ContractError):
         return LEDGER_V3_ERRORS.get(exc.code, f"contract error #{exc.code}")
     return IN_FLIGHT
+
+
+# ── the buyer's signed rating (OD-E12) ─────────────────────────────
+
+
+class RatingRefusal(Exception):
+    """A buyer rating the backend will not build, in the API's vocabulary.
+
+    Each refusal mirrors what the ledger would refuse or what OD-E12 rules out,
+    so the wallet is never asked to sign a doomed transaction.
+    """
+
+    def __init__(self, code: str, message: str, status_code: int) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+
+
+@dataclass(frozen=True)
+class RateBuild:
+    """The buyer's unsigned `rate`, and every argument it commits to."""
+
+    xdr: str
+    ledger_contract: str
+    escrow_contract: str
+    hold_id_hex: str
+    rating: int
+
+
+async def build_rate(*, payer: str, escrow: str, hold_id_hex: str, rating: int) -> RateBuild:
+    """The unsigned `rate(payer, escrow, hold_id, rating)` for one hold, or a `RatingRefusal`.
+
+    In order: ratings on (503 `ratings_unavailable`); the hold known here
+    (404 `unknown_hold`); the payer its payer (403 `not_the_payer`); not the
+    agent owner's own wallet (409 `own_agent`, OD-S32-A); not under dispute
+    (409 `rating_after_resolution`, OD-E12); something charged (409
+    `nothing_to_rate` — a full refund); not rated by the buyer already (409
+    `already_rated`). The ledger checks all of it again from the receipt.
+    """
+    ledger = rating_writer.ledger_id("v3")
+    if not settings.buyer_rating_enabled or not ledger or not settings.reputation_enabled:
+        raise RatingRefusal("ratings_unavailable", "buyer ratings are not available on this deployment", 503)
+    store = get_dispute_store()
+    hold = await store.get_hold(escrow, hold_id_hex)
+    if hold is None:
+        raise RatingRefusal("unknown_hold", "no escrow v3 hold with that id on that escrow", 404)
+    if payer != hold.payer:
+        raise RatingRefusal("not_the_payer", "only the wallet that paid for this step can rate it", 403)
+    if payer == hold.owner:
+        raise RatingRefusal("own_agent", "an agent's owner cannot rate their own agent", 409)
+    if hold.state == "disputed":
+        raise RatingRefusal("rating_after_resolution", "rate this step once its dispute is resolved", 409)
+    if hold.paid_stroops == 0:
+        raise RatingRefusal("nothing_to_rate", "this step was fully refunded, so there is nothing to rate", 409)
+    rated = (await store.hold_ratings([(escrow, hold_id_hex)])).get((escrow, hold_id_hex))
+    if rated is not None and rated.buyer_rating_tx is not None:
+        raise RatingRefusal("already_rated", "you have already rated this step", 409)
+    xdr = await asyncio.to_thread(build_rate_xdr, payer, escrow, hold_id_hex, rating)
+    return RateBuild(xdr=xdr, ledger_contract=ledger, escrow_contract=escrow, hold_id_hex=hold_id_hex, rating=rating)
