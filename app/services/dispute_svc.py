@@ -1954,6 +1954,13 @@ async def _is_v3_dispute(dispute: DisputeRecord) -> bool:
     return is_v3_settlement(await get_dispute_store().get_settlement(dispute.job_id_hex))
 
 
+async def holds_for_settlement(settlement: SettlementRecord) -> list[HoldRow]:
+    """A v3 settlement's hold rows for the receipt; a pre-v3 one reads none and touches no table."""
+    if not is_v3_settlement(settlement):
+        return []
+    return list(await get_dispute_store().holds_for_task(settlement.task_id))
+
+
 async def is_v3_dispute_id(dispute_id: str) -> bool:
     """Whether a dispute id names a v3 dispute; False for an unknown id (the v2 gate then answers)."""
     dispute = await get_dispute_store().get_dispute(dispute_id)
