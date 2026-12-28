@@ -827,7 +827,7 @@ def refuse_buyer(exc: dispute_svc.DisputeError) -> HTTPException:
     that path may only state a rule or what the chain and `SettlementView`
     already publish: the payer, the hold's state, its `release_after`.
     """
-    return CodedHTTPException(exc.status_code, exc.code, exc.message)
+    return CodedHTTPException(exc.status_code, exc.code, exc.message, state=exc.state)
 
 
 _CHALLENGE_RESPONSES: dict[int | str, dict[str, object]] = {
@@ -1391,7 +1391,7 @@ async def uphold_dispute(
 
 
 async def require_rejector(
-    dispute_id: str,
+    request: Request,
     x_api_key: Annotated[str | None, Security(_operator_key_scheme)] = None,
 ) -> None:
     """`require_adjudicator`, with the refund switch read by the dispute's escrow version.
@@ -1401,9 +1401,11 @@ async def require_rejector(
     dispute's reject is `resolve(0)` on chain, signed by the arbiter and
     moving no platform money, so the switch does not gate it (OD-E5), and the
     service answers `arbiter_not_configured` when it cannot sign. The id is
-    validated by the route (its own `Path` bound); an id past that bound is
-    never looked up here.
+    read from the request rather than declared again: the route's own `Path`
+    bound is the one that validates it (and reports it once), and an id past
+    that bound is never looked up here.
     """
+    dispute_id = str(request.path_params.get("dispute_id", ""))
     try:
         await require_adjudicator(x_api_key)
     except HTTPException as e:

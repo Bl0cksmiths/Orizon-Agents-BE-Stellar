@@ -168,6 +168,33 @@ async def _reasons(store: dispute_store.DisputeStore) -> None:
     assert await store.reason_for(XLM, "01" * 32, "bb" * 32) is None
 
 
+async def _resolving_stamps_no_verdict_time(store: dispute_store.DisputeStore) -> None:
+    # `resolved_at` is the verdict's time: `resolving` (a resolve in flight)
+    # and a reopen are not verdicts, and only the final status stamps it.
+    opened = await store.open_dispute(
+        dispute_store.DisputeRecord(
+            id="dsp_v3store",
+            job_id_hex=JOB,
+            task_id=TASK,
+            step_index=0,
+            agent_id="agt_a",
+            payer=PAYER,
+            reason="wrong language",
+            status="open",
+            charged_usdc=0.12,
+            creditable_usdc=0.12,
+            opened_at=NOW,
+        )
+    )
+    resolving = await store.append_status(opened.id, "resolving", note="n", expected_status="open")
+    assert resolving is not None and resolving.resolved_at is None
+    reopened = await store.append_status(opened.id, "open", expected_status="resolving")
+    assert reopened is not None and reopened.resolved_at is None
+    await store.append_status(opened.id, "resolving", note="n", expected_status="open")
+    refunded = await store.append_status(opened.id, "refunded", expected_status="resolving")
+    assert refunded is not None and refunded.resolved_at is not None
+
+
 CHECKS = [
     _record_and_read,
     _same_id_on_two_escrows,
@@ -176,6 +203,7 @@ CHECKS = [
     _attempts_and_window,
     _open_holds,
     _reasons,
+    _resolving_stamps_no_verdict_time,
 ]
 
 

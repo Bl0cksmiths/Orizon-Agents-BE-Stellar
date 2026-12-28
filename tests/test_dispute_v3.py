@@ -207,12 +207,28 @@ def test_build_refuses_not_the_payer(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (error.code, error.status_code) == ("not_the_payer", 403)
 
 
-def test_build_refuses_hold_not_held(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("state", ["disputed", "released", "resolved"])
+def test_build_refuses_hold_not_held_with_its_state(monkeypatch: pytest.MonkeyPatch, state: str) -> None:
+    # The state is public on chain; the FE needs "disputed" to tell a dispute
+    # that landed while its submit answer was lost (D-15) from a closed hold.
     seed()
-    Chain(monkeypatch, chain_hold("released"))
-    assert refused(dispute_svc.build_open_dispute(job_id_hex=JOB, step_index=0, payer=PAYER, reason="x")).code == (
-        "hold_not_held"
-    )
+    Chain(monkeypatch, chain_hold(state))  # type: ignore[arg-type]
+    error = refused(dispute_svc.build_open_dispute(job_id_hex=JOB, step_index=0, payer=PAYER, reason="x"))
+    assert (error.code, error.status_code, error.state) == ("hold_not_held", 409, state)
+
+
+def test_build_refuses_a_missing_hold_as_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    seed()
+    chain = Chain(monkeypatch, chain_hold())
+    chain.hold = None
+    error = refused(dispute_svc.build_open_dispute(job_id_hex=JOB, step_index=0, payer=PAYER, reason="x"))
+    assert (error.code, error.state) == ("hold_not_held", "missing")
+
+
+def test_other_refusals_carry_no_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    seed(v3=False)
+    error = refused(dispute_svc.build_open_dispute(job_id_hex=JOB, step_index=0, payer=PAYER, reason="x"))
+    assert error.code == "dispute_offchain" and error.state is None
 
 
 def test_dispute_window_closed_inside_margin(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -483,3 +499,46 @@ def test_the_sweeper_counts_a_dispute_until_it_is_resolved(monkeypatch: pytest.M
     asyncio.run(dispute_svc.resolve(dispute.id, refund_bps=0, note="matched the brief"))
     assert (ESCROW, HOLD.hex()) not in release_sweeper._state.disputed
     release_sweeper._reset_for_tests()
+
+
+def test_a_second_finish_of_one_resolve_runs_no_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Two callers that both saw `resolving` (a double-clicked resolve) both read
+    # the hold Resolved: only the first records the verdict and runs the hooks.
+    seed()
+    chain = Chain(monkeypatch, chain_hold())
+    dispute = open_v3(chain)
+    calls: list[str] = []
+
+    async def hook(d: dispute_store.DisputeRecord, row: HoldRow, bps: int) -> None:
+        calls.append(d.status)
+
+    dispute_svc.ON_RESOLVED.append(hook)
+    store = dispute_store.get_dispute_store()
+    stale = asyncio.run(store.append_status(dispute.id, "resolving", note="n", expected_status="open"))
+    assert stale is not None
+    row = asyncio.run(store.get_hold(ESCROW, HOLD.hex()))
+    assert row is not None
+    landed = chain_hold("resolved", refunded=1_200_000)
+    first = asyncio.run(dispute_svc._finish_resolved(stale, row, landed, refund_bps=None, resolve_tx=None, note=None))
+    second = asyncio.run(dispute_svc._finish_resolved(stale, row, landed, refund_bps=None, resolve_tx=None, note=None))
+    assert first.status == second.status == "refunded"
+    assert calls == ["refunded"]
+
+
+def test_an_unconfirmed_resolve_records_the_bps_the_hold_shows(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The resolve raised, but an earlier one (a different split) is what landed.
+    from app.stellar import client as sc
+
+    seed()
+    chain = Chain(monkeypatch, chain_hold())
+    dispute = open_v3(chain)
+
+    async def earlier_landed(contract: str, hold_id: bytes, bps: int, reason_hash: bytes) -> dict[str, Any]:
+        assert chain.hold is not None
+        chain.hold = replace(chain.hold, state="resolved", refunded=chain.hold.amount // 4)
+        raise sc.InFlightError("poll timed out", "ee" * 32)
+
+    monkeypatch.setattr(escrow_v3, "resolve", earlier_landed)
+    asyncio.run(dispute_svc.resolve(dispute.id, refund_bps=10_000, note="refund"))
+    row = asyncio.run(dispute_store.get_dispute_store().get_hold(ESCROW, HOLD.hex()))
+    assert row is not None and row.refund_bps == 2_500

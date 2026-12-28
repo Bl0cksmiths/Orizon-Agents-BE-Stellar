@@ -195,12 +195,17 @@ class DisputeError(Exception):
     answers it with the dispute they already have, unchanged.
     """
 
+    # Declared on the class too, so an instance built without `__init__` (a
+    # test's stand-in) still reads as carrying no state.
+    state: str | None = None
+
     def __init__(
         self,
         code: str,
         message: str = "",
         status_code: int = 400,
         existing: DisputeRecord | None = None,
+        state: str | None = None,
     ) -> None:
         self.code = code
         # The envelope's own fallback (`main.http_exception_handler`) turns a
@@ -209,10 +214,16 @@ class DisputeError(Exception):
         self.message = message or code.replace("_", " ")
         self.status_code = status_code
         self.existing = existing
+        # The public on-chain state the refusal is about, when it is about one
+        # (`hold_not_held`: the hold's state, or `missing`); the envelope
+        # renders it as `error.state`.
+        self.state = state
         super().__init__(self.message)
 
 
-def _refuse(code: str, status_code: int, message: str, job_id_hex: str, step_index: int) -> DisputeError:
+def _refuse(
+    code: str, status_code: int, message: str, job_id_hex: str, step_index: int, *, state: str | None = None
+) -> DisputeError:
     """Build a refusal and log it once, server-side, with the job it concerns.
 
     Returned rather than raised so the call site still reads `raise` — the
@@ -221,7 +232,7 @@ def _refuse(code: str, status_code: int, message: str, job_id_hex: str, step_ind
     nonce or the signature: both are live credentials for their window.
     """
     logger.warning("dispute refused: job=%s step=%s reason=%s", job_id_hex, step_index, code)
-    return DisputeError(code, message, status_code)
+    return DisputeError(code, message, status_code, state=state)
 
 
 async def issue_dispute_challenge(job_id_hex: str, step_index: int) -> tuple[str, float]:
@@ -2024,7 +2035,9 @@ async def build_open_dispute(*, job_id_hex: str, step_index: int, payer: str, re
     hold = await asyncio.to_thread(escrow_v3.read_hold, row.escrow, bytes.fromhex(row.hold_id_hex))
     if hold is None or hold.state != "held":
         state = hold.state if hold is not None else "missing"
-        raise _refuse("hold_not_held", 409, f"this step's payment is {state}, not held", job_id_hex, step_index)
+        raise _refuse(
+            "hold_not_held", 409, f"this step's payment is {state}, not held", job_id_hex, step_index, state=state
+        )
     if hold.release_after - time.time() < OPEN_DISPUTE_MARGIN_SECONDS:
         raise _refuse(
             "dispute_window_closed",
@@ -2188,8 +2201,14 @@ async def _finish_resolved(
         note=note,
         resolved_at=time.time(),
         credited_usdc=money.stroops_to_float(hold.refunded),
+        expected_status=dispute.status,
     )
-    finished = _recorded(written, dispute.id, status)
+    if written is None:
+        # Another caller that saw the same status finished it first (a
+        # double-clicked resolve): its verdict stands, and its hooks ran.
+        current = await store.get_dispute(dispute.id)
+        return current if current is not None else dispute
+    finished = written
     release_sweeper.note_moved(row.escrow, row.hold_id_hex)
     resolved_row = await store.get_hold(row.escrow, row.hold_id_hex) or row
     for hook in list(ON_RESOLVED):
@@ -2261,7 +2280,10 @@ async def resolve(dispute_id: str, *, refund_bps: int, note: str) -> DisputeReco
             "resolve_unconfirmed", "the resolve was sent and its outcome is not known yet; it is re-read later", 504
         ) from e
     if hold is not None and hold.state == "resolved":
-        return await _finish_resolved(claimed, row, hold, refund_bps=refund_bps, resolve_tx=tx_hash, note=cleaned)
+        # The bps sent is the bps applied only when this resolve confirmed; an
+        # earlier one that landed may have split it differently.
+        bps = refund_bps if tx_hash is not None else None
+        return await _finish_resolved(claimed, row, hold, refund_bps=bps, resolve_tx=tx_hash, note=cleaned)
     if hold is not None and hold.state == "disputed":
         await store.append_status(dispute_id, "open", expected_status="resolving")
         raise DisputeError("resolve_failed", "the resolve did not land; the dispute is open again", 502)
