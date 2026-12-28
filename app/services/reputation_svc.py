@@ -85,8 +85,10 @@ import asyncio
 import logging
 import math
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, Literal
 
@@ -750,6 +752,57 @@ def _merge_states(legacy: Any, v3: Any) -> dict[str, int]:
     return merged
 
 
+# The legacy side's hour-long entries (OD-E13) live in their own LRU, not in
+# the process cache: that one holds 512 entries and, past them, evicts the
+# soonest to expire first, so with ~1,740 agents the hour-long legacy entries
+# would push out every 15 s merged entry the read path is built on. Sized for
+# the registry with headroom; past it, the least recently read agent's entry
+# goes, which costs that agent one more legacy read and is never a wrong answer.
+LEGACY_CACHE_MAX = 4096
+
+
+@dataclass
+class _LegacyEntry:
+    value: dict[str, Any]
+    # Monotonic time it expires at.
+    expiry: float
+    # A legacy rating landed after it was read (`invalidate_rep`).
+    superseded: bool = False
+
+
+_legacy_entries: OrderedDict[str, _LegacyEntry] = OrderedDict()
+# Bumped by each legacy invalidation, so a read that started before a rating
+# landed never stores its older answer. One int per agent rated on the legacy
+# ledger in this process's life.
+_legacy_fences: dict[str, int] = {}
+
+
+def _legacy_stored(agent_id: str) -> _LegacyEntry | None:
+    """The last legacy value read for `agent_id` — fresh, expired or superseded — or None."""
+    return _legacy_entries.get(agent_id)
+
+
+def _remember_legacy(agent_id: str, state: dict[str, Any], expiry: float) -> None:
+    _legacy_entries[agent_id] = _LegacyEntry(dict(state), expiry)
+    _legacy_entries.move_to_end(agent_id)
+    while len(_legacy_entries) > LEGACY_CACHE_MAX:
+        _legacy_entries.popitem(last=False)
+
+
+def _supersede_legacy(agent_id: str) -> None:
+    """A legacy rating landed: no stored legacy value is current, and no read in flight may store one."""
+    _legacy_fences[agent_id] = _legacy_fences.get(agent_id, 0) + 1
+    entry = _legacy_entries.get(agent_id)
+    if entry is not None:
+        entry.superseded = True
+
+
+def reset_legacy_cache() -> None:
+    """Forget every legacy entry and fence (tests)."""
+    _legacy_entries.clear()
+    _legacy_fences.clear()
+
+
 async def _legacy_state(agent_id: str) -> dict[str, Any]:
     """The legacy ledger's side of a merged read, by OD-E25's rule.
 
@@ -759,22 +812,31 @@ async def _legacy_state(agent_id: str) -> dict[str, Any]:
     an old read of it is still its answer — unless a legacy rating has landed
     since (the entry is superseded), or none was ever stored. Then the whole
     read fails and takes the stale-then-degraded path.
+
+    Kept `REPUTATION_LEGACY_READ_TTL_SECONDS` (an hour, OD-E13) in
+    `_legacy_entries`. The process cache is used only to share one read among
+    concurrent callers and for its short negative cache; it keeps no value.
     """
     from ..stellar import cache as rcache
     from ..stellar import client as sc
 
-    key = _legacy_cache_key(agent_id)
+    now = time.monotonic()
+    entry = _legacy_entries.get(agent_id)
+    if entry is not None and entry.expiry > now and not entry.superseded:
+        _legacy_entries.move_to_end(agent_id)
+        return dict(entry.value)
+    fence = _legacy_fences.get(agent_id, 0)
     producer = partial(_read_state, sc.contract_ids().reputation_ledger, agent_id, absent_is_zero=True)
     try:
-        # Kept an hour (OD-E13): the ledger takes no new writes but v2 runs'
-        # and v2 disputes', and each of those drops this entry (`invalidate_rep`).
-        state: dict[str, Any] = await rcache.get_or_set(key, settings.reputation_legacy_read_ttl_seconds, producer)
+        state: dict[str, Any] = await rcache.get_or_set(_legacy_cache_key(agent_id), 0.0, producer)
     except Exception:
-        last = rcache.last_stored(key)
+        last = _legacy_entries.get(agent_id)
         if last is None or last.superseded:
             raise
         return dict(last.value)
-    return state
+    if _legacy_fences.get(agent_id, 0) == fence:
+        _remember_legacy(agent_id, state, time.monotonic() + settings.reputation_legacy_read_ttl_seconds)
+    return dict(state)
 
 
 async def _merged_state(agent_id: str) -> dict[str, int]:
@@ -1164,6 +1226,7 @@ def invalidate_rep(agent_id: str, *, ledger: Literal["legacy", "v3"] = "legacy")
         note_v3_evidence(agent_id)
     rcache.invalidate(_rep_cache_key(agent_id))
     if ledger == "legacy":
+        _supersede_legacy(agent_id)
         rcache.invalidate(_legacy_cache_key(agent_id))
     _schedule_refresh(agent_id)
     _notify_change(agent_id)
