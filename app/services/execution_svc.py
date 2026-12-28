@@ -4218,7 +4218,19 @@ async def _settle_and_record_v3(
         if ids is None:
             ids = await asyncio.to_thread(escrow_v3.holds_of, contract, run.auth_id)
         holds = await asyncio.to_thread(_read_v3_holds, contract, ids)
-        await _announce_v2_settle(task_id, start, tx, run.job_id, payout_plan, ids, release=release, on_settled=None)
+        if release:
+            await _announce_v2_settle(task_id, start, tx, run.job_id, payout_plan, ids, release=True, on_settled=None)
+        else:
+            # Held, not paid: each operator is paid when its hold is released.
+            steps = len(ids)
+            await _emit(
+                task_id,
+                start,
+                "cost",
+                f"x402 settle → {_amount(payout_plan.total)} held for {steps} step{'' if steps == 1 else 's'} "
+                f"until the window closes, the rest released · tx {tx[:10]}…",
+                settlement="settled",
+            )
         record = await run.record(tx, holds)
         if on_money_moved is not None:
             on_money_moved(tx, payout_plan.total)
