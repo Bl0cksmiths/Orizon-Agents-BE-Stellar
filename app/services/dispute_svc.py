@@ -1951,7 +1951,14 @@ def is_v3_settlement(settlement: SettlementRecord | None) -> bool:
 
 
 async def _is_v3_dispute(dispute: DisputeRecord) -> bool:
-    return is_v3_settlement(await get_dispute_store().get_settlement(dispute.job_id_hex))
+    """Whether a dispute is on escrow v3: its step has a hold.
+
+    Read off the hold mirror, not the settlement: a v3 dispute exists only
+    once it was adopted from its step's `escrow_holds` row, a v2 step never
+    has one, and the v2 adjudication paths keep reading the settlement
+    exactly when and as often as they always have.
+    """
+    return await get_dispute_store().hold_for_step(dispute.job_id_hex, dispute.step_index) is not None
 
 
 async def holds_for_settlement(settlement: SettlementRecord) -> list[HoldRow]:
