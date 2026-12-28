@@ -663,7 +663,6 @@ class Settings(BaseSettings):
                 raise ValueError(f"ARBITER_SIGNING_KEY is the {name} account; the arbiter must be a key of its own")
         return self
 
-
     # Signer
     stellar_admin_address: str = ""
     stellar_signing_key: str = ""  # S... secret — inject via host secrets in prod

@@ -739,9 +739,9 @@ class DecomposeResponse(BaseModel):
 
 class ExecuteRequest(BaseModel):
     plan_id: str = Field(..., max_length=64)
-    auth_id_hex: str | None = Field(
-        default=None, pattern=r"^[0-9a-fA-F]{32}$"
-    )  # 32-hex auth id from PaymentEscrow.authorize
+    # The auth id from PaymentEscrow.authorize. Its width IS the escrow
+    # version (S2-30): 32 hex is a v2 id, 64 hex a v3 one, and nothing else.
+    auth_id_hex: str | None = Field(default=None, pattern=r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{64})$")
     payer: str | None = Field(default=None, pattern=r"^G[A-Z2-7]{55}$")  # G... address of the payer (from Freighter)
 
 
