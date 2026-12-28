@@ -445,8 +445,9 @@ async def run_stage_b(platform: str, payer: Keypair, escrow: str, agent_id: str,
 # ── stage C: processes at once ──────────────────────────────────────────
 
 
-def child_argv(argv: Sequence[str], start_at: float) -> list[str]:
-    """This run's own arguments for one child: no `--processes`, one shared start time."""
+def child_argv(argv: Sequence[str], start_at: float, index: int) -> list[str]:
+    """This run's own arguments for one child: no `--processes`, one shared
+    start time, and the child's own index, which stage A adds to its amount."""
     out: list[str] = []
     skip = False
     for arg in argv:
@@ -459,7 +460,15 @@ def child_argv(argv: Sequence[str], start_at: float) -> list[str]:
         if arg.startswith("--processes="):
             continue
         out.append(arg)
-    return [sys.executable, str(Path(__file__).resolve()), *out, "--start-at", f"{start_at:.3f}"]
+    return [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        *out,
+        "--start-at",
+        f"{start_at:.3f}",
+        "--process-index",
+        str(index),
+    ]
 
 
 def spawn(argv: list[str]) -> subprocess.Popen[str]:
