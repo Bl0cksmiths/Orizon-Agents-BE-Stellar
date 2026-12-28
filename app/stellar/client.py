@@ -792,10 +792,10 @@ def _send_server_signed(
             sent = server.send_transaction(tx)
         except Exception as e:
             raise InFlightError(f"send failed: {e}", tx_hash) from e
-        if sent.status != SendTransactionStatus.PENDING:
-            if sent.status in _SEND_REFUSED:
-                raise NotSubmittedError(f"submit failed: {sent.error_result_xdr}")
-            raise InFlightError(f"submit failed: {sent.error_result_xdr}", tx_hash)
+        if sent.status not in _SEND_ACCEPTED:
+            raise NotSubmittedError(f"submit failed: {sent.error_result_xdr}")
+        if sent.status == SendTransactionStatus.DUPLICATE:
+            span["duplicate"] = True
         span["stage"] = "pending"
         span["tx"] = sent.hash
     return sent.hash
