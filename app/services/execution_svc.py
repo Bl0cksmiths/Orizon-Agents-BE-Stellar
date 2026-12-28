@@ -3458,6 +3458,7 @@ async def _record_settlement(
     output_summaries: Mapping[int, str | None],
     payout_plan: _PayoutPlan | None = None,
     receipts: list[bytes] | None = None,
+    window_closes_at: float | None = None,
 ) -> SettlementRecord | None:
     """Write the one record a dispute is later judged against (story 4.02).
 
@@ -3505,7 +3506,9 @@ async def _record_settlement(
     # Stamped, never recomputed on read: the buyer is told a closing time in
     # the trace below, and tuning DISPUTE_WINDOW_SECONDS afterwards must not
     # move the deadline for work that is already paid for.
-    window_closes_at = settled_at + settings.dispute_window_seconds
+    # A v3 settle passes the chain's own deadline, its earliest `release_after`.
+    if window_closes_at is None:
+        window_closes_at = settled_at + settings.dispute_window_seconds
 
     try:
         if payout_plan is not None:
