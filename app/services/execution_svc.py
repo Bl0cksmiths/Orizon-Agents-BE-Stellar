@@ -2556,6 +2556,25 @@ async def _report_payout_cuts(
         await _emit(task_id, start, "error", _UNPAID_FOR_OWNER[unpaid.unpaid_reason].format(agent=unpaid.agent_id))
 
 
+def _v3_escrow_authorization(contract: str, auth_id: bytes) -> Any:
+    """A v3 authorization in v2's `EscrowAuthorization` shape (label as `agent_id`), or None. Blocking."""
+    from ..stellar import client as sc
+    from . import escrow_v3
+
+    auth = escrow_v3.read_authorization(contract, auth_id)
+    if auth is None:
+        return None
+    return sc.EscrowAuthorization(
+        payer=auth.payer,
+        agent_id=auth.label,
+        max_amount=auth.max_amount,
+        spent=auth.spent,
+        expires_at=auth.expires_at,
+        revoked=auth.revoked,
+        settled=auth.settled,
+    )
+
+
 async def _read_authorized_max(
     task_id: str, start: float, plan: StoredPlan, escrow: str, *, payer: str, auth_id_hex: str
 ) -> int | None:
@@ -2568,8 +2587,9 @@ async def _read_authorized_max(
     """
     from ..stellar import client as sc
 
+    reader = _v3_escrow_authorization if len(auth_id_hex) == 64 else sc.escrow_authorization
     try:
-        auth = await asyncio.to_thread(sc.escrow_authorization, escrow, bytes.fromhex(auth_id_hex))
+        auth = await asyncio.to_thread(reader, escrow, bytes.fromhex(auth_id_hex))
     except Exception as e:
         await _settle_refused(
             task_id, start, auth_id_hex, payer, f"authorization unreadable: {e}", "the authorization is unreadable"
