@@ -25,12 +25,15 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..config import settings
 from ..stellar import client as sc
-from . import rating_writer
+from . import rating_writer, reputation_svc
 from .dispute_store import get_dispute_store
+
+if TYPE_CHECKING:
+    from .escrow_v3 import Invocation
 
 logger = logging.getLogger(__name__)
 
@@ -197,3 +200,32 @@ async def build_rate(*, payer: str, escrow: str, hold_id_hex: str, rating: int) 
         raise RatingRefusal("already_rated", "you have already rated this step", 409)
     xdr = await asyncio.to_thread(build_rate_xdr, payer, escrow, hold_id_hex, rating)
     return RateBuild(xdr=xdr, ledger_contract=ledger, escrow_contract=escrow, hold_id_hex=hold_id_hex, rating=rating)
+
+
+async def adopt_submitted_rating(invocation: Invocation, result: dict[str, object]) -> dict[str, object] | None:
+    """The submit hook for ledger v3 `rate` (OD-E12): record the buyer's landed rating on its hold.
+
+    Runs only for a landed transaction. The rating is the chain's; this keeps
+    the receipt's copy and drops the agent's cached score. Idempotent per
+    transaction: a second `/submit` of the same envelope runs this again and
+    gets the same answer with no second write, since the ledger takes one
+    buyer rating per receipt and the row already carries this hash.
+    """
+    args = invocation.args
+    if len(args) != 4 or not all(isinstance(a, str) for a in args[:3]) or not isinstance(args[3], int):
+        return None
+    payer, escrow, hold_hex, rating = args
+    tx = result.get("hash")
+    if payer != invocation.source or not isinstance(tx, str) or not _HOLD_ID.fullmatch(hold_hex):
+        return None
+    store = get_dispute_store()
+    hold = await store.get_hold(escrow, hold_hex)
+    if hold is None or hold.payer != payer:
+        return None
+    recorded: dict[str, object] = {"kind": "rating", "escrow_contract": escrow, "hold_id_hex": hold_hex}
+    rated = (await store.hold_ratings([(escrow, hold_hex)])).get((escrow, hold_hex))
+    if rated is not None and rated.buyer_rating_tx is not None:
+        return recorded
+    await store.set_hold_rating(escrow, hold_hex, kind="buyer", rating=rating, tx=tx)
+    reputation_svc.invalidate_rep(hold.agent_id, ledger="v3")
+    return recorded
