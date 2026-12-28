@@ -140,7 +140,8 @@ def seed(*, v3: bool = True, hold_state: str = "held") -> HoldRow:
 
     async def go() -> None:
         await store.record_settlement(record)
-        await store.record_holds([row])
+        if v3:
+            await store.record_holds([row])
 
     asyncio.run(go())
     return row
