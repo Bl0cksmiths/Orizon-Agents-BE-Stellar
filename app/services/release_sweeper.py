@@ -64,6 +64,8 @@ SETTLE_RECHECK_SECONDS: tuple[float, ...] = (60.0, 300.0, 1_800.0)
 MAX_DUE_PER_ROUND = 8
 # OD-D3: the arbiter answers within 72 h; at 48 h a disputed hold is counted.
 DISPUTED_ALERT_SECONDS = 48 * 3_600.0
+# Failures of one held write, across requests, before it is dropped.
+MAX_WRITE_FAILURES = 5
 # How long `stop()` may spend writing what is held, when the API is active.
 STOP_FLUSH_TIMEOUT_SECONDS = 10.0
 
@@ -109,6 +111,7 @@ class _State:
     warned_48h: set[tuple[str, str]] = field(default_factory=set)
     # Database writes held while the API is idle, in the order they were made.
     held_writes: list[tuple[str, Callable[[], Awaitable[None]]]] = field(default_factory=list)
+    write_failures: int = 0  # of the write at the head of `held_writes`
     boot_pending: bool = True
     last_release_tx: str | None = None
     wake: asyncio.Event = field(default_factory=asyncio.Event)
@@ -224,8 +227,14 @@ async def _flush() -> None:
         try:
             await write()
         except Exception as e:
-            logger.warning("release sweeper: could not write %s (%s); held for the next request", what, e)
-            return
+            _state.write_failures += 1
+            if _state.write_failures < MAX_WRITE_FAILURES:
+                logger.warning("release sweeper: could not write %s (%s); held for the next request", what, e)
+                return
+            # One write that never succeeds must not hold every later one
+            # back forever; the chain keeps the truth, and a boot re-reads it.
+            logger.error("release sweeper: dropped %s after %d failures (%s)", what, _state.write_failures, e)
+        _state.write_failures = 0
         _state.held_writes.pop(0)
 
 
@@ -418,21 +427,16 @@ async def _record_moved(hold: escrow_v3.Hold) -> None:
             hook = on_disputed
             await write_when_active(f"hold {key[1][:16]} dispute", lambda: hook(hold))
         else:
-            await _hold_write(hold, "disputed", what="dispute")
+            # Left `held` on purpose: the next boot schedules it, reads it
+            # disputed again, and adopts it once the hook is set.
+            logger.warning("release sweeper: hold %s disputed on chain; no adopter set", key[1][:16])
     else:  # resolved
         note_moved(*key)
         if on_resolved_seen is not None:
             hook_r = on_resolved_seen
             await write_when_active(f"hold {key[1][:16]} resolve", lambda: hook_r(hold))
         else:
-            await _hold_write(
-                hold,
-                "resolved",
-                expected=("held", "disputed"),
-                refund_stroops=hold.refunded,
-                paid_stroops=hold.paid,
-                what="resolve",
-            )
+            logger.warning("release sweeper: hold %s resolved on chain; no reconciler set", key[1][:16])
 
 
 async def _hold_write(
@@ -472,8 +476,22 @@ async def _check_settle(entry: _Entry) -> None:
         logger.warning("release sweeper: authorization %s unreadable (%s)", entry.auth_id_hex[:16], e)
         auth = None
     if auth is not None and auth.settled:
-        ids = await asyncio.to_thread(escrow_v3.holds_of, contract, auth_id)
-        holds = [h for h in [await _read(contract, i.hex()) for i in ids] if h is not None]
+        # All of the settle's holds or none: a blip or a hold not yet readable
+        # is a failed attempt, so `on_settled` never records a partial list.
+        try:
+            ids = await asyncio.to_thread(escrow_v3.holds_of, contract, auth_id)
+            read = [await _read(contract, i.hex()) for i in ids]
+        except Exception as e:
+            logger.warning("release sweeper: holds of %s unreadable (%s)", entry.auth_id_hex[:16], e)
+            read = [None]
+        if any(h is None for h in read):
+            if not _next(entry):
+                logger.error(
+                    "release sweeper: task %s settled but its holds could not be read; the next boot reconciles them",
+                    entry.task_id,
+                )
+            return
+        holds = [h for h in read if h is not None]
         for hold in holds:
             if hold.state == "held":
                 _schedule_release((contract, hold.hold_id.hex()), hold.release_after)
