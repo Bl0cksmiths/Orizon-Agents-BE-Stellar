@@ -22,9 +22,12 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from stellar_sdk import scval
+from stellar_sdk import Address, Keypair, TransactionBuilder, scval
+from stellar_sdk import xdr as stellar_xdr
+from stellar_sdk.fee_bump_transaction_envelope import FeeBumpTransactionEnvelope
 
 from ..config import settings
+from ..stellar import channels
 from ..stellar import client as sc
 
 # An auth id's hex width on v3: 32 bytes.
@@ -62,6 +65,10 @@ OPEN_HOLD_STATES: tuple[HoldState, ...] = ("held", "disputed")
 
 class EscrowV3NotConfigured(RuntimeError):
     """A v3 auth id reached a deployment with no `ESCROW_V3_CONTRACT`."""
+
+
+class ArbiterNotConfigured(sc.NotSubmittedError):
+    """`resolve` was asked for with no usable `ARBITER_SIGNING_KEY`. Nothing was built."""
 
 
 def is_v3_auth(auth_id_hex: str) -> bool:
@@ -278,3 +285,113 @@ def forget_roles() -> None:
     """Drop every cached role read (tests, and the boot probe's retry)."""
     with _roles_lock:
         _roles.clear()
+
+
+# ── writes (backend-signed, through the channel pool) ──────────────────
+# Channel auth is source-account (S2-22): the role key is the invoke
+# operation's source and signs the inner envelope, so no auth entry is signed.
+# The platform key is the v3 settler, so `settle` names no other signer;
+# `release` needs none; `resolve` names the arbiter, which must exist on the
+# ledger to be an operation source.
+
+
+def arbiter_keypair() -> Keypair:
+    """The arbiter's keypair from ARBITER_SIGNING_KEY. Raises `ArbiterNotConfigured`, never quoting the key."""
+    secret = settings.arbiter_signing_key.strip()
+    if not secret:
+        raise ArbiterNotConfigured("ARBITER_SIGNING_KEY is empty")
+    try:
+        words = secret.split()
+        if len(words) >= 12:
+            return Keypair.from_mnemonic_phrase(" ".join(words))
+        return Keypair.from_secret(secret)
+    except Exception:
+        raise ArbiterNotConfigured("ARBITER_SIGNING_KEY does not parse (value withheld)") from None
+
+
+async def settle(contract: str, auth_id: bytes, job_id: bytes, payouts: list[sc.Payout]) -> dict[str, Any]:
+    """`settle(settler, auth_id, job_id, payouts)`: one hold per payout, the rest back to the payer.
+
+    An empty `payouts` is a full return. Returns `channels.invoke`'s answer;
+    its `result` is the hold ids in payout order (`sc.hold_ids`).
+    """
+    if len(auth_id) != 32:
+        raise ValueError(f"a v3 auth id is 32 bytes, not {len(auth_id)}")
+    if len(job_id) != 16:
+        raise ValueError(f"a job id is 16 bytes, not {len(job_id)}")
+    args = [sc.addr(sc.signer_public_key()), sc.bytes32(auth_id), sc.bytes16(job_id), sc.payouts_vec(payouts)]
+    return await channels.invoke(contract, "settle", args)
+
+
+async def release(contract: str, hold_id: bytes) -> dict[str, Any]:
+    """`release(hold_id)`: permissionless, pays the whole hold to its owner once the window has closed."""
+    return await channels.invoke(contract, "release", [sc.bytes32(hold_id)])
+
+
+async def resolve(contract: str, hold_id: bytes, refund_bps: int, reason_hash: bytes) -> dict[str, Any]:
+    """`resolve(arbiter, hold_id, refund_bps, reason_hash)`, signed by the arbiter key.
+
+    Its `result` is `(refund, paid)`. A `refund_bps` of 0 rejects the dispute.
+    """
+    if not 0 <= refund_bps <= 10_000:
+        raise ValueError(f"refund_bps must be 0..10000, not {refund_bps}")
+    arbiter = arbiter_keypair()
+    args = [sc.addr(arbiter.public_key), sc.bytes32(hold_id), sc.u32(refund_bps), sc.bytes32(reason_hash)]
+    return await channels.invoke(contract, "resolve", args, auth_signer=arbiter)
+
+
+def build_open_dispute_xdr(contract: str, payer: str, hold_id: bytes, reason_hash: bytes) -> str:
+    """The buyer's unsigned, prepared `open_dispute(payer, hold_id, reason_hash)`, sourced from the payer. Blocking."""
+    args = [sc.addr(payer), sc.bytes32(hold_id), sc.bytes32(reason_hash)]
+    return sc.build_invoke_xdr(contract, "open_dispute", args, source=payer)
+
+
+# ── a signed envelope's one contract call ──────────────────────────────
+
+
+@dataclass(frozen=True)
+class Invocation:
+    """The single contract call of a signed envelope: what it asked the chain to do.
+
+    `args` are JSON-safe natives (addresses as G…/C… strings, bytes as hex);
+    `source` is the operation's source, or the envelope's when it names none —
+    the account whose source-account credentials authorized the call.
+    """
+
+    contract: str
+    function: str
+    args: list[Any]
+    source: str
+
+
+def decode_invocation(envelope_xdr: str) -> Invocation | None:
+    """The single InvokeContract operation of a plain signed envelope, or None for any other shape.
+
+    A fee bump, two operations, a non-invoke operation or undecodable input is
+    None: the submit hooks act on one contract call a buyer signed, and on
+    nothing they would have to guess at. Never raises.
+    """
+    try:
+        envelope = TransactionBuilder.from_xdr(envelope_xdr, sc.network_passphrase())
+        if isinstance(envelope, FeeBumpTransactionEnvelope):
+            return None
+        tx = envelope.transaction
+        if len(tx.operations) != 1:
+            return None
+        op = tx.operations[0]
+        host_function = getattr(op, "host_function", None)
+        if (
+            host_function is None
+            or host_function.type != stellar_xdr.HostFunctionType.HOST_FUNCTION_TYPE_INVOKE_CONTRACT
+        ):
+            return None
+        call = host_function.invoke_contract
+        source = op.source.account_id if op.source is not None else tx.source.account_id
+        return Invocation(
+            contract=Address.from_xdr_sc_address(call.contract_address).address,
+            function=call.function_name.sc_symbol.decode(),
+            args=[sc._to_jsonable(scval.to_native(arg)) for arg in call.args],
+            source=source,
+        )
+    except Exception:
+        return None
