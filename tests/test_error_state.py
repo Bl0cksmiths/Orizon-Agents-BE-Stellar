@@ -15,7 +15,7 @@ import json
 from starlette.requests import Request
 
 from app import main
-from app.routers.disputes import _refuse_buyer
+from app.routers.disputes import refuse_buyer
 from app.security import CodedHTTPException
 from app.services.dispute_svc import DisputeError
 
@@ -28,7 +28,7 @@ def body(exc: Exception) -> dict:
 
 def test_a_buyer_refusal_renders_the_hold_state() -> None:
     error = DisputeError("hold_not_held", "this step's payment is disputed, not held", 409, state="disputed")
-    rendered = body(_refuse_buyer(error))
+    rendered = body(refuse_buyer(error))
     assert rendered["detail"] == "hold_not_held"
     assert rendered["error"]["code"] == "hold_not_held"
     assert rendered["error"]["state"] == "disputed"
@@ -40,5 +40,5 @@ def test_released_renders_released() -> None:
 
 
 def test_no_state_no_key() -> None:
-    rendered = body(_refuse_buyer(DisputeError("not_the_payer", "only the buyer", 403)))
+    rendered = body(refuse_buyer(DisputeError("not_the_payer", "only the buyer", 403)))
     assert "state" not in rendered["error"]
