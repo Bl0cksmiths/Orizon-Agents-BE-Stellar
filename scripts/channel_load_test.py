@@ -512,6 +512,7 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--legacy-source-from-stellar-cli", help="legacy run: the one team account to send from")
     p.add_argument("--payer-from-stellar-cli", help="stage B: stellar-cli identity of the payer")
     p.add_argument("--start-at", type=float, help=argparse.SUPPRESS)
+    p.add_argument("--process-index", type=int, default=0, help=argparse.SUPPRESS)
     p.add_argument("--lead-seconds", type=float, default=15.0, help="stage C: time for the processes to start")
     p.add_argument("--send", action="store_true", help="send for real; without it, print the plan only")
     p.add_argument("--json", action="store_true", help="accepted for the runbook's commands; the report is always JSON")
