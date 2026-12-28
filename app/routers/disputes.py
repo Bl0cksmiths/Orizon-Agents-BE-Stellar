@@ -712,7 +712,7 @@ def _refuse(exc: dispute_svc.DisputeError) -> HTTPException:
     for the same reason: this module must not hold a second opinion about
     whether a closed window is a 409.
 
-    The MESSAGE is dropped here, and `_refuse_buyer` is where it is not. The
+    The MESSAGE is dropped here, and `refuse_buyer` is where it is not. The
     adjudication refusals this builds quote things the buyer's side of the
     table should not read back — what a refund was capped at
     (`refund_svc.RefundRefused`'s message names `MAX_REFUND_USDC`), what state
@@ -723,7 +723,7 @@ def _refuse(exc: dispute_svc.DisputeError) -> HTTPException:
     return HTTPException(exc.status_code, exc.code)
 
 
-def _refuse_buyer(exc: dispute_svc.DisputeError) -> HTTPException:
+def refuse_buyer(exc: dispute_svc.DisputeError) -> HTTPException:
     """A refusal on one of the BUYER's routes, message and all.
 
     Everything `dispute_svc` refuses a buyer with is written for the buyer,
@@ -748,6 +748,12 @@ def _refuse_buyer(exc: dispute_svc.DisputeError) -> HTTPException:
     That ordering is the whole of the argument, so it is the thing to re-read
     before routing a new code through here: a refusal moved to before the
     signature check is a refusal whose message this function would publish.
+
+    Public because `routers/stellar.py`'s escrow v3 open_dispute build answers
+    the same service's refusals in the same envelope. Nobody signs there before
+    a refusal (the wallet signs the transaction afterwards), so a message on
+    that path may only state a rule or what the chain and `SettlementView`
+    already publish: the payer, the hold's state, its `release_after`.
     """
     return CodedHTTPException(exc.status_code, exc.code, exc.message)
 
@@ -810,7 +816,7 @@ async def dispute_challenge(body: DisputeChallengeReq, request: Request) -> Disp
     try:
         nonce, expires_at = await dispute_svc.issue_dispute_challenge(body.job_id_hex, body.step_index)
     except dispute_svc.DisputeError as e:
-        raise _refuse_buyer(e) from None
+        raise refuse_buyer(e) from None
     # The nonce is a live single-use credential for its whole window: returned
     # to the caller, never written to a log — `bind_challenge`'s rule.
     logger.info("dispute challenge issued: job_id=%s step=%d", body.job_id_hex, body.step_index)
@@ -872,7 +878,7 @@ async def dispute_read_challenge(body: DisputeReadChallengeReq) -> DisputeReadCh
     try:
         nonce, expires_at = await dispute_read.issue_read_challenge(body.task_id)
     except dispute_svc.DisputeError as e:
-        raise _refuse_buyer(e) from None
+        raise refuse_buyer(e) from None
     logger.info("dispute read challenge issued: task_id=%s", body.task_id)
     return DisputeReadChallengeResponse(
         nonce=nonce,
@@ -901,7 +907,7 @@ async def dispute_read_grant(body: DisputeReadGrantReq) -> DisputeReadGrantRespo
         grant, expires_at = await dispute_read.grant_read(body.task_id, body.nonce, body.signature_b64)
     except dispute_svc.DisputeError as e:
         logger.warning("dispute read grant refused: task_id=%s reason=%s", body.task_id, e.code)
-        raise _refuse_buyer(e) from None
+        raise refuse_buyer(e) from None
     logger.info("dispute read grant issued: task_id=%s", body.task_id)
     return DisputeReadGrantResponse(grant=grant, expires_at=expires_at)
 
@@ -980,7 +986,7 @@ async def open_dispute(body: OpenDisputeReq) -> DisputeResponse | JSONResponse:
         logger.warning("dispute refused: job_id=%s step=%d reason=%s", body.job_id_hex, body.step_index, e.code)
         if e.existing is not None:
             return _duplicate_envelope(e, e.existing)
-        raise _refuse_buyer(e) from None
+        raise refuse_buyer(e) from None
     logger.info(
         "dispute opened: id=%s task_id=%s job_id=%s step=%d agent_id=%s charged_usdc=%s",
         record.id,
