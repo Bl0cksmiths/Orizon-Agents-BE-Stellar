@@ -16,7 +16,7 @@ import logging
 from typing import Any
 
 import pytest
-from stellar_sdk import Account, Keypair, StrKey
+from stellar_sdk import Account, Keypair, StrKey, TransactionBuilder
 from stellar_sdk.soroban_rpc import GetTransactionStatus, SendTransactionStatus
 
 from app.stellar import client as sc
@@ -137,3 +137,61 @@ def test_a_duplicate_send_is_logged_as_one_not_as_a_failure(monkeypatch, caplog)
     assert line.levelno == logging.INFO
     assert "duplicate=True" in line.getMessage()
     assert f"tx={rpc.sent[0].hash_hex()}" in line.getMessage()
+
+
+# ── buyer-signed, through /api/stellar/submit ───────────────────
+
+BUYER = Keypair.from_raw_ed25519_seed(b"\x06" * 32)
+
+
+def _buyer_signed_xdr() -> str:
+    tx = (
+        TransactionBuilder(Account(BUYER.public_key, 1), network_passphrase=sc.network_passphrase(), base_fee=100)
+        .append_invoke_contract_function_op(contract_id=CONTRACT, function_name="open_dispute", parameters=[])
+        .set_timeout(30)
+        .build()
+    )
+    tx.sign(BUYER)
+    return tx.to_xdr()
+
+
+def test_a_duplicate_buyer_send_returns_the_hash_of_the_envelope_as_signed(monkeypatch):
+    rpc = _rpc(monkeypatch)
+    signed_xdr = _buyer_signed_xdr()
+
+    tx_hash = sc._send_signed_xdr(signed_xdr)
+
+    [envelope] = rpc.sent
+    # The buyer's envelope went out once, byte for byte: nothing re-signed it.
+    assert envelope.to_xdr() == signed_xdr
+    assert tx_hash == envelope.hash_hex()
+
+
+@pytest.mark.parametrize("send_status", ACCEPTED)
+@pytest.mark.parametrize("outcome", [GetTransactionStatus.SUCCESS, GetTransactionStatus.FAILED])
+def test_an_accepted_buyer_send_is_polled_to_its_outcome(monkeypatch, send_status, outcome):
+    """A double submit of one signed envelope answers its outcome, so the
+    route's 200 (and its post-hook on SUCCESS) follows; a FAILED one is the
+    route's FAILED 200, never `submit_failed`."""
+    rpc = _rpc(monkeypatch, send_status, outcome)
+    signed_xdr = _buyer_signed_xdr()
+
+    on_the_loop = asyncio.run(sc.submit_signed_xdr_async(signed_xdr))
+    blocking = sc.submit_signed_xdr(signed_xdr)
+
+    tx_hash = rpc.sent[0].hash_hex()
+    assert on_the_loop == blocking
+    assert (on_the_loop["hash"], on_the_loop["status"], on_the_loop["ledger"]) == (tx_hash, outcome.value, 7)
+    assert on_the_loop["explorer"].endswith(f"/tx/{tx_hash}")
+    assert rpc.polled == [tx_hash, tx_hash]
+
+
+def test_a_duplicate_buyer_send_is_not_logged_as_a_failed_send(monkeypatch, caplog):
+    _rpc(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger=sc.logger.name):
+        sc._send_signed_xdr(_buyer_signed_xdr())
+
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    [line] = [r for r in caplog.records if "] submit-signed " in r.getMessage()]
+    assert "duplicate=True" in line.getMessage()
