@@ -105,6 +105,10 @@ SECONDS_PER_DAY = 86_400
 # The dispute states that still owe something, and so pin their settlement in
 # the in-memory store past its cap (see `InMemoryDisputeStore._is_pinned`).
 # `resolving` is one: a resolve whose outcome is not yet read from the chain.
+# Statuses that are not a verdict, so they never stamp `resolved_at`: a
+# dispute opened, or reopened after a resolve that did not land, and a v3
+# resolve still in flight (S2-30).
+_NOT_VERDICTS: frozenset[str] = frozenset({"open", "resolving"})
 _UNFINISHED: frozenset[DisputeStatus] = frozenset({"open", "upheld", "crediting", "resolving"})
 
 
@@ -803,7 +807,11 @@ INSERT INTO dispute_events (
 SELECT latest.dispute_id, latest.job_id_hex, latest.task_id, latest.step_index,
        latest.agent_id, latest.payer, latest.reason, $2,
        latest.charged_usdc, latest.creditable_usdc, latest.opened_at,
-       COALESCE($6::double precision, latest.resolved_at, $7::double precision),
+       -- A verdict stamps the time once; `resolving` and a reopen are not verdicts (S2-30).
+       CASE WHEN $2 IN ('open', 'resolving')
+            THEN COALESCE($6::double precision, latest.resolved_at)
+            ELSE COALESCE($6::double precision, latest.resolved_at, $7::double precision)
+       END,
        COALESCE($3::text, latest.refund_tx),
        COALESCE($4::text, latest.rating_tx),
        COALESCE($5::text, latest.note),
@@ -1699,7 +1707,11 @@ class InMemoryDisputeStore:
             refund_tx=_named_or_kept(refund_tx, current.refund_tx),
             rating_tx=_named_or_kept(rating_tx, current.rating_tx),
             note=_named_or_kept(note, current.note),
-            resolved_at=_named_or_kept(resolved_at, _named_or_kept(current.resolved_at, now)),
+            # `_APPEND_STATUS_SQL`'s CASE: only a verdict stamps the time.
+            resolved_at=_named_or_kept(
+                resolved_at,
+                current.resolved_at if status in _NOT_VERDICTS else _named_or_kept(current.resolved_at, now),
+            ),
             credited_usdc=_named_or_kept(credited_usdc, current.credited_usdc),
             inflight_usdc=_named_or_kept(inflight_usdc, current.inflight_usdc),
             updated_at=now,
