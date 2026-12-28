@@ -83,6 +83,7 @@ from .services import (
     rating_writer,
     refund_reconcile,
     registry_sync,
+    release_sweeper,
     reputation_svc,
     selection,
     selection_store,
@@ -331,6 +332,11 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # pool above; Postgres is written when there is something new, and while
     # the API is idle that waits for a request or the hour.
     chain_ingest.start()
+    # Release escrow v3 holds once their dispute window closes (S2-30). Off
+    # unless RELEASE_SWEEPER_ENABLED and ESCROW_V3_CONTRACT are set. Its timer
+    # heap reads only the chain; Postgres is read once at boot and written on
+    # activity, never while the API is idle (OD-E20).
+    await release_sweeper.start()
     # A passing admission probe (S2-10) is when an agent was last seen; its
     # listener queues that for the selection metrics and ignores failed probes.
     # Registered here, not at import, and idempotent across restarts.
@@ -438,6 +444,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # Same reason, and its shutdown checkpoint is written here, while the
     # metrics store it writes to is still open.
     await chain_ingest.stop()
+    # Same reason: the sweeper writes the dispute store, closed below.
+    await release_sweeper.stop()
     # Drain in-flight background executions: a bounded grace window to let
     # them finish, then cancel stragglers and reap the cancellations so the
     # process exits without "task was destroyed but it is pending" noise.
