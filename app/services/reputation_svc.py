@@ -766,7 +766,9 @@ async def _legacy_state(agent_id: str) -> dict[str, Any]:
     key = _legacy_cache_key(agent_id)
     producer = partial(_read_state, sc.contract_ids().reputation_ledger, agent_id, absent_is_zero=True)
     try:
-        state: dict[str, Any] = await rcache.get_or_set(key, settings.reputation_read_ttl_seconds, producer)
+        # Kept an hour (OD-E13): the ledger takes no new writes but v2 runs'
+        # and v2 disputes', and each of those drops this entry (`invalidate_rep`).
+        state: dict[str, Any] = await rcache.get_or_set(key, settings.reputation_legacy_read_ttl_seconds, producer)
     except Exception:
         last = rcache.last_stored(key)
         if last is None or last.superseded:
