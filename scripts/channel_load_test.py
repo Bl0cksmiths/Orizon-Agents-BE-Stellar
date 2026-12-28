@@ -388,8 +388,17 @@ async def run_legacy(source: Keypair, sink: str, n: int, amount: int, start_at: 
     }
 
 
-async def run_stage_a(platform: str, sink: str, n: int, amount: int, start_at: float | None) -> dict[str, Any]:
-    """`n` transfers platform -> sink at once, through the backend's own submit path."""
+async def run_stage_a(
+    platform: str, sink: str, n: int, amount: int, start_at: float | None, process_index: int
+) -> dict[str, Any]:
+    """`n` transfers platform -> sink at once, through the backend's own submit path.
+
+    Each transfer moves `amount` plus this process's index, so stage C's
+    processes never build byte-identical transactions on one channel and
+    sequence: that would be one transaction, answered DUPLICATE to the second
+    sender, where stage C sets out to show two colliding on the channel.
+    """
+    amount += process_index
     sac = Asset.native().contract_id(sc.network_passphrase())
     args = [scval.to_address(platform), scval.to_address(sink), scval.to_int128(amount)]
     await wait_until(start_at)
