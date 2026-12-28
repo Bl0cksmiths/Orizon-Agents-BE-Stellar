@@ -56,7 +56,6 @@ from ..security import (
     ErrorEnvelope,
     KeyedRateLimiter,
     _operator_key_scheme,
-    check_operator_key,
     client_identity,
     request_id_var,
     require_adjudicator,
@@ -1360,21 +1359,26 @@ async def uphold_dispute(
 
 
 async def require_rejector(
-    dispute_id: Annotated[str, Path(min_length=1, max_length=64)],
+    dispute_id: str,
     x_api_key: Annotated[str | None, Security(_operator_key_scheme)] = None,
 ) -> None:
     """`require_adjudicator`, with the refund switch read by the dispute's escrow version.
 
-    The key first, exactly as `require_adjudicator` (D-052). Then, for a v2
-    dispute (or an unknown id) the refund switch gates the reject as it always
-    has. A v3 dispute's reject is `resolve(0)` on chain, signed by the
-    arbiter and moving no platform money, so the switch does not gate it
-    (OD-E5); the service answers `arbiter_not_configured` when it cannot sign.
+    Exactly `require_adjudicator` first, key and all (D-052). Only when it
+    refuses for the refund switch alone is the dispute looked at: a v3
+    dispute's reject is `resolve(0)` on chain, signed by the arbiter and
+    moving no platform money, so the switch does not gate it (OD-E5), and the
+    service answers `arbiter_not_configured` when it cannot sign. The id is
+    validated by the route (its own `Path` bound); an id past that bound is
+    never looked up here.
     """
-    if not settings.dispute_refunds_enabled and await dispute_svc.is_v3_dispute_id(dispute_id):
-        check_operator_key(x_api_key, unconfigured="adjudication_not_configured", log_unconfigured=None)
-        return
-    await require_adjudicator(x_api_key)
+    try:
+        await require_adjudicator(x_api_key)
+    except HTTPException as e:
+        if e.detail != "dispute_refunds_disabled" or len(dispute_id) > 64:
+            raise
+        if not await dispute_svc.is_v3_dispute_id(dispute_id):
+            raise
 
 
 @router.post(
