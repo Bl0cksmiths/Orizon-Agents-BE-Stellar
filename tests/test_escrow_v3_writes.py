@@ -18,7 +18,7 @@ from app.services import escrow_v3
 from app.stellar import channels
 from app.stellar import client as sc
 
-ESCROW = "CDLGVMX3XB5S7CJ4SQSWYY4Y3D3RYTYJMDEDVH6NP25WQAIEMF4CB2NY"
+ESCROW = "CDLGVMX3U3VPZOWYVPVGBIRYNRETV5W7J5WVXL2BDZSNXQAAVEHHB2NY"
 SETTLER = Keypair.random()
 ARBITER = Keypair.random()
 PAYER = Keypair.random()
