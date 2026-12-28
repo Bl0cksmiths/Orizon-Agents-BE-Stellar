@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Security
@@ -62,14 +62,16 @@ from ..security import (
     require_adjudicator,
     require_arbiter,
 )
-from ..services import dispute_read, dispute_svc, platform_treasury, refund_svc, task_persistence
+from ..services import dispute_read, dispute_svc, platform_treasury, rating_v3, refund_svc, task_persistence
 from ..services.dispute_store import (
     STORE_NAME,
     DisputeRecord,
     DisputeStatus,
+    HoldRating,
     HoldRow,
     SettlementRecord,
     SettlementStep,
+    get_dispute_store,
 )
 from ..services.external_binding import dispute_read_message
 from ..services.store_errors import with_store_outage
@@ -472,6 +474,35 @@ PayeeRole = Literal["platform_treasury", "operator"]
 ReceiptHoldState = Literal["held", "disputed", "released", "resolved", "release_due"]
 
 
+class RatingMark(BaseModel):
+    """One rating ledger v3 recorded against a hold: its 0–100 value and its transaction."""
+
+    rating: int
+    tx: str
+
+
+class StepRating(BaseModel):
+    """A v3 step's ratings (S2-33): Orizon's automatic one, the buyer's, and whether the buyer may rate.
+
+    `rateable` is what `POST /api/stellar/build/rate` would build for the
+    hold's payer now (`rating_v3.rateable`); the frontend shows the prompt to
+    the payer only.
+    """
+
+    auto: RatingMark | None = None
+    buyer: RatingMark | None = None
+    rateable: bool = False
+
+    @classmethod
+    def of(cls, hold: HoldRow, rated: HoldRating | None) -> StepRating:
+        auto = buyer = None
+        if rated is not None and rated.auto_rating is not None and rated.auto_rating_tx is not None:
+            auto = RatingMark(rating=rated.auto_rating, tx=rated.auto_rating_tx)
+        if rated is not None and rated.buyer_rating is not None and rated.buyer_rating_tx is not None:
+            buyer = RatingMark(rating=rated.buyer_rating, tx=rated.buyer_rating_tx)
+        return cls(auto=auto, buyer=buyer, rateable=rating_v3.rateable(hold, rated))
+
+
 class SettlementStepView(BaseModel):
     """One settled step, and what disputing it would credit.
 
@@ -541,9 +572,13 @@ class SettlementStepView(BaseModel):
     # What the resolve split the hold into: back to the buyer, and to the operator.
     hold_refunded: Amount | None = None
     hold_paid: Amount | None = None
+    # The hold's ratings on ledger v3 (S2-33); null wherever the hold fields are.
+    rating: StepRating | None = None
 
     @classmethod
-    def of(cls, step: SettlementStep, fraction: float, hold: HoldRow | None = None) -> SettlementStepView:
+    def of(
+        cls, step: SettlementStep, fraction: float, hold: HoldRow | None = None, rated: HoldRating | None = None
+    ) -> SettlementStepView:
         """Project a settled step onto the wire, pricing its credit under `fraction`."""
         view = cls._of(step, fraction)
         if hold is None:
@@ -562,6 +597,7 @@ class SettlementStepView(BaseModel):
                 "refund_bps": hold.refund_bps,
                 "hold_refunded": _amount(hold.refund_stroops),
                 "hold_paid": _amount(hold.paid_stroops),
+                "rating": StepRating.of(hold, rated),
             }
         )
 
@@ -591,6 +627,13 @@ class SettlementStepView(BaseModel):
             payee=step.payee,
             payee_role=_payee_role(step.payee),
         )
+
+
+async def _settlement_view(settlement: SettlementRecord) -> SettlementView:
+    """The receipt's settlement, with each v3 hold and its ratings."""
+    holds = await dispute_svc.holds_for_settlement(settlement)
+    ratings = await get_dispute_store().hold_ratings([(h.escrow, h.hold_id_hex) for h in holds]) if holds else {}
+    return SettlementView.of(settlement, holds, ratings)
 
 
 def _payee_role(payee: str | None) -> PayeeRole | None:
@@ -708,7 +751,12 @@ class SettlementView(BaseModel):
     escrow_version: int | None = None
 
     @classmethod
-    def of(cls, record: SettlementRecord, holds: Sequence[HoldRow] = ()) -> SettlementView:
+    def of(
+        cls,
+        record: SettlementRecord,
+        holds: Sequence[HoldRow] = (),
+        ratings: Mapping[tuple[str, str], HoldRating] | None = None,
+    ) -> SettlementView:
         """Project a settlement onto the wire, with its credits priced.
 
         The fraction is read from settings ONCE, so every step's credit and the
@@ -717,7 +765,12 @@ class SettlementView(BaseModel):
         """
         fraction = settings.dispute_credited_fraction
         by_step = {h.step_index: h for h in holds}
-        steps = [SettlementStepView.of(s, fraction, by_step.get(s.step_index)) for s in record.steps]
+        rated = ratings or {}
+        steps = []
+        for s in record.steps:
+            hold = by_step.get(s.step_index)
+            mark = None if hold is None else rated.get((hold.escrow, hold.hold_id_hex))
+            steps.append(SettlementStepView.of(s, fraction, hold, mark))
         return cls(
             job_id_hex=record.job_id_hex,
             payer=record.payer,
@@ -1239,11 +1292,7 @@ async def list_task_disputes(
         # Read after both lookups, so the clock the console corrects by is as
         # close to the moment the response leaves as this handler can get it.
         now=time.time(),
-        settlement=(
-            SettlementView.of(settlement, await dispute_svc.holds_for_settlement(settlement))
-            if settlement is not None
-            else None
-        ),
+        settlement=await _settlement_view(settlement) if settlement is not None else None,
         disputes=[DisputeResponse.of(d, free_text=free_text) for d in disputes],
         settlement_state=_settlement_state(task_id, settlement),
         seal=seal,
