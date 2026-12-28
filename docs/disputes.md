@@ -62,7 +62,9 @@ settlement, `escrow_version: 3` and on each paid step its `hold_id_hex`,
 `hold_state` (`held`, `disputed`, `released`, `resolved`, or `release_due`
 for a held hold past `release_after` that is not yet released),
 `release_after`, `release_tx`, `dispute_tx`, `resolve_tx`, `refund_bps`,
-`hold_refunded` and `hold_paid`.
+`held` (the hold's amount), `refund` and `paid_out` (the resolve's split);
+and on the settlement its `escrow_contract`, the escrow v3 instance its holds
+sit on.
 
 For operators: holds are mirrored in `escrow_holds` and buyers' reasons in
 `dispute_reasons`. The release sweeper (`RELEASE_SWEEPER_ENABLED`) releases
