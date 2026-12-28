@@ -800,7 +800,7 @@ def _refuse_buyer(exc: dispute_svc.DisputeError) -> HTTPException:
     before routing a new code through here: a refusal moved to before the
     signature check is a refusal whose message this function would publish.
     """
-    return CodedHTTPException(exc.status_code, exc.code, exc.message)
+    return CodedHTTPException(exc.status_code, exc.code, exc.message, state=exc.state)
 
 
 _CHALLENGE_RESPONSES: dict[int | str, dict[str, object]] = {
