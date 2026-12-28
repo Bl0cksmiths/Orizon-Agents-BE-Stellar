@@ -85,8 +85,9 @@ def test_v3_view_carries_each_step_hold() -> None:
         rows[0].release_after,
     )
     assert second.hold_state == "resolved" and second.refund_bps == 5_000
-    assert second.hold_refunded is not None and second.hold_refunded.stroops == 600_000
-    assert second.hold_paid is not None and second.hold_paid.stroops == 600_000
+    assert second.held is not None and second.held.stroops == 1_200_000
+    assert second.refund is not None and second.refund.stroops == 600_000
+    assert second.paid_out is not None and second.paid_out.stroops == 600_000
 
 
 def test_held_past_release_after_reads_release_due() -> None:
