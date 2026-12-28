@@ -411,6 +411,8 @@ async def run_stage_a(
         "platform": platform,
         "sink": sink,
         "contract": sac,
+        "amount": amount,
+        "process_index": process_index,
         **summarize(outcomes),
         **pool_counters(),
         "transactions": [asdict(o) for o in outcomes],
