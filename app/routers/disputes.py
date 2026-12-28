@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Sequence
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Security
@@ -62,7 +63,14 @@ from ..security import (
     require_arbiter,
 )
 from ..services import dispute_read, dispute_svc, platform_treasury, refund_svc, task_persistence
-from ..services.dispute_store import STORE_NAME, DisputeRecord, DisputeStatus, SettlementRecord, SettlementStep
+from ..services.dispute_store import (
+    STORE_NAME,
+    DisputeRecord,
+    DisputeStatus,
+    HoldRow,
+    SettlementRecord,
+    SettlementStep,
+)
 from ..services.external_binding import dispute_read_message
 from ..services.store_errors import with_store_outage
 from ..state import state
@@ -442,6 +450,7 @@ class CreditPolicy(BaseModel):
 # Who a paid step's money went to: the platform treasury (a built-in agent,
 # ADR 0016) or an operator's wallet.
 PayeeRole = Literal["platform_treasury", "operator"]
+ReceiptHoldState = Literal["held", "disputed", "released", "resolved", "release_due"]
 
 
 class SettlementStepView(BaseModel):
@@ -499,10 +508,46 @@ class SettlementStepView(BaseModel):
     # record written before the payee was kept.
     payee: str | None = None
     payee_role: PayeeRole | None = None
+    # Escrow v3 (S2-30, ADR 0020): the step's hold, mirrored from the chain.
+    # All null on a pre-v3 settlement and on a v3 step that paid nothing.
+    # `hold_state` is the chain's lowercase state, except that a `held` hold
+    # past `release_after` reads `release_due`: due, not yet swept.
+    hold_id_hex: str | None = None
+    hold_state: ReceiptHoldState | None = None
+    release_after: int | None = None
+    release_tx: str | None = None
+    dispute_tx: str | None = None
+    resolve_tx: str | None = None
+    refund_bps: int | None = None
+    # What the resolve split the hold into: back to the buyer, and to the operator.
+    hold_refunded: Amount | None = None
+    hold_paid: Amount | None = None
 
     @classmethod
-    def of(cls, step: SettlementStep, fraction: float) -> SettlementStepView:
+    def of(cls, step: SettlementStep, fraction: float, hold: HoldRow | None = None) -> SettlementStepView:
         """Project a settled step onto the wire, pricing its credit under `fraction`."""
+        view = cls._of(step, fraction)
+        if hold is None:
+            return view
+        state: ReceiptHoldState = hold.state
+        if state == "held" and hold.release_after <= time.time():
+            state = "release_due"
+        return view.model_copy(
+            update={
+                "hold_id_hex": hold.hold_id_hex,
+                "hold_state": state,
+                "release_after": hold.release_after,
+                "release_tx": hold.release_tx,
+                "dispute_tx": hold.dispute_tx,
+                "resolve_tx": hold.resolve_tx,
+                "refund_bps": hold.refund_bps,
+                "hold_refunded": _amount(hold.refund_stroops),
+                "hold_paid": _amount(hold.paid_stroops),
+            }
+        )
+
+    @classmethod
+    def _of(cls, step: SettlementStep, fraction: float) -> SettlementStepView:
         planned = _planned_stroops(step)
         charged = None if step.paid_usdc is None else money.to_stroops(step.paid_usdc)
         returned = None if planned is None or charged is None else planned - charged
@@ -638,9 +683,11 @@ class SettlementView(BaseModel):
     asset: AssetInfo = Field(default_factory=lambda: money.configured_asset() or money.UNKNOWN)
     # Authorized / planned / charged / returned / surplus for the whole run.
     totals: SettlementTotals | None = None
+    # 3 when the run settled on escrow v3 (its auth id is 32 bytes); null before.
+    escrow_version: int | None = None
 
     @classmethod
-    def of(cls, record: SettlementRecord) -> SettlementView:
+    def of(cls, record: SettlementRecord, holds: Sequence[HoldRow] = ()) -> SettlementView:
         """Project a settlement onto the wire, with its credits priced.
 
         The fraction is read from settings ONCE, so every step's credit and the
@@ -648,7 +695,8 @@ class SettlementView(BaseModel):
         response.
         """
         fraction = settings.dispute_credited_fraction
-        steps = [SettlementStepView.of(s, fraction) for s in record.steps]
+        by_step = {h.step_index: h for h in holds}
+        steps = [SettlementStepView.of(s, fraction, by_step.get(s.step_index)) for s in record.steps]
         return cls(
             job_id_hex=record.job_id_hex,
             payer=record.payer,
@@ -660,6 +708,7 @@ class SettlementView(BaseModel):
             steps=steps,
             policy=CreditPolicy.in_force(fraction),
             totals=SettlementTotals.of(record, steps),
+            escrow_version=3 if dispute_svc.is_v3_settlement(record) else None,
         )
 
 
@@ -1158,7 +1207,11 @@ async def list_task_disputes(
         # Read after both lookups, so the clock the console corrects by is as
         # close to the moment the response leaves as this handler can get it.
         now=time.time(),
-        settlement=SettlementView.of(settlement) if settlement is not None else None,
+        settlement=(
+            SettlementView.of(settlement, await dispute_svc.holds_for_settlement(settlement))
+            if settlement is not None
+            else None
+        ),
         disputes=[DisputeResponse.of(d, free_text=free_text) for d in disputes],
         settlement_state=_settlement_state(task_id, settlement),
         seal=seal,
