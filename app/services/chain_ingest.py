@@ -538,6 +538,10 @@ class ChainIngester:
         cursor waits for a request or the hourly write (the RPC keeps the
         events for seven days). Either way memory stays bounded.
         """
+        for row in rows:
+            # OD-S33-A: an agent ledger v3 now names is read there from here on.
+            if row.kind == "ledger_v3" and row.agent_id is not None:
+                reputation_svc.note_v3_evidence(row.agent_id)
         if rows:
             if self._held() + len(rows) > BUFFER_MAX_ROWS and (self._idle() or not await self._write_all()):
                 logger.debug(
