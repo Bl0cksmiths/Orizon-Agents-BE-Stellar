@@ -2442,6 +2442,40 @@ async def _v2_payouts_to_settle(
     held under the authorization's `max_amount` (read back from the chain
     unless `/execute` already read it) and under `MAX_CHARGE_USDC`. None when
     the settle must not go out, which has then already been said."""
+    return await _payouts_to_settle(
+        task_id, start, plan, escrow, delivered_steps, authorized_max, payer=payer, auth_id_hex=auth_id_hex, merge=True
+    )
+
+
+async def _v3_payouts_to_settle(
+    task_id: str,
+    start: float,
+    plan: StoredPlan,
+    escrow: str,
+    delivered_steps: frozenset[int],
+    authorized_max: int | None,
+    *,
+    payer: str,
+    auth_id_hex: str,
+) -> _PayoutPlan | None:
+    """`_v2_payouts_to_settle`'s checks for a v3 settle, with one payout (one hold) per paid step."""
+    return await _payouts_to_settle(
+        task_id, start, plan, escrow, delivered_steps, authorized_max, payer=payer, auth_id_hex=auth_id_hex, merge=False
+    )
+
+
+async def _payouts_to_settle(
+    task_id: str,
+    start: float,
+    plan: StoredPlan,
+    escrow: str,
+    delivered_steps: frozenset[int],
+    authorized_max: int | None,
+    *,
+    payer: str,
+    auth_id_hex: str,
+    merge: bool,
+) -> _PayoutPlan | None:
     from ..stellar import client as sc
 
     if authorized_max is None and delivered_steps:
@@ -2449,7 +2483,7 @@ async def _v2_payouts_to_settle(
         if authorized_max is None:
             return None
     payout_plan = await _v2_payout_plan(
-        task_id, start, plan, delivered_steps, authorized_max, payer=payer, auth_id_hex=auth_id_hex
+        task_id, start, plan, delivered_steps, authorized_max, payer=payer, auth_id_hex=auth_id_hex, merge=merge
     )
     if payout_plan is None:
         return None
@@ -2478,6 +2512,7 @@ async def _v2_payout_plan(
     *,
     payer: str,
     auth_id_hex: str,
+    merge: bool = True,
 ) -> _PayoutPlan | None:
     """The v2 settle's payouts, paid only to confirmed owners, or None when they
     cannot be built — refused, and the custody released, already."""
@@ -2487,7 +2522,7 @@ async def _v2_payout_plan(
             if delivered_steps
             else _SettleOwners(payees={}, unpaid={})
         )
-        return _payout_plan(plan, delivered_steps, owners.unpaid, authorized_max, owners.payees)
+        return _payout_plan(plan, delivered_steps, owners.unpaid, authorized_max, owners.payees, merge=merge)
     except _PayoutRefused as e:
         await _settle_refused(task_id, start, auth_id_hex, payer, str(e), "the payouts could not be built")
         return None
