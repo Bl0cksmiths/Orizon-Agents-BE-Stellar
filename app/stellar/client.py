@@ -705,11 +705,6 @@ _SEND_REFUSED = frozenset({SendTransactionStatus.ERROR, SendTransactionStatus.TR
 _SEND_ACCEPTED = frozenset({SendTransactionStatus.PENDING, SendTransactionStatus.DUPLICATE})
 
 
-def _send_refusal(message: str, status: Any) -> RuntimeError:
-    """The exception for a send answered with something other than PENDING."""
-    return NotSubmittedError(message) if status in _SEND_REFUSED else RuntimeError(message)
-
-
 def _prepare_or_contract_error(server: SorobanServer, tx: Any) -> Any:
     """Simulate and prepare `tx` for sending: its resources, fee and auth.
 
