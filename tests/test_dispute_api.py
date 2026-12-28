@@ -870,8 +870,9 @@ def test_the_task_listing_carries_the_settlement_a_first_dispute_starts_from(cli
                 "dispute_tx": None,
                 "resolve_tx": None,
                 "refund_bps": None,
-                "hold_refunded": None,
-                "hold_paid": None,
+                "held": None,
+                "refund": None,
+                "paid_out": None,
             },
             {
                 "step_index": 1,
