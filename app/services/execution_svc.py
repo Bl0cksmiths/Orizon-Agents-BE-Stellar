@@ -3660,7 +3660,24 @@ async def _settle_and_record(
     If that first write did not happen — the store failed it, or it was never
     asked — it is attempted once more after the seal, with everything then
     known. Returns what `_settle_onchain` returns.
+
+    A 32-byte auth id was authorized on escrow v3 (S2-30) and settles there,
+    whatever escrow the deployment's v2 id names: the run's own id is its
+    escrow, so a v2 run authorized before a flag flip still finishes on v2.
     """
+    if len(auth_id_hex) == 64:
+        return await _settle_and_record_v3(
+            task_id,
+            start,
+            plan,
+            payer=payer,
+            auth_id_hex=auth_id_hex,
+            delivered_steps=delivered_steps,
+            output_summaries=output_summaries,
+            authorized_max=authorized_max,
+            on_money_moved=on_money_moved,
+            on_seal_pending=on_seal_pending,
+        )
     if await _escrow_version() >= 2:
         return await _settle_and_record_v2(
             task_id,
