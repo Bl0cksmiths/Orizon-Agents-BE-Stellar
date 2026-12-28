@@ -105,14 +105,15 @@ _CHANNELS_SINGLE = {
 
 
 # Escrow v3 settlement (S2-30) as it ships: no v3 id in the hermetic suite, so
-# no role read, new runs on v2, no arbiter key, and a sweeper that never started.
+# no role read, new runs on v2, no arbiter key, and a sweeper the hermetic
+# settings switch off (conftest), so it never started.
 _ESCROW_V3_OFF = {
     "contract": False,
     "for_new_runs": 2,
     "arbiter": "missing",
     "roles": {"version": "unknown", "token": "unknown", "settler": "unknown", "arbiter": "unknown"},
     "sweeper": {
-        "enabled": True,
+        "enabled": False,
         "running": False,
         "pending": 0,
         "next_due_at": None,
