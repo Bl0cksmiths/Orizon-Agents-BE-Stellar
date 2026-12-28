@@ -230,11 +230,11 @@ def test_v3_auth_refused_503_when_contract_unset_or_version_not_3(
     live_plan()
     monkeypatch.setattr(settings, "escrow_v3_contract", "")
     r = execute(client, AUTH3)
-    assert (r.status_code, r.json()["code"]) == (503, "escrow_v3_misconfigured")
+    assert (r.status_code, r.json()["error"]["code"]) == (503, "escrow_v3_misconfigured")
     monkeypatch.setattr(settings, "escrow_v3_contract", V3)
     chain.v3["version"] = 2
     r = execute(client, AUTH3)
-    assert (r.status_code, r.json()["code"]) == (503, "escrow_v3_misconfigured")
+    assert (r.status_code, r.json()["error"]["code"]) == (503, "escrow_v3_misconfigured")
     assert runs == []
     assert guard.claimed_by(AUTH3) is None
 
@@ -246,7 +246,7 @@ def test_v3_misconfigured_token_is_503(
     live_plan()
     chain.v3[role] = value
     r = execute(client, AUTH3)
-    assert (r.status_code, r.json()["code"]) == (503, "escrow_v3_misconfigured")
+    assert (r.status_code, r.json()["error"]["code"]) == (503, "escrow_v3_misconfigured")
     assert value not in r.text  # never the values
     assert runs == []
 
@@ -255,7 +255,7 @@ def test_unreadable_v3_roles_are_503_and_not_cached(client: TestClient, chain: C
     live_plan()
     chain.v3["version"] = RuntimeError("simulate failed: rpc down")
     r = execute(client, AUTH3)
-    assert (r.status_code, r.json()["code"]) == (503, "authorization_unreadable")
+    assert (r.status_code, r.json()["error"]["code"]) == (503, "authorization_unreadable")
     chain.v3["version"] = 3
     assert execute(client, AUTH3).status_code == 200
 
@@ -387,7 +387,7 @@ def test_reclaim_builds_on_v3_for_a_64_hex_id(client: TestClient, chain: Chain, 
 def test_reclaim_on_v3_refuses_a_settled_authorization(client: TestClient, chain: Chain, built: list[Any]) -> None:
     chain.v3["authorization"] = v3_record(settled=True)
     r = client.post("/api/stellar/build/reclaim", json={"payer": PAYER, "auth_id_hex": AUTH3})
-    assert (r.status_code, r.json()["code"]) == (409, "authorization_settled")
+    assert (r.status_code, r.json()["error"]["code"]) == (409, "authorization_settled")
     assert built == []
 
 
