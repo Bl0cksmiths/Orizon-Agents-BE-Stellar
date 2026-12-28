@@ -42,7 +42,7 @@ import logging
 import time
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Security
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -54,9 +54,12 @@ from ..security import (
     CodedHTTPException,
     ErrorEnvelope,
     KeyedRateLimiter,
+    _operator_key_scheme,
+    check_operator_key,
     client_identity,
     request_id_var,
     require_adjudicator,
+    require_arbiter,
 )
 from ..services import dispute_read, dispute_svc, platform_treasury, refund_svc, task_persistence
 from ..services.dispute_store import STORE_NAME, DisputeRecord, DisputeStatus, SettlementRecord, SettlementStep
@@ -1303,10 +1306,28 @@ async def uphold_dispute(
     return DisputeResponse.of(record, free_text=True)
 
 
+async def require_rejector(
+    dispute_id: Annotated[str, Path(min_length=1, max_length=64)],
+    x_api_key: Annotated[str | None, Security(_operator_key_scheme)] = None,
+) -> None:
+    """`require_adjudicator`, with the refund switch read by the dispute's escrow version.
+
+    The key first, exactly as `require_adjudicator` (D-052). Then, for a v2
+    dispute (or an unknown id) the refund switch gates the reject as it always
+    has. A v3 dispute's reject is `resolve(0)` on chain, signed by the
+    arbiter and moving no platform money, so the switch does not gate it
+    (OD-E5); the service answers `arbiter_not_configured` when it cannot sign.
+    """
+    if not settings.dispute_refunds_enabled and await dispute_svc.is_v3_dispute_id(dispute_id):
+        check_operator_key(x_api_key, unconfigured="adjudication_not_configured", log_unconfigured=None)
+        return
+    await require_adjudicator(x_api_key)
+
+
 @router.post(
     "/disputes/{dispute_id}/reject",
     summary="Reject a dispute, with a reason the buyer is shown",
-    dependencies=[Depends(require_adjudicator)],
+    dependencies=[Depends(require_rejector)],
     # No 502/504: nothing here signs, so there is no ledger for it to report
     # on. Its own 422 — `rejection_reason_required`, a note that cleaned to
     # nothing — shares the row `include_router` already merges in.
@@ -1382,4 +1403,79 @@ async def reject_dispute(
     )
     # `uphold_dispute`'s reason: the operator key, and the note is the
     # adjudicator's own, written moments ago in this request.
+    return DisputeResponse.of(record, free_text=True)
+
+
+class ResolveDisputeReq(BaseModel):
+    """The arbiter's split of a disputed escrow v3 hold, and why (OD-E6).
+
+    `refund_bps` of the hold goes back to the buyer and the rest to the
+    operator, on chain, in one `resolve`. The note is required: its sha256 is
+    the resolve's reason hash, and the buyer reads it as the dispute's answer.
+    """
+
+    refund_bps: int = Field(..., ge=0, le=10_000, description="Basis points of the hold refunded to the buyer.")
+    note: str = Field(
+        ...,
+        min_length=1,
+        max_length=dispute_svc.MAX_REASON_CHARS,
+        description="Why, SHOWN TO THE BUYER; its sha256 is recorded on chain.",
+    )
+
+
+_RESOLVE_RESPONSES: dict[int | str, dict[str, object]] = {
+    401: _ADJUDICATION_RESPONSES[401],
+    404: _ADJUDICATION_RESPONSES[404],
+    409: {
+        "model": ErrorEnvelope,
+        "description": ("`use_uphold` (a v2 dispute), `already_adjudicated` (with the record) or `hold_unknown`."),
+    },
+    502: {"model": ErrorEnvelope, "description": "`resolve_failed` — the resolve did not land; the dispute is open."},
+    503: {
+        "model": ErrorEnvelope,
+        "description": (
+            "`adjudication_not_configured`, `arbiter_not_configured`, `arbiter_mismatch` or "
+            "`escrow_unreadable` — the operator's, never the caller's."
+        ),
+    },
+    504: {
+        "model": ErrorEnvelope,
+        "description": "`resolve_unconfirmed` — the outcome is not read yet; the dispute stays resolving.",
+    },
+}
+
+
+@router.post(
+    "/disputes/{dispute_id}/resolve",
+    summary="Resolve an escrow v3 dispute on chain",
+    response_model=DisputeResponse,
+    dependencies=[Depends(require_arbiter)],
+    responses=with_store_outage(_RESOLVE_RESPONSES, STORE_NAME),
+)
+async def resolve_dispute(
+    body: ResolveDisputeReq,
+    dispute_id: Annotated[str, Path(min_length=1, max_length=64)],
+) -> DisputeResponse | JSONResponse:
+    """Split a disputed v3 hold between the buyer and the operator, signed by the arbiter.
+
+    Everything about the money is `dispute_svc.resolve`'s: the outcome is read
+    back from the hold, never inferred from an error. A repeat resolve answers
+    409 `already_adjudicated` with the record, so a retry shows what happened.
+    """
+    try:
+        record = await dispute_svc.resolve(dispute_id, refund_bps=body.refund_bps, note=body.note)
+    except dispute_svc.DisputeError as e:
+        logger.warning("resolve refused: dispute_id=%s reason=%s", dispute_id, e.code)
+        if e.existing is not None:
+            return _duplicate_envelope(e, e.existing)
+        raise _refuse(e) from None
+    logger.info(
+        "dispute resolved: id=%s job_id=%s task_id=%s step=%d status=%s refund_tx=%s",
+        record.id,
+        record.job_id_hex,
+        record.task_id,
+        record.step_index,
+        record.status,
+        record.refund_tx,
+    )
     return DisputeResponse.of(record, free_text=True)
