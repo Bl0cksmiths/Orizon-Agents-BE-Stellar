@@ -170,6 +170,7 @@ def _configured_secrets() -> tuple[str, ...]:
     recognises — only the exact-value pass can catch it.
     `channel_account_secrets` is a comma-joined list: masked whole, and each
     entry on its own, since a channel's secret is logged without its neighbours.
+    `arbiter_signing_key` (S2-30) may be a mnemonic too.
     """
     values = (
         settings.openai_api_key,
@@ -179,6 +180,7 @@ def _configured_secrets() -> tuple[str, ...]:
         settings.stellar_signing_key,
         settings.channel_account_secrets,
         *settings.channel_secret_list(),
+        settings.arbiter_signing_key,
         settings.pdax_password,
         settings.pdax_otp_secret,
         settings.pdax_webhook_secret,

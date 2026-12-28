@@ -898,6 +898,8 @@ class FakePool:
             dispute_store._CREATE_SETTLEMENTS_SQL,
             dispute_store._CREATE_DISPUTES_SQL,
             dispute_store._CREATE_REFUND_CLAIMS_SQL,
+            dispute_store._CREATE_ESCROW_HOLDS_SQL,
+            dispute_store._CREATE_DISPUTE_REASONS_SQL,
         ), f"unexpected statement: {sql}"
         return "CREATE TABLE"
 
@@ -1214,16 +1216,19 @@ def test_the_schema_is_created_lazily_and_only_once() -> None:
     asyncio.run(go())
 
     ddl = [s for s in pool.statements if "CREATE TABLE" in s]
-    # settlements, dispute events, and the refund mutex.
-    assert len(ddl) == 3
+    # settlements, dispute events, the refund mutex, escrow v3's holds and
+    # the dispute reason stash.
+    assert len(ddl) == 5
     assert any("CREATE TABLE IF NOT EXISTS workflow_settlements" in s for s in ddl)
     assert any("CREATE TABLE IF NOT EXISTS dispute_events" in s for s in ddl)
     # On one connection, behind the DDL lock (app/services/pg_schema.py).
-    assert pool.statements[:4] == [
+    assert pool.statements[:6] == [
         pg_schema.DDL_LOCK_SQL,
         dispute_store._CREATE_SETTLEMENTS_SQL,
         dispute_store._CREATE_DISPUTES_SQL,
         dispute_store._CREATE_REFUND_CLAIMS_SQL,
+        dispute_store._CREATE_ESCROW_HOLDS_SQL,
+        dispute_store._CREATE_DISPUTE_REASONS_SQL,
     ]
 
 
@@ -1263,6 +1268,10 @@ def test_no_sql_in_the_module_mutates_a_dispute_event() -> None:
         # against concurrent appends and changes none of it, and `updated_at`
         # is a column every transition writes.
         without_lock = upper.replace("FOR UPDATE", "")
+        # `escrow_holds` (S2-30) is the one table meant to change: a mirror of
+        # chain state the chain serializes, moved by compare-and-set. Its
+        # UPDATE is allowed against that table and nothing else.
+        without_lock = without_lock.replace("UPDATE ESCROW_HOLDS SET", "")
         assert "UPDATE " not in without_lock, name
         assert "UPDATE\n" not in without_lock, name
         assert "DO UPDATE" not in upper, name

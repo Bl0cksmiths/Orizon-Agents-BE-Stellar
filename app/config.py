@@ -604,6 +604,57 @@ class Settings(BaseSettings):
     stellar_attestation_registry: str = ""
     stellar_asset_sac: str = ""
 
+    # ── Escrow v3 settlement (S2-30, ADR 0020) ────────────────
+    # Which escrow NEW authorizations are built on. It steers `build_authorize`
+    # only: a run already authorized finishes on the escrow its auth id names
+    # (16 bytes v2, 32 bytes v3), whatever this says, so flipping it back is
+    # instant and safe for work in flight. 3 needs ESCROW_V3_CONTRACT and the
+    # settler key (`_escrow_v3_settlement_is_usable`).
+    escrow_version_for_new_runs: Literal[2, 3] = 2
+    # The v3 arbiter's S… secret: it signs `resolve` and nothing else, as the
+    # invoke operation's source. A dashboard secret, masked by exact value in
+    # every log (app/security.py), and never the settler, the dispatch signer
+    # or a channel. Empty, `POST /api/disputes/{id}/resolve` answers 503.
+    arbiter_signing_key: str = ""
+    # The kill switch of the in-process release sweeper. Off, holds still
+    # release: the hourly GitHub job and anyone else can call `release`.
+    release_sweeper_enabled: bool = True
+    # How long past a hold's `release_after` the sweeper waits before it
+    # releases, to absorb the skew between this clock and the ledger's. The
+    # contract refuses a release before the ledger's own time (WindowOpen).
+    release_sweep_grace_seconds: float = 15.0
+
+    @model_validator(mode="after")
+    def _escrow_v3_settlement_is_usable(self) -> "Settings":
+        """Refuse a v3 settlement setup that could not settle, or an arbiter key in other use.
+
+        The arbiter key must parse, and must not be the settler, the dispatch
+        signer or a channel account: one key in two roles would let one leak
+        do both jobs, and a shared sequence source collides. Names variables,
+        never values; the SDK's exception is dropped whole.
+        """
+        if self.escrow_version_for_new_runs == 3:
+            if not self.escrow_v3_contract.strip():
+                raise ValueError("ESCROW_VERSION_FOR_NEW_RUNS=3 needs ESCROW_V3_CONTRACT (the v3 escrow, a C… id)")
+            if not self.stellar_signing_key.strip():
+                raise ValueError("ESCROW_VERSION_FOR_NEW_RUNS=3 needs STELLAR_SIGNING_KEY, the v3 settler")
+        grace = self.release_sweep_grace_seconds
+        if not math.isfinite(grace) or not 0 < grace <= 3_600:
+            raise ValueError("RELEASE_SWEEP_GRACE_SECONDS must be a number of seconds above 0 and at most 3600")
+        if not self.arbiter_signing_key.strip():
+            return self
+        arbiter = _public_key_of(self.arbiter_signing_key)
+        if arbiter is None:
+            raise ValueError("ARBITER_SIGNING_KEY is not an S… secret key (value withheld)")
+        for name, key in (
+            ("STELLAR_SIGNING_KEY", self.stellar_signing_key),
+            ("ORIZON_DISPATCH_SIGNING_KEY", self.orizon_dispatch_signing_key),
+        ):
+            if _public_key_of(key) == arbiter:
+                raise ValueError(f"ARBITER_SIGNING_KEY is the {name} account; the arbiter must be a key of its own")
+        return self
+
+
     # Signer
     stellar_admin_address: str = ""
     stellar_signing_key: str = ""  # S... secret — inject via host secrets in prod
@@ -662,6 +713,7 @@ class Settings(BaseSettings):
         for name, key in (
             ("STELLAR_SIGNING_KEY", self.stellar_signing_key),
             ("ORIZON_DISPATCH_SIGNING_KEY", self.orizon_dispatch_signing_key),
+            ("ARBITER_SIGNING_KEY", self.arbiter_signing_key),
         ):
             if _public_key_of(key) in channels:
                 raise ValueError(

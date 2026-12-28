@@ -1,0 +1,85 @@
+name: Release sweep
+
+# The scheduled backup of the escrow v3 release sweeper (S2-30, OD-E2; SOW
+# §7.1). The backend releases each hold when its 24-hour window ends, but only
+# while the Render instance is awake; this job releases whatever is still due
+# from GitHub, every hour. `release` is permissionless and pays the hold's
+# owner, never the caller, so the signer only pays the fee: the registered TTL
+# keeper (team_wallets.json, "pays rent only, no contract role"), from one
+# repository secret. No database is touched (scripts/release_sweep.py).
+on:
+  # Hourly, off the hour: GitHub delays, and under load drops, runs queued at
+  # :00. Schedules run only the default branch's copy of this file, and in a
+  # public repo GitHub disables them after 60 days without activity, so a
+  # quiet repo needs the workflow re-enabled from the Actions tab. A delayed
+  # or dropped run is covered by the next one: every run is idempotent.
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      hold_ids:
+        description: "Holds to release besides those the events show: 64 hex each (or C…:64 hex), space-separated"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Find and read every due hold; send nothing"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# One sweep at a time: two would race to release the same holds from one
+# account and collide on its sequence number.
+concurrency:
+  group: release-sweep
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    name: Release due escrow v3 holds
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # The app's dependencies exactly as locked and hash-checked, as ci.yml
+      # installs them: the script reuses the backend's lenient getEvents read
+      # (stellar-sdk 13's own fails on RPC 30) and its signed-send path.
+      - name: Install dependencies
+        run: pip install --require-hashes -r requirements.lock
+
+      # Every input reaches the shell through env, never as `${{ }}` inside
+      # the script, so a dispatch input cannot become a command. Without the
+      # secret the job says so and passes: nothing can be signed, and a red
+      # run every hour would only teach people to ignore this workflow.
+      - name: Release sweep
+        env:
+          STELLAR_SIGNING_KEY: ${{ secrets.RELEASE_SWEEP_SIGNING_KEY }}
+          ESCROW_V3: ${{ vars.ESCROW_V3 }}
+          ESCROW_V3_USDC: ${{ vars.ESCROW_V3_USDC }}
+          HOLD_IDS: ${{ inputs.hold_ids }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          args=(--escrow "$ESCROW_V3" --escrow "$ESCROW_V3_USDC")
+          for hold in $HOLD_IDS; do
+            args+=(--hold-id "$hold")
+          done
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          elif [ -z "$STELLAR_SIGNING_KEY" ]; then
+            echo "::notice title=Release sweep skipped::RELEASE_SWEEP_SIGNING_KEY is not set, so nothing can be signed. The backend's sweeper still releases while it is awake."
+            echo "Release sweep skipped: the RELEASE_SWEEP_SIGNING_KEY secret is not set." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python scripts/release_sweep.py "${args[@]}"

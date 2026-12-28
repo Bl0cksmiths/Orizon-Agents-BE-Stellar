@@ -15,6 +15,7 @@ import re
 import secrets
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
@@ -32,7 +33,15 @@ from ..security import (
     require_api_key,
     require_seal_key,
 )
-from ..services import authorization_guard, registry_sync, reputation_svc, settlement_svc, snapshots, task_persistence
+from ..services import (
+    authorization_guard,
+    escrow_v3,
+    registry_sync,
+    reputation_svc,
+    settlement_svc,
+    snapshots,
+    task_persistence,
+)
 from ..services.dispatch_signing import dispatch_signer_address
 from ..services.snapshots import KeepWarm, SnapshotCell
 from ..state import state
@@ -1102,6 +1111,61 @@ async def build_reclaim(req: ReclaimReq) -> XdrResponse:
         raise HTTPException(400, "build_failed") from e
 
 
+# ── submit hooks (R-13, S2-30) ────────────────────────────────────────
+# There are no confirm routes for on-chain buyer actions. Once
+# `/api/stellar/submit` relays an envelope and it lands, its one contract call
+# is looked up here by (contract id, function) and handed to the hook that
+# adopts it — which reads chain state itself before recording anything. S2-30
+# registers v3 `open_dispute` (app/main.py); S2-33 registers ledger v3 `rate`.
+SubmitHook = Callable[[escrow_v3.Invocation, dict[str, Any]], Awaitable[dict[str, Any] | None]]
+SUBMIT_HOOKS: dict[tuple[str, str], SubmitHook] = {}
+
+# How long the buyer's response waits on a hook. Past it the hook carries on in
+# the background and the response goes without `recorded`; the sweeper and the
+# next read adopt from the chain whatever the hook did not get to.
+SUBMIT_HOOK_BUDGET_SECONDS = 3.0
+
+# Hooks still running past the budget, held so the loop does not drop them.
+_hooks_in_flight: set[asyncio.Task[dict[str, Any] | None]] = set()
+
+
+def register_submit_hook(contract_id: str, function: str, hook: SubmitHook) -> None:
+    """Run `hook` after a landed envelope whose one call is `function` on `contract_id`."""
+    SUBMIT_HOOKS[(contract_id.strip(), function)] = hook
+
+
+async def _after_submit(signed_xdr: str, result: dict[str, Any], tx_hash: str) -> dict[str, Any] | None:
+    """What a hook recorded for this landed transaction, or None. Never raises.
+
+    Runs only on SUCCESS and only for a plain envelope carrying exactly one
+    contract call (`escrow_v3.decode_invocation`). Logs the hash, never the
+    envelope, which carries the buyer's signature.
+    """
+    if result.get("status") != "SUCCESS" or not SUBMIT_HOOKS:
+        return None
+    invocation = escrow_v3.decode_invocation(signed_xdr)
+    if invocation is None:
+        return None
+    hook = SUBMIT_HOOKS.get((invocation.contract, invocation.function))
+    if hook is None:
+        return None
+    task = asyncio.ensure_future(hook(invocation, result))
+    _hooks_in_flight.add(task)
+    task.add_done_callback(_hooks_in_flight.discard)
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), SUBMIT_HOOK_BUDGET_SECONDS)
+    except TimeoutError:
+        logger.warning(
+            "submit hook %s still running past %.0fs · tx_hash=%s",
+            invocation.function,
+            SUBMIT_HOOK_BUDGET_SECONDS,
+            tx_hash,
+        )
+    except Exception:
+        logger.exception("submit hook %s failed · tx_hash=%s", invocation.function, tx_hash)
+    return None
+
+
 class SubmitReq(BaseModel):
     # A prepared invoke tx is a few KB of base64; 32 KiB is generous headroom
     # while keeping the endpoint from swallowing arbitrary payloads.
@@ -1133,6 +1197,11 @@ async def submit_signed(req: SubmitReq) -> dict:
     # (BLO-12 AC). Fire-and-forget: the response never waits on it.
     if result.get("status") == "SUCCESS":
         registry_sync.kick()
+    # An on-chain buyer action this backend tracks (a v3 dispute, a rating) is
+    # adopted here; `recorded` is additive and only present when one was.
+    recorded = await _after_submit(req.signed_xdr, result, tx_hash)
+    if recorded is not None:
+        result = {**result, "recorded": recorded}
     # Don't turn a FAILED tx into an HTTP error — the FE needs the hash + diagnostic.
     return result
 

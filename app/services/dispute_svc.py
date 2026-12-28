@@ -42,12 +42,14 @@ learn, and the service holds no credential it could lose.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import hashlib
 import logging
 import re
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -56,13 +58,14 @@ from ..config import settings
 from ..schemas import TraceLevel, TraceLine
 from ..state import state
 from ..trace_bus import bus
-from . import dispute_rating, rating_writer, refund_reconcile, refund_svc, reputation_svc
+from . import dispute_rating, escrow_v3, rating_writer, refund_reconcile, refund_svc, reputation_svc
 from . import external_binding as eb
 from .dispute_store import (
     DisputeRecord,
     DisputeStatus,
     DisputeStore,
     DuplicateDisputeError,
+    HoldRow,
     SettlementRecord,
     SettlementStep,
     get_dispute_store,
@@ -252,6 +255,8 @@ async def issue_dispute_challenge(job_id_hex: str, step_index: int) -> tuple[str
     settlement = await get_dispute_store().get_settlement(job_id_hex)
     if settlement is None:
         raise _refuse("unknown_job", 404, "no settled workflow with that job id", job_id_hex, step_index)
+    if is_v3_settlement(settlement):
+        raise _refuse_onchain(job_id_hex, step_index)
     _disputable_step(settlement, step_index)
     return eb.issue_dispute_challenge(job_id_hex, step_index)
 
@@ -527,6 +532,8 @@ async def open_dispute(
     settlement = await store.get_settlement(job_id_hex)
     if settlement is None:
         raise _refuse("unknown_job", 404, "no settled workflow with that job id", job_id_hex, step_index)
+    if is_v3_settlement(settlement):
+        raise _refuse_onchain(job_id_hex, step_index)
 
     _authenticate_payer(settlement, step_index, payer, nonce, signature_b64)
 
@@ -807,6 +814,10 @@ async def reject(dispute_id: str, *, note: str) -> DisputeRecord:
         )
 
     dispute = await _load_for_adjudication(dispute_id)
+    if await _is_v3_dispute(dispute):
+        # A v3 rejection is `resolve(0)` with the same note: the operator is
+        # paid on chain and the existing reject tooling keeps working.
+        return await resolve(dispute_id, refund_bps=0, note=cleaned)
     if dispute.status != "open":
         raise _refuse_credit(
             dispute,
@@ -1767,6 +1778,10 @@ async def uphold(dispute_id: str, *, on_rating: RatingObserver | None = None) ->
 
     store = get_dispute_store()
     dispute = await _load_for_adjudication(dispute_id)
+    if await _is_v3_dispute(dispute):
+        # v3 refunds come out of the hold, on chain, by the arbiter: never a
+        # platform credit (S2-30). The v2 path below is unchanged.
+        raise DisputeError("use_resolve", "this dispute is on escrow v3: resolve it with refund_bps", 409)
 
     settled = await _already_adjudicated(dispute, on_rating=on_rating)
     if settled is not None:
@@ -1886,3 +1901,372 @@ async def uphold(dispute_id: str, *, on_rating: RatingObserver | None = None) ->
         tx_hash=outcome.tx_hash,
         level=logging.ERROR,
     )
+
+
+# ── escrow v3 disputes (S2-30, ADR 0020) ──────────────────────────────
+# On escrow v3 the buyer opens a dispute ON CHAIN, from their own wallet
+# (`open_dispute`), and the arbiter answers it on chain (`resolve`): the refund
+# is paid out of the hold itself, never out of the platform's wallet. So none
+# of v2's platform-credit machinery applies — no refund switch, no claim, no
+# reconcile sweep — and the chain is the lock: a second `resolve` of a
+# resolved hold is BadState, so a retry is always safe.
+#
+# A v3 dispute's record still lives in `dispute_events`, with the statuses
+# open → resolving → refunded | rejected, and its on-chain facts (the hashes,
+# the bps, the amounts) on the step's `escrow_holds` row. Whether a dispute is
+# v3 is read from its settlement's auth id: width is the version.
+
+# How long before `release_after` a dispute is no longer offered (OD-E15): a
+# 5 s ledger close plus a wallet prompt easily exceed 30 s, and a transaction
+# landing at or after `release_after` fails WindowClosed.
+OPEN_DISPUTE_MARGIN_SECONDS = 60
+
+# Called after a v3 dispute is resolved on chain, with the dispute as recorded,
+# its hold and the bps the chain applied. Empty here; S2-33 registers the
+# ledger's `record_dispute` (only for a refund, OD-E10). A hook that raises is
+# logged and never fails the resolve: the money already moved.
+OnResolved = Callable[[DisputeRecord, HoldRow, int], Awaitable[None]]
+ON_RESOLVED: list[OnResolved] = []
+
+# The reason a dispute adopted from the chain carries when its words were never
+# stashed here (the buyer built the transaction elsewhere).
+REASON_NOT_RECEIVED = "(reason not received)"
+
+
+@dataclass(frozen=True)
+class OpenDisputeBuild:
+    """The buyer's unsigned `open_dispute`, and what it commits to."""
+
+    xdr: str
+    hold_id_hex: str
+    escrow_contract: str
+    reason_hash_hex: str
+    reason: str
+    release_after: int
+
+
+def is_v3_settlement(settlement: SettlementRecord | None) -> bool:
+    """Whether a settlement was made on escrow v3: its auth id is 32 bytes."""
+    return settlement is not None and escrow_v3.is_v3_auth(settlement.auth_id_hex)
+
+
+async def _is_v3_dispute(dispute: DisputeRecord) -> bool:
+    return is_v3_settlement(await get_dispute_store().get_settlement(dispute.job_id_hex))
+
+
+def _refuse_onchain(job_id_hex: str, step_index: int) -> DisputeError:
+    return _refuse(
+        "dispute_onchain",
+        409,
+        "this workflow settled on escrow v3: open the dispute from your wallet (POST /api/stellar/build/open-dispute)",
+        job_id_hex,
+        step_index,
+    )
+
+
+async def build_open_dispute(*, job_id_hex: str, step_index: int, payer: str, reason: str) -> OpenDisputeBuild:
+    """Build the buyer's `open_dispute` for one settled v3 step, or refuse with a `DisputeError`.
+
+    THE ORDER IS LOAD-BEARING, cheapest and least-disclosing first:
+      1. the reason (local text; the one refusal the buyer can fix);
+      2. the settlement (`unknown_job`, 404), and v3 only (`dispute_offchain`,
+         409: a v2 run is disputed by signed message);
+      3. the payer (`not_the_payer`, 403): a doomed transaction is not built;
+      4. one dispute per step (`duplicate_dispute`, 409 with the record);
+      5. the step's hold (`step_not_settled`, 409: no hold, nothing was paid);
+      6. the hold as the chain reads it now (`hold_not_held`, 409);
+      7. the window, `release_after` less the margin (`dispute_window_closed`).
+    The reason's words are stashed under (hold, sha256) before the XDR is
+    returned; the stash opens nothing — the dispute exists once the chain says
+    the hold is Disputed (`adopt_onchain_dispute`).
+    """
+    reason = _require_reason(reason, job_id_hex, step_index)
+    store = get_dispute_store()
+    settlement = await store.get_settlement(job_id_hex)
+    if settlement is None:
+        raise _refuse("unknown_job", 404, "no settled workflow with that job id", job_id_hex, step_index)
+    if not is_v3_settlement(settlement):
+        raise _refuse(
+            "dispute_offchain",
+            409,
+            "this workflow settled on escrow v2; dispute it with the signed-message dispute",
+            job_id_hex,
+            step_index,
+        )
+    if payer != settlement.payer:
+        raise _refuse("not_the_payer", 403, "only the buyer who paid can dispute this workflow", job_id_hex, step_index)
+    existing = await store.find_dispute(job_id_hex, step_index)
+    if existing is not None:
+        raise _duplicate(existing, job_id_hex, step_index)
+    row = await store.hold_for_step(job_id_hex, step_index)
+    if row is None:
+        raise _refuse("step_not_settled", 409, "this step holds no payment to dispute", job_id_hex, step_index)
+    hold = await asyncio.to_thread(escrow_v3.read_hold, row.escrow, bytes.fromhex(row.hold_id_hex))
+    if hold is None or hold.state != "held":
+        state = hold.state if hold is not None else "missing"
+        raise _refuse("hold_not_held", 409, f"this step's payment is {state}, not held", job_id_hex, step_index)
+    if hold.release_after - time.time() < OPEN_DISPUTE_MARGIN_SECONDS:
+        raise _refuse(
+            "dispute_window_closed",
+            409,
+            f"the dispute window closes {OPEN_DISPUTE_MARGIN_SECONDS} s before the payment releases",
+            job_id_hex,
+            step_index,
+        )
+    reason_hash = hashlib.sha256(reason.encode("utf-8")).digest()
+    await store.stash_reason(row.escrow, row.hold_id_hex, reason_hash.hex(), payer, reason, created_at=time.time())
+    xdr = await asyncio.to_thread(escrow_v3.build_open_dispute_xdr, row.escrow, payer, hold.hold_id, reason_hash)
+    return OpenDisputeBuild(
+        xdr=xdr,
+        hold_id_hex=row.hold_id_hex,
+        escrow_contract=row.escrow,
+        reason_hash_hex=reason_hash.hex(),
+        reason=reason,
+        release_after=hold.release_after,
+    )
+
+
+async def adopt_onchain_dispute(
+    hold: escrow_v3.Hold, *, open_tx: str | None = None, reason_hash_hex: str | None = None
+) -> DisputeRecord | None:
+    """Record a dispute the chain already holds: the hold must READ Disputed.
+
+    Called by the submit hook (with the transaction and its reason hash) and by
+    the sweeper when a hold it was about to release reads Disputed. None when
+    the hold is not one this backend settled, or does not read Disputed.
+    Idempotent: a step already disputed answers with its dispute.
+    """
+    if hold.state != "disputed":
+        return None
+    store = get_dispute_store()
+    row = await store.get_hold(hold.escrow, hold.hold_id.hex())
+    if row is None:
+        logger.warning("v3 dispute on a hold this backend did not settle: hold=%s", hold.hold_id.hex()[:16])
+        return None
+    await store.cas_hold_state(
+        row.escrow,
+        row.hold_id_hex,
+        expected=("held", "disputed"),
+        new="disputed",
+        dispute_tx=open_tx,
+        reason_hash_hex=reason_hash_hex,
+    )
+    existing = await store.find_dispute(row.job_id_hex, row.step_index)
+    if existing is not None:
+        return existing
+    reason = None
+    if reason_hash_hex is not None:
+        reason = await store.reason_for(row.escrow, row.hold_id_hex, reason_hash_hex)
+    charged = money.stroops_to_float(row.amount_stroops)
+    record = DisputeRecord(
+        id=new_dispute_id(),
+        job_id_hex=row.job_id_hex,
+        task_id=row.task_id,
+        step_index=row.step_index,
+        agent_id=row.agent_id,
+        payer=row.payer,
+        reason=reason or REASON_NOT_RECEIVED,
+        status="open",
+        # The whole hold is refundable: the arbiter's bps bound it on chain.
+        charged_usdc=charged,
+        creditable_usdc=charged,
+        opened_at=time.time(),
+    )
+    try:
+        stored = await store.open_dispute(record)
+    except DuplicateDisputeError as e:
+        return e.existing
+    logger.info("v3 dispute adopted: id=%s job=%s step=%s", stored.id, stored.job_id_hex, stored.step_index)
+    return stored
+
+
+async def adopt_submitted_dispute(
+    invocation: escrow_v3.Invocation, result: dict[str, object]
+) -> dict[str, object] | None:
+    """The submit hook for v3 `open_dispute` (R-13): adopt it once the hold reads Disputed."""
+    args = invocation.args
+    if len(args) != 3 or not all(isinstance(a, str) for a in args):
+        return None
+    payer, hold_hex, reason_hash_hex = args
+    if payer != invocation.source:
+        return None
+    hold = await asyncio.to_thread(escrow_v3.read_hold, invocation.contract, bytes.fromhex(hold_hex))
+    if hold is None:
+        return None
+    tx = result.get("hash")
+    dispute = await adopt_onchain_dispute(
+        hold, open_tx=tx if isinstance(tx, str) else None, reason_hash_hex=reason_hash_hex
+    )
+    if dispute is None:
+        return None
+    return {"kind": "dispute", "dispute_id": dispute.id}
+
+
+def _refund_bps_rule(refund_bps: int) -> None:
+    if isinstance(refund_bps, bool) or not isinstance(refund_bps, int) or not 0 <= refund_bps <= 10_000:
+        raise DisputeError("bad_refund_bps", "refund_bps is a whole number from 0 to 10000", 422)
+
+
+def _resolve_note(dispute_id: str, note: str) -> str:
+    """The arbiter's note, cleaned and required (OD-E6): its sha256 goes on chain."""
+    cleaned = clean_dispute_text(note)
+    if len(cleaned) > MAX_REASON_CHARS:
+        logger.warning("adjudication refused: dispute=%s reason=resolve_note_too_long", dispute_id)
+        raise DisputeError("resolve_note_too_long", f"a resolve note is at most {MAX_REASON_CHARS} characters", 422)
+    if not cleaned:
+        logger.warning("adjudication refused: dispute=%s reason=resolve_note_required", dispute_id)
+        raise DisputeError("resolve_note_required", "every resolve tells the buyer why, in a note", 422)
+    return cleaned
+
+
+async def _check_arbiter(contract: str) -> None:
+    """503 `arbiter_mismatch` when the escrow's arbiter is not this key: the resolve would fail Unauthorized."""
+    try:
+        roles = await asyncio.to_thread(escrow_v3.read_roles, contract)
+    except Exception as e:
+        raise DisputeError("escrow_unreadable", "the escrow's roles could not be read; try again", 503) from e
+    if roles.arbiter != escrow_v3.arbiter_keypair().public_key:
+        logger.error("v3 resolve refused: the escrow's arbiter is not ARBITER_SIGNING_KEY's account")
+        raise DisputeError("arbiter_mismatch", "this deployment's arbiter key is not the escrow's arbiter", 503)
+
+
+async def _finish_resolved(
+    dispute: DisputeRecord,
+    row: HoldRow,
+    hold: escrow_v3.Hold,
+    *,
+    refund_bps: int | None,
+    resolve_tx: str | None,
+    note: str | None,
+) -> DisputeRecord:
+    """Record a hold the chain reads Resolved: the hold row, the dispute's last status, then the hooks."""
+    store = get_dispute_store()
+    status: DisputeStatus = "refunded" if hold.refunded > 0 else "rejected"
+    bps = refund_bps if refund_bps is not None else (hold.refunded * 10_000) // hold.amount
+    await store.cas_hold_state(
+        row.escrow,
+        row.hold_id_hex,
+        expected=("held", "disputed", "resolved"),
+        new="resolved",
+        resolve_tx=resolve_tx,
+        refund_bps=bps,
+        refund_stroops=hold.refunded,
+        paid_stroops=hold.paid,
+    )
+    written = await store.append_status(
+        dispute.id,
+        status,
+        refund_tx=resolve_tx,
+        note=note,
+        resolved_at=time.time(),
+        credited_usdc=money.stroops_to_float(hold.refunded),
+    )
+    finished = _recorded(written, dispute.id, status)
+    resolved_row = await store.get_hold(row.escrow, row.hold_id_hex) or row
+    for hook in list(ON_RESOLVED):
+        try:
+            await hook(finished, resolved_row, bps)
+        except Exception:
+            logger.exception("on_resolved hook failed: dispute=%s", finished.id)
+    logger.info(
+        "v3 dispute resolved: id=%s status=%s bps=%s refund=%s paid=%s",
+        finished.id,
+        status,
+        bps,
+        hold.refunded,
+        hold.paid,
+    )
+    return finished
+
+
+async def resolve(dispute_id: str, *, refund_bps: int, note: str) -> DisputeRecord:
+    """Resolve an open v3 dispute on chain with the arbiter key: refund `refund_bps` of the hold.
+
+    The order: the arbiter configured (503) → the bps (422) and the note (422,
+    required) → the dispute (404) → v3 only (`use_uphold`, 409) → `open`
+    (`already_adjudicated`, 409 carrying the record) → its hold → the escrow's
+    arbiter is this key (503) → `open → resolving` (compare-and-set) →
+    `resolve(hold, bps, sha256(note))`. The outcome is READ from the hold,
+    never from a contract error number: Resolved records `refunded` (refund >
+    0) or `rejected`; still Disputed returns the dispute to `open`; an
+    unreadable hold leaves it `resolving` for the sweeper or a retry.
+    `DISPUTE_REFUNDS_ENABLED` and `MAX_REFUND_USDC` do not gate v3 (OD-E5): the
+    contract bounds the refund by the hold.
+    """
+    try:
+        escrow_v3.arbiter_keypair()
+    except escrow_v3.ArbiterNotConfigured as e:
+        raise DisputeError("arbiter_not_configured", "ARBITER_SIGNING_KEY is not set on this deployment", 503) from e
+    _refund_bps_rule(refund_bps)
+    cleaned = _resolve_note(dispute_id, note)
+    dispute = await _load_for_adjudication(dispute_id)
+    if not await _is_v3_dispute(dispute):
+        raise DisputeError("use_uphold", "this dispute is on escrow v2: uphold or reject it", 409)
+    store = get_dispute_store()
+    row = await store.hold_for_step(dispute.job_id_hex, dispute.step_index)
+    if row is None:
+        raise DisputeError("hold_unknown", "this dispute's hold is not recorded", 409)
+    if dispute.status == "resolving":
+        reconciled = await reconcile_resolving(dispute, row)
+        if reconciled.status != "open":
+            raise DisputeError("already_adjudicated", f"this dispute is {reconciled.status}", 409, existing=reconciled)
+        dispute = reconciled
+    if dispute.status != "open":
+        raise DisputeError("already_adjudicated", f"this dispute is {dispute.status}", 409, existing=dispute)
+    await _check_arbiter(row.escrow)
+    claimed = await store.append_status(dispute_id, "resolving", note=cleaned, expected_status="open")
+    if claimed is None:
+        current = await _load_for_adjudication(dispute_id)
+        raise DisputeError("already_adjudicated", f"this dispute is {current.status}", 409, existing=current)
+    reason_hash = hashlib.sha256(cleaned.encode("utf-8")).digest()
+    tx_hash: str | None = None
+    try:
+        outcome = await escrow_v3.resolve(row.escrow, bytes.fromhex(row.hold_id_hex), refund_bps, reason_hash)
+        tx_hash = outcome.get("hash") if outcome.get("status") == "SUCCESS" else None
+    except Exception as e:
+        logger.warning("v3 resolve did not confirm: dispute=%s (%s); reading the hold", dispute_id, type(e).__name__)
+    try:
+        hold = await asyncio.to_thread(escrow_v3.read_hold, row.escrow, bytes.fromhex(row.hold_id_hex))
+    except Exception as e:
+        raise DisputeError(
+            "resolve_unconfirmed", "the resolve was sent and its outcome is not known yet; it is re-read later", 504
+        ) from e
+    if hold is not None and hold.state == "resolved":
+        return await _finish_resolved(claimed, row, hold, refund_bps=refund_bps, resolve_tx=tx_hash, note=cleaned)
+    if hold is not None and hold.state == "disputed":
+        await store.append_status(dispute_id, "open", expected_status="resolving")
+        raise DisputeError("resolve_failed", "the resolve did not land; the dispute is open again", 502)
+    raise DisputeError("resolve_unconfirmed", "the hold does not read resolved yet; it is re-read later", 504)
+
+
+async def reconcile_resolving(dispute: DisputeRecord, row: HoldRow) -> DisputeRecord:
+    """A `resolving` dispute, settled from its hold: Resolved finishes it, Disputed reopens it."""
+    hold = await asyncio.to_thread(escrow_v3.read_hold, row.escrow, bytes.fromhex(row.hold_id_hex))
+    if hold is not None and hold.state == "resolved":
+        return await _finish_resolved(dispute, row, hold, refund_bps=None, resolve_tx=None, note=None)
+    if hold is not None and hold.state == "disputed":
+        reopened = await get_dispute_store().append_status(dispute.id, "open", expected_status="resolving")
+        return reopened or dispute
+    return dispute
+
+
+async def reconcile_resolved(hold: escrow_v3.Hold) -> DisputeRecord | None:
+    """Record a hold the chain reads Resolved that this backend has not finished (the sweeper's case)."""
+    if hold.state != "resolved":
+        return None
+    store = get_dispute_store()
+    row = await store.get_hold(hold.escrow, hold.hold_id.hex())
+    if row is None:
+        return None
+    dispute = await store.find_dispute(row.job_id_hex, row.step_index)
+    if dispute is None or dispute.status not in ("open", "resolving"):
+        await store.cas_hold_state(
+            row.escrow,
+            row.hold_id_hex,
+            expected=("held", "disputed"),
+            new="resolved",
+            refund_stroops=hold.refunded,
+            paid_stroops=hold.paid,
+        )
+        return dispute
+    return await _finish_resolved(dispute, row, hold, refund_bps=None, resolve_tx=None, note=None)
