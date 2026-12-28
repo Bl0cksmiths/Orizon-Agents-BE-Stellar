@@ -559,10 +559,27 @@ single ledger's was; `/api/stellar/reputation` reports merged `weight`,
 
 - **One cache key.** The merged state is the only thing stored under
   `repstate:{agent}` (15 s), so stale, superseded and degraded handling work
-  unchanged. The legacy side sits underneath, under `repstate:legacy:{agent}`,
-  for `REPUTATION_LEGACY_READ_TTL_SECONDS` (one hour, OD-E13). A legacy rating
-  drops that entry at once (`invalidate_rep`), so the hour never hides one; a
+  unchanged. The legacy side is kept underneath for
+  `REPUTATION_LEGACY_READ_TTL_SECONDS` (one hour, OD-E13), in its own
+  least-recently-read cache of `LEGACY_CACHE_MAX` (4096) agents, not in the
+  process cache: that one holds 512 entries and evicts the soonest to expire
+  first, so ~1,740 hour-long legacy entries there would push out the 15 s
+  merged ones. The process cache only shares one legacy read among concurrent
+  callers (`repstate:legacy:{agent}`) and keeps its short negative cache. A
+  legacy rating drops the agent's legacy entry at once (`invalidate_rep`), and
+  a read already in flight then stores nothing, so the hour never hides one; a
   v3 rating leaves it and re-reads only ledger v3.
+- **Cold-cache worst case (step 8, ruled out of the boot check).** Until the
+  legacy cache and the no-v3-evidence skip below have warmed, a merged read
+  costs **two RPC reads per agent** (legacy and v3, run together, so one
+  read's latency each). The boot-time waves × latency check still counts one
+  read per agent: counting two would refuse to boot the defaults once
+  `REPUTATION_LEDGER_V3` is set (32 × 2 / 16 = 4 waves × 0.75 s = 3.0 s >
+  2.5 s), and a boot refusal on a live deploy is worse than a slow first page.
+  So right after a deploy or a restart, the first full-registry read can
+  answer more agents from the stale-then-degraded path than usual. It settles
+  once each agent has been read once: legacy reads are then cache hits for an
+  hour, and the v3 read is skipped for agents with no v3 evidence.
 - **A failed legacy read (OD-E25).** An agent the legacy ledger holds nothing
   for reads as zero; an archived entry is not a failure (simulation reads
   archived state). An RPC error serves the last legacy value stored, at any
