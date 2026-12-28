@@ -268,13 +268,18 @@ def test_sequence_cache_skips_load_account_on_the_second_submit(monkeypatch, poo
 # ── what may and may not be in flight ───────────────────────────
 
 
-def test_duplicate_is_in_flight_with_outer_hash(monkeypatch, pool) -> None:
+def test_duplicate_is_already_submitted_with_outer_hash(monkeypatch, pool) -> None:
+    """DUPLICATE: these exact bytes are already pending (stage C's twin from a
+    second process), so the hash goes back to be polled and the sequence
+    number counts as used, as after PENDING."""
     rpc = _rpc(monkeypatch, FakeRpc([(SendTransactionStatus.DUPLICATE, None)]))
+    ch = pool.channels[0]
 
-    with pytest.raises(sc.InFlightError) as caught:
-        _send(pool.channels[0])
+    tx_hash, _ = _send(ch)
 
-    assert caught.value.tx_hash == rpc.sent[0].hash_hex()
+    [envelope] = rpc.sent
+    assert tx_hash == envelope.hash_hex()
+    assert ch.next_seq == LEDGER_SEQ + 2
 
 
 def test_send_exception_is_in_flight_with_outer_hash(monkeypatch, pool) -> None:
