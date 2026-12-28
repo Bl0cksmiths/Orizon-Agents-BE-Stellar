@@ -1268,6 +1268,10 @@ def test_no_sql_in_the_module_mutates_a_dispute_event() -> None:
         # against concurrent appends and changes none of it, and `updated_at`
         # is a column every transition writes.
         without_lock = upper.replace("FOR UPDATE", "")
+        # `escrow_holds` (S2-30) is the one table meant to change: a mirror of
+        # chain state the chain serializes, moved by compare-and-set. Its
+        # UPDATE is allowed against that table and nothing else.
+        without_lock = without_lock.replace("UPDATE ESCROW_HOLDS SET", "")
         assert "UPDATE " not in without_lock, name
         assert "UPDATE\n" not in without_lock, name
         assert "DO UPDATE" not in upper, name
