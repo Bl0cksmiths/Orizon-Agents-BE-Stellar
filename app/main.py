@@ -343,6 +343,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # The buyer's ledger v3 `rate` (S2-33): its landed rating goes on the hold.
     if settings.reputation_ledger_v3.strip():
         stellar.register_submit_hook(settings.reputation_ledger_v3, "rate", rating_v3.adopt_submitted_rating)
+        # A refunded v3 dispute marks the agent on ledger v3 (OD-E10).
+        if dispute_svc.amend_reputation_v3 not in dispute_svc.ON_RESOLVED:
+            dispute_svc.ON_RESOLVED.append(dispute_svc.amend_reputation_v3)
     # A passing admission probe (S2-10) is when an agent was last seen; its
     # listener queues that for the selection metrics and ignores failed probes.
     # Registered here, not at import, and idempotent across restarts.
