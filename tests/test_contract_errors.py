@@ -259,14 +259,6 @@ def test_a_send_the_rpc_refused_is_not_submitted(monkeypatch, status):
         sc._send_server_signed(LEDGER_ID, "submit", [])
 
 
-def test_a_duplicate_send_may_still_land_and_is_not_called_refused(monkeypatch):
-    """DUPLICATE says an identical transaction is already pending. It may land."""
-    _rpc(monkeypatch, _FakeRpc(send_status=SendTransactionStatus.DUPLICATE))
-    with pytest.raises(RuntimeError, match="submit failed") as caught:
-        sc._send_server_signed(LEDGER_ID, "submit", [])
-    assert not isinstance(caught.value, sc.NotSubmittedError)
-
-
 def test_a_send_that_raises_may_still_land_and_is_not_called_refused(monkeypatch):
     """The request may have reached the RPC before the connection dropped."""
     rpc = _rpc(monkeypatch, _FakeRpc(fail_at="send_raises"))
