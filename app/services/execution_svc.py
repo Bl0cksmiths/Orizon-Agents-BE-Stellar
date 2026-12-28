@@ -743,7 +743,7 @@ async def _settle_paid_run(
     that did not confirm is appended to `pending_seals`.
     """
 
-    def _money_moved(settle_tx: str, moved: int) -> None:
+    def _money_moved(settle_tx: str | None, moved: int) -> None:
         # Called the moment the settle (v2) or charge (v1) CONFIRMS, before
         # the seal's own poll: the receipt is final, with the hash of what
         # moved and how much, from that instant. The seal's hash is added
@@ -3649,7 +3649,7 @@ async def _settle_and_record(
     delivered_steps: frozenset[int],
     output_summaries: Mapping[int, str | None],
     authorized_max: int | None = None,
-    on_money_moved: Callable[[str, int], None] | None = None,
+    on_money_moved: Callable[[str | None, int], None] | None = None,
     on_seal_pending: Callable[[_PendingSeal], None] | None = None,
 ) -> tuple[str | None, str | None, bytes | None]:
     """Charge, record the settlement, seal, then record the seal — in that order.
@@ -4100,7 +4100,7 @@ async def _settle_and_record_v3(
     delivered_steps: frozenset[int],
     output_summaries: Mapping[int, str | None],
     authorized_max: int | None,
-    on_money_moved: Callable[[str, int], None] | None = None,
+    on_money_moved: Callable[[str | None, int], None] | None = None,
     on_seal_pending: Callable[[_PendingSeal], None] | None = None,
 ) -> tuple[str | None, str | None, bytes | None]:
     """`_settle_and_record`'s order on escrow v3: settle, record the settlement and its holds, seal.
