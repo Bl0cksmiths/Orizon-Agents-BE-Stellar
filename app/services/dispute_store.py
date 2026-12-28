@@ -779,6 +779,10 @@ FOR UPDATE
 # at all, which used to drop a stray claim silently — this table blocks rather
 # than forgets, and a row nobody can account for is exactly the row an operator
 # has to see.
+#
+# `resolved_at` is the verdict's time, stamped once: `open` (a reopen) and
+# `resolving` (a v3 resolve in flight) are not verdicts and never stamp it
+# (S2-30; `_NOT_VERDICTS` is the in-memory twin).
 _APPEND_STATUS_SQL = """
 WITH latest AS (
     SELECT *
@@ -807,7 +811,6 @@ INSERT INTO dispute_events (
 SELECT latest.dispute_id, latest.job_id_hex, latest.task_id, latest.step_index,
        latest.agent_id, latest.payer, latest.reason, $2,
        latest.charged_usdc, latest.creditable_usdc, latest.opened_at,
-       -- A verdict stamps the time once; `resolving` and a reopen are not verdicts (S2-30).
        CASE WHEN $2 IN ('open', 'resolving')
             THEN COALESCE($6::double precision, latest.resolved_at)
             ELSE COALESCE($6::double precision, latest.resolved_at, $7::double precision)
