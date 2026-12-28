@@ -693,6 +693,30 @@ def _rep_cache_key(agent_id: str) -> str:
     return f"repstate:{agent_id}"
 
 
+async def _read_state(ledger: str, agent_id: str) -> dict[str, Any]:
+    """One `rep_state` read of `agent_id` on `ledger`, checked. Raises on failure.
+
+    load_source=False: a view read needs no sequence number, so the
+    load_account hop is skipped and each read is ONE round trip, not two
+    (client.simulate_read). That halves the per-read latency the batch
+    deadline has to cover.
+    """
+    from ..stellar import client as sc
+
+    raw = await asyncio.get_running_loop().run_in_executor(
+        _read_pool(),
+        partial(sc.simulate_read, ledger, "rep_state", [sc.sym(agent_id)], load_source=False),
+    )
+    # Refused HERE, inside the cache's producer, so the cache records a
+    # failure — negatively cached for its short window and retried after it —
+    # rather than storing the bad payload as a success that every hit then
+    # reads as degraded for the full TTL. `simulate_read` returns None for an
+    # empty result set, which is the reachable case; an out-of-range state is
+    # refused the same way.
+    _checked_state(raw)
+    return raw
+
+
 async def _read_rep(agent_id: str) -> tuple[RepInfo, str | None]:
     """Core single-agent read: returns (info, failure).
 
@@ -708,29 +732,7 @@ async def _read_rep(agent_id: str) -> tuple[RepInfo, str | None]:
     from ..stellar import cache as rcache
     from ..stellar import client as sc
 
-    async def _read() -> dict[str, Any]:
-        # load_source=False: a view read needs no sequence number, so the
-        # load_account hop is skipped and each read is ONE round trip, not two
-        # (client.simulate_read). That halves the per-read latency the batch
-        # deadline has to cover.
-        raw = await asyncio.get_running_loop().run_in_executor(
-            _read_pool(),
-            partial(
-                sc.simulate_read,
-                sc.contract_ids().reputation_ledger,
-                "rep_state",
-                [sc.sym(agent_id)],
-                load_source=False,
-            ),
-        )
-        # Refused HERE, inside the producer, so the cache records a failure —
-        # negatively cached for its short window and retried after it — rather
-        # than storing the bad payload as a success that every hit then reads
-        # as degraded for the full TTL. `simulate_read` returns None for an
-        # empty result set, which is the reachable case; an out-of-range state
-        # is refused the same way.
-        _checked_state(raw)
-        return raw
+    _read = partial(_read_state, sc.contract_ids().reputation_ledger, agent_id)
 
     try:
         state = await rcache.get_or_set(_rep_cache_key(agent_id), settings.reputation_read_ttl_seconds, _read)
