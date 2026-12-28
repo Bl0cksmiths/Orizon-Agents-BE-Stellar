@@ -195,3 +195,15 @@ def test_a_duplicate_buyer_send_is_not_logged_as_a_failed_send(monkeypatch, capl
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
     [line] = [r for r in caplog.records if "] submit-signed " in r.getMessage()]
     assert "duplicate=True" in line.getMessage()
+
+
+@pytest.mark.parametrize("refused", [SendTransactionStatus.ERROR, SendTransactionStatus.TRY_AGAIN_LATER])
+def test_a_refused_buyer_send_is_still_not_submitted(monkeypatch, refused):
+    """The other side of the line: the RPC holds nothing, nothing is polled."""
+    rpc = _rpc(monkeypatch, refused)
+
+    with pytest.raises(sc.NotSubmittedError, match="submit failed"):
+        sc._send_signed_xdr(_buyer_signed_xdr())
+
+    assert len(rpc.sent) == 1
+    assert rpc.polled == []
