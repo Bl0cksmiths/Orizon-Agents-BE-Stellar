@@ -290,9 +290,10 @@ async def start() -> bool:
         return False
     _state.wake = asyncio.Event()
     activity.add_listener(_on_request)
-    # A boot follows a request or a deploy, so the one read is taken now.
-    await _boot()
+    # The one boot read is the loop's first step, not the lifespan's: a boot
+    # counts as activity, and the app answers requests while it reads.
     _task = asyncio.get_running_loop().create_task(_loop(), name="release-sweeper")
+    logger.info("release sweeper: on for %s", ", ".join(_watched_escrows()))
     return True
 
 
