@@ -355,13 +355,6 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # activity, never while the API is idle (OD-E20).
     wire_escrow_v3()
     await release_sweeper.start()
-    # The buyer's wallet-signed escrow v3 `open_dispute` (S2-31) comes back
-    # through /api/stellar/submit, and this entry adopts it as a dispute once
-    # the hold reads Disputed (R-13: no confirm route). One per configured v3
-    # instance; registered here, not at import, and idempotent across restarts.
-    for escrow in (settings.escrow_v3_contract, settings.escrow_v3_usdc_contract):
-        if escrow.strip():
-            stellar.register_submit_hook(escrow, "open_dispute", dispute_svc.adopt_submitted_dispute)
     # A passing admission probe (S2-10) is when an agent was last seen; its
     # listener queues that for the selection metrics and ignores failed probes.
     # Registered here, not at import, and idempotent across restarts.
