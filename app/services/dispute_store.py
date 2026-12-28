@@ -62,7 +62,13 @@ logger = logging.getLogger(__name__)
 # timed-out submission may still settle. Parking the dispute in `crediting`
 # for the duration is what stops a retry paying twice: the claim is the lock,
 # and it outlives the process that took it.
-DisputeStatus = Literal["open", "upheld", "crediting", "credited", "rejected"]
+#
+# Escrow v3 (S2-30) adds two: `resolving` while the arbiter's `resolve` is on
+# its way and its outcome unknown — reconciled by reading the hold, never by
+# guessing — and `refunded` once the chain paid any refund back to the buyer.
+# A v3 dispute goes open → resolving → refunded | rejected; `upheld`,
+# `crediting` and `credited` stay v2's platform-credit path.
+DisputeStatus = Literal["open", "upheld", "crediting", "credited", "rejected", "resolving", "refunded"]
 
 # How this store is named when its database cannot be reached: in the 503's
 # message, in the outage log line and as its key in `store_errors.store_health`.
@@ -97,7 +103,8 @@ SECONDS_PER_DAY = 86_400
 
 # The dispute states that still owe something, and so pin their settlement in
 # the in-memory store past its cap (see `InMemoryDisputeStore._is_pinned`).
-_UNFINISHED: frozenset[DisputeStatus] = frozenset({"open", "upheld", "crediting"})
+# `resolving` is one: a resolve whose outcome is not yet read from the chain.
+_UNFINISHED: frozenset[DisputeStatus] = frozenset({"open", "upheld", "crediting", "resolving"})
 
 
 # Pool sizing for the Postgres store, taken from binding_store for the reasons
