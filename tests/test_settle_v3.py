@@ -20,7 +20,7 @@ from stellar_sdk import scval
 from test_settle_v2 import PAYER, SEAL_TX, _add_task, _Chain, _install, _plan
 
 from app.config import settings
-from app.services import dispute_store, dispute_svc, escrow_v3, execution_svc, release_sweeper
+from app.services import activity, dispute_store, dispute_svc, escrow_v3, execution_svc, release_sweeper
 from app.services.dispute_store import HoldRow, InMemoryDisputeStore
 from app.state import state
 from app.stellar import channels
@@ -270,7 +270,7 @@ def test_raised_and_revoked_is_reclaimed_and_nothing_recorded(chain, store, monk
     escrow.settle_answer = sc.ContractError("prepare failed: HostError: Error(Contract, #11)", 11)
     escrow.auth = v3_auth(revoked=True)
     assert run((0.01,), frozenset({0})) == (None, None, None)
-    assert asyncio.run(store.holds_for_task(TASK)) == []
+    assert not asyncio.run(store.holds_for_task(TASK))
     assert escrow.released == []
     assert settlements()[-1] == "failed"
 
@@ -316,7 +316,9 @@ def test_channel_busy_retries_then_releases(chain, store, monkeypatch) -> None:
     assert TASK in name
     # Still busy: not done, try again later.
     assert asyncio.run(attempt()) is False
-    # Free again: the settle goes out with the same job id and is recorded.
+    # Free again: the settle goes out with the same job id and is recorded
+    # (the API is in use, so the sweeper's write buffer writes at once).
+    monkeypatch.setattr(activity, "idle", lambda: False)
     escrow.settle_answer = None
     assert asyncio.run(attempt()) is True
     assert len({job for _, _, job, _ in escrow.settles}) == 1
