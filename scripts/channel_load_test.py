@@ -66,7 +66,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
 import json
 import os
 import subprocess
@@ -86,6 +85,7 @@ from stellar_sdk import Asset, FeeBumpTransactionEnvelope, Keypair, Network, Tra
 from stellar_sdk import xdr as stellar_xdr  # noqa: E402
 
 from app.config import settings  # noqa: E402
+from app.services import escrow_v3  # noqa: E402
 from app.stellar import channels  # noqa: E402
 from app.stellar import client as sc  # noqa: E402
 
@@ -209,14 +209,10 @@ def default_sink(wallets: dict[str, str]) -> str:
 # ── escrow v3 encoders (stage B) ────────────────────────────────────────
 
 
-def v3_auth_id(payer: str, client_nonce: bytes) -> bytes:
-    """`auth_id` as escrow v3 derives it: sha256(ScVal::Address(payer) XDR || client_nonce)."""
-    return hashlib.sha256(scval.to_address(payer).to_xdr_bytes() + client_nonce).digest()
-
-
-def v3_hold_id(auth_id: bytes, index: int) -> bytes:
-    """`hold_id` as escrow v3 derives it: sha256(auth_id || index as u32 big-endian)."""
-    return hashlib.sha256(auth_id + index.to_bytes(4, "big")).digest()
+# The id derivations live in the backend's escrow v3 client (S2-30), one copy
+# for the settle path and this script; the names stay for the script's tests.
+v3_auth_id = escrow_v3.auth_id_for
+v3_hold_id = escrow_v3.hold_id_for
 
 
 def v3_authorize_args(payer: str, client_nonce: bytes, amount: int, expires_at: int) -> list[Any]:

@@ -76,8 +76,8 @@ clock: Callable[[], float] = time.time
 # Set by the app at boot (app/main.py): what to do with a hold the chain shows
 # disputed or resolved that this process has not recorded yet. Each writes the
 # database, so each is run as held work (see `write_when_active`).
-on_disputed: Callable[[escrow_v3.Hold], Awaitable[None]] | None = None
-on_resolved_seen: Callable[[escrow_v3.Hold], Awaitable[None]] | None = None
+on_disputed: Callable[[escrow_v3.Hold], Awaitable[object]] | None = None
+on_resolved_seen: Callable[[escrow_v3.Hold], Awaitable[object]] | None = None
 
 EntryKind = Literal["release", "settle_check", "retry"]
 
@@ -110,7 +110,7 @@ class _State:
     disputed: dict[tuple[str, str], float] = field(default_factory=dict)
     warned_48h: set[tuple[str, str]] = field(default_factory=set)
     # Database writes held while the API is idle, in the order they were made.
-    held_writes: list[tuple[str, Callable[[], Awaitable[None]]]] = field(default_factory=list)
+    held_writes: list[tuple[str, Callable[[], Awaitable[object]]]] = field(default_factory=list)
     write_failures: int = 0  # of the write at the head of `held_writes`
     boot_pending: bool = True
     last_release_tx: str | None = None
@@ -204,7 +204,7 @@ def retry_later(
     _push(clock() + after[0], _Entry("retry", name=name, run=attempt, give_up=give_up, delays=after))
 
 
-async def write_when_active(what: str, write: Callable[[], Awaitable[None]]) -> None:
+async def write_when_active(what: str, write: Callable[[], Awaitable[object]]) -> None:
     """Run a database write now, or hold it until the API is next used (OD-E20)."""
     _state.held_writes.append((what, write))
     if not activity.idle():

@@ -469,3 +469,16 @@ def test_submit_hook_twice_for_one_hash_is_a_no_op(monkeypatch: pytest.MonkeyPat
     assert row_after_first is not None and row_after_second is not None
     # Not even its timestamp moves: no second transition.
     assert row_after_second == row_after_first
+
+
+def test_the_sweeper_counts_a_dispute_until_it_is_resolved(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services import release_sweeper
+
+    release_sweeper._reset_for_tests()
+    seed()
+    chain = Chain(monkeypatch, chain_hold())
+    dispute = open_v3(chain)
+    assert (ESCROW, HOLD.hex()) in release_sweeper._state.disputed
+    asyncio.run(dispute_svc.resolve(dispute.id, refund_bps=0, note="matched the brief"))
+    assert (ESCROW, HOLD.hex()) not in release_sweeper._state.disputed
+    release_sweeper._reset_for_tests()

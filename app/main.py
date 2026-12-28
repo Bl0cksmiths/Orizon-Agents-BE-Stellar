@@ -288,6 +288,21 @@ async def _stop_boot_tasks() -> None:
         await asyncio.wait(tasks, timeout=5)
 
 
+def wire_escrow_v3() -> None:
+    """Connect escrow v3 disputes (S2-30): the submit relay and the sweeper adopt on-chain actions.
+
+    A buyer's `open_dispute` submitted through `/api/stellar/submit` on any
+    configured v3 escrow is recorded the moment it lands, and a hold the
+    sweeper finds disputed or resolved is recorded when it finds it.
+    Idempotent: a second call registers the same hooks again.
+    """
+    for contract in (settings.escrow_v3_contract, settings.escrow_v3_usdc_contract):
+        if contract.strip():
+            stellar.register_submit_hook(contract, "open_dispute", dispute_svc.adopt_submitted_dispute)
+    release_sweeper.on_disputed = dispute_svc.adopt_onchain_dispute
+    release_sweeper.on_resolved_seen = dispute_svc.reconcile_resolved
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # First thing in the boot sequence: whether this config admits new agents
@@ -338,6 +353,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # unless RELEASE_SWEEPER_ENABLED and ESCROW_V3_CONTRACT are set. Its timer
     # heap reads only the chain; Postgres is read once at boot and written on
     # activity, never while the API is idle (OD-E20).
+    wire_escrow_v3()
     await release_sweeper.start()
     # The buyer's wallet-signed escrow v3 `open_dispute` (S2-31) comes back
     # through /api/stellar/submit, and this entry adopts it as a dispute once
