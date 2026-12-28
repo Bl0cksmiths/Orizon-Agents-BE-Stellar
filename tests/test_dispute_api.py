@@ -301,7 +301,7 @@ def test_a_duplicate_answers_with_the_original_dispute_unchanged(client, monkeyp
 
 
 def test_the_duplicate_body_is_the_error_envelope_plus_the_dispute(client, monkeypatch):
-    # `_duplicate_envelope` assembles this body by hand because the shared
+    # `duplicate_envelope` assembles this body by hand because the shared
     # handler in app/main.py cannot carry a payload. Pin the two shapes
     # together here, or they drift the first time the envelope changes.
     opens_with(monkeypatch, dispute_error("unknown_job", 404))
