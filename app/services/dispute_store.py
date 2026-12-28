@@ -451,6 +451,25 @@ CREATE TABLE IF NOT EXISTS dispute_reasons (
 );
 """
 
+# Each hold's ratings on ReputationLedger v3 (S2-33), beside the hold they are
+# bound to. The ledger keys a rating on (escrow, hold_id, kind) (R-04), so one
+# row holds at most one automatic and one buyer rating and one recorded
+# dispute. These columns mirror what landed, for the receipt; the ledger is the
+# truth for scores. `rating_error` is the last automatic write's failure: a
+# LEDGER_V3_ERRORS name, or `rpc` for one that may still have landed, with its
+# hash in `auto_rating_tx`. `dispute_recorded_tx` is `replay` when the ledger
+# answered that the dispute was recorded by an earlier attempt. Additive and
+# idempotent, so it runs on every boot beside the table it alters.
+_ALTER_ESCROW_HOLDS_RATINGS_SQL = """
+ALTER TABLE escrow_holds ADD COLUMN IF NOT EXISTS auto_rating INTEGER CHECK (auto_rating BETWEEN 0 AND 100);
+ALTER TABLE escrow_holds ADD COLUMN IF NOT EXISTS auto_rating_tx TEXT;
+ALTER TABLE escrow_holds ADD COLUMN IF NOT EXISTS buyer_rating INTEGER CHECK (buyer_rating BETWEEN 0 AND 100);
+ALTER TABLE escrow_holds ADD COLUMN IF NOT EXISTS buyer_rating_tx TEXT;
+ALTER TABLE escrow_holds ADD COLUMN IF NOT EXISTS buyer_rated_at DOUBLE PRECISION;
+ALTER TABLE escrow_holds ADD COLUMN IF NOT EXISTS dispute_recorded_tx TEXT;
+ALTER TABLE escrow_holds ADD COLUMN IF NOT EXISTS rating_error TEXT;
+"""
+
 
 # The reconciliation queue, oldest claim first — every payout that started and
 # has not finished, which on this path means every buyer who may be waiting on
@@ -1325,6 +1344,63 @@ _SELECT_REASON_SQL = """
 SELECT reason FROM dispute_reasons WHERE escrow = $1 AND hold_id_hex = $2 AND reason_hash_hex = $3
 """
 
+RatingKind = Literal["auto", "buyer"]
+# The `dispute_recorded_tx` of a dispute the ledger reported as already
+# recorded (`Replay`) by an attempt whose hash this row never got.
+DISPUTE_RECORDED_EARLIER = "replay"
+
+
+@dataclass(frozen=True)
+class HoldRating:
+    """A hold's ratings on ReputationLedger v3, as `escrow_holds` mirrors them (S2-33)."""
+
+    escrow: str
+    hold_id_hex: str
+    auto_rating: int | None = None
+    auto_rating_tx: str | None = None
+    buyer_rating: int | None = None
+    buyer_rating_tx: str | None = None
+    buyer_rated_at: float | None = None
+    dispute_recorded_tx: str | None = None
+    rating_error: str | None = None
+
+
+_RATING_COLUMNS = (
+    "escrow",
+    "hold_id_hex",
+    "auto_rating",
+    "auto_rating_tx",
+    "buyer_rating",
+    "buyer_rating_tx",
+    "buyer_rated_at",
+    "dispute_recorded_tx",
+    "rating_error",
+)
+_SELECT_HOLD_RATINGS_SQL = (
+    "SELECT "
+    + ", ".join(_RATING_COLUMNS)
+    + " FROM escrow_holds WHERE (escrow, hold_id_hex) IN (SELECT * FROM unnest($1::text[], $2::text[]))"
+)
+# A landed automatic rating clears the failure an earlier attempt left.
+_SET_AUTO_RATING_SQL = (
+    "UPDATE escrow_holds SET auto_rating = $3, auto_rating_tx = $4, rating_error = NULL"
+    " WHERE escrow = $1 AND hold_id_hex = $2"
+)
+_SET_BUYER_RATING_SQL = (
+    "UPDATE escrow_holds SET buyer_rating = $3, buyer_rating_tx = $4, buyer_rated_at = $5"
+    " WHERE escrow = $1 AND hold_id_hex = $2"
+)
+_SET_RATING_ERROR_SQL = (
+    "UPDATE escrow_holds SET rating_error = $3, auto_rating_tx = COALESCE($4, auto_rating_tx)"
+    " WHERE escrow = $1 AND hold_id_hex = $2 AND auto_rating IS NULL"
+)
+_SET_DISPUTE_RECORDED_SQL = "UPDATE escrow_holds SET dispute_recorded_tx = $3 WHERE escrow = $1 AND hold_id_hex = $2"
+
+
+def _check_rating(rating: int) -> None:
+    if isinstance(rating, bool) or not isinstance(rating, int) or not 0 <= rating <= 100:
+        raise ValueError("a rating is a whole number from 0 to 100")
+
 
 def new_dispute_id() -> str:
     """A dispute id: 128 random bits, so `GET /api/disputes/{id}` needs no account.
@@ -1445,6 +1521,24 @@ class DisputeStore(Protocol):
 
     async def reason_for(self, escrow: str, hold_id_hex: str, reason_hash_hex: str) -> str | None: ...
 
+    async def hold_ratings(self, holds: Sequence[tuple[str, str]]) -> dict[tuple[str, str], HoldRating]:
+        """The ledger v3 ratings of each known (escrow, hold_id_hex); an unknown hold is absent (S2-33)."""
+        ...
+
+    async def set_hold_rating(
+        self, escrow: str, hold_id_hex: str, *, kind: RatingKind, rating: int, tx: str, at: float | None = None
+    ) -> None:
+        """Record a landed rating of `kind` on a known hold; an unknown hold is a no-op."""
+        ...
+
+    async def set_rating_error(self, escrow: str, hold_id_hex: str, error: str, *, tx: str | None = None) -> None:
+        """Record why a hold's automatic rating did not land, unless one already has."""
+        ...
+
+    async def set_dispute_recorded(self, escrow: str, hold_id_hex: str, tx: str) -> None:
+        """Record that the hold's refunded dispute is on ledger v3."""
+        ...
+
     async def close(self) -> None: ...
 
 
@@ -1505,6 +1599,9 @@ class InMemoryDisputeStore:
         # an open one is chain money still moving and is kept.
         self._holds: dict[tuple[str, str], HoldRow] = {}
         self._reasons: dict[tuple[str, str, str], str] = {}
+        # Their ledger v3 ratings (S2-33): only ever for a hold still mirrored,
+        # and pruned with it, so the map is bounded by `_holds`.
+        self._hold_ratings: dict[tuple[str, str], HoldRating] = {}
 
     def _drop_job(self, job_id_hex: str, what: str) -> None:
         """Forget a job's disputes — and the refund claims over them — at once.
@@ -1859,6 +1956,33 @@ class InMemoryDisputeStore:
     async def reason_for(self, escrow: str, hold_id_hex: str, reason_hash_hex: str) -> str | None:
         return self._reasons.get((escrow, hold_id_hex, reason_hash_hex))
 
+    async def hold_ratings(self, holds: Sequence[tuple[str, str]]) -> dict[tuple[str, str], HoldRating]:
+        return {key: self._hold_ratings.get(key, HoldRating(*key)) for key in holds if key in self._holds}
+
+    def _rate(self, escrow: str, hold_id_hex: str, **fields: Any) -> None:
+        key = (escrow, hold_id_hex)
+        for gone in [k for k in self._hold_ratings if k not in self._holds]:
+            del self._hold_ratings[gone]
+        if key in self._holds:
+            self._hold_ratings[key] = replace(self._hold_ratings.get(key, HoldRating(*key)), **fields)
+
+    async def set_hold_rating(
+        self, escrow: str, hold_id_hex: str, *, kind: RatingKind, rating: int, tx: str, at: float | None = None
+    ) -> None:
+        _check_rating(rating)
+        if kind == "auto":
+            self._rate(escrow, hold_id_hex, auto_rating=rating, auto_rating_tx=tx, rating_error=None)
+        else:
+            self._rate(escrow, hold_id_hex, buyer_rating=rating, buyer_rating_tx=tx, buyer_rated_at=at or time.time())
+
+    async def set_rating_error(self, escrow: str, hold_id_hex: str, error: str, *, tx: str | None = None) -> None:
+        current = self._hold_ratings.get((escrow, hold_id_hex), HoldRating(escrow, hold_id_hex))
+        if current.auto_rating is None:
+            self._rate(escrow, hold_id_hex, rating_error=error, auto_rating_tx=tx or current.auto_rating_tx)
+
+    async def set_dispute_recorded(self, escrow: str, hold_id_hex: str, tx: str) -> None:
+        self._rate(escrow, hold_id_hex, dispute_recorded_tx=tx)
+
     async def close(self) -> None:
         """Nothing to release — kept so the seam is one shape, not two."""
         return None
@@ -2032,6 +2156,7 @@ class PostgresDisputeStore:
                     _CREATE_REFUND_CLAIMS_SQL,
                     _CREATE_ESCROW_HOLDS_SQL,
                     _CREATE_DISPUTE_REASONS_SQL,
+                    _ALTER_ESCROW_HOLDS_RATINGS_SQL,
                     timeout=_POOL_COMMAND_TIMEOUT,
                     acquire_timeout=_POOL_ACQUIRE_TIMEOUT,
                 )
@@ -2451,6 +2576,48 @@ class PostgresDisputeStore:
             _SELECT_REASON_SQL, escrow, hold_id_hex, reason_hash_hex, timeout=_POOL_COMMAND_TIMEOUT
         )
         return None if row is None else str(row["reason"])
+
+    @outage_boundary(STORE_NAME)
+    async def hold_ratings(self, holds: Sequence[tuple[str, str]]) -> dict[tuple[str, str], HoldRating]:
+        if not holds:
+            return {}
+        pool = await self._ready_pool()
+        rows = await pool.fetch(
+            _SELECT_HOLD_RATINGS_SQL,
+            [escrow for escrow, _ in holds],
+            [hold for _, hold in holds],
+            timeout=_POOL_COMMAND_TIMEOUT,
+        )
+        return {(row["escrow"], row["hold_id_hex"]): HoldRating(**{c: row[c] for c in _RATING_COLUMNS}) for row in rows}
+
+    @outage_boundary(STORE_NAME)
+    async def set_hold_rating(
+        self, escrow: str, hold_id_hex: str, *, kind: RatingKind, rating: int, tx: str, at: float | None = None
+    ) -> None:
+        _check_rating(rating)
+        pool = await self._ready_pool()
+        if kind == "auto":
+            await pool.execute(_SET_AUTO_RATING_SQL, escrow, hold_id_hex, rating, tx, timeout=_POOL_COMMAND_TIMEOUT)
+        else:
+            await pool.execute(
+                _SET_BUYER_RATING_SQL,
+                escrow,
+                hold_id_hex,
+                rating,
+                tx,
+                at or time.time(),
+                timeout=_POOL_COMMAND_TIMEOUT,
+            )
+
+    @outage_boundary(STORE_NAME)
+    async def set_rating_error(self, escrow: str, hold_id_hex: str, error: str, *, tx: str | None = None) -> None:
+        pool = await self._ready_pool()
+        await pool.execute(_SET_RATING_ERROR_SQL, escrow, hold_id_hex, error, tx, timeout=_POOL_COMMAND_TIMEOUT)
+
+    @outage_boundary(STORE_NAME)
+    async def set_dispute_recorded(self, escrow: str, hold_id_hex: str, tx: str) -> None:
+        pool = await self._ready_pool()
+        await pool.execute(_SET_DISPUTE_RECORDED_SQL, escrow, hold_id_hex, tx, timeout=_POOL_COMMAND_TIMEOUT)
 
     async def close(self) -> None:
         # Under the SAME lock that creates the pool, because the two race. A
