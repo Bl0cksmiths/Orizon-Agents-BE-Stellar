@@ -604,7 +604,10 @@ single ledger's was; `/api/stellar/reputation` reports merged `weight`,
 merged lower bound (`RepInfo.lower_bound_bps`), and so does the routing floor.
 Its dispute term does not: it comes from `agent_metrics` (upheld disputes
 over settled jobs), so a `record_dispute` on ledger v3 moves `disputed` and
-`dispute_rate_bps` on the reputation page but not selection's dispute bound.
+`dispute_rate_bps` on the reputation page, while selection's dispute bound
+moves with the escrow's refunding `resolved` for the same hold. `agent_metrics`
+counts ledger v3's `disputed` as an upheld dispute only when that `resolved`
+was never read, so one dispute is counted once (OD-E18).
 Failed v3 steps have no receipt and so no ledger rating (OD-E9): on v3 runs a
 failure moves only selection's reliability term and, for outside agents,
 demotion — not the reputation score or the floor.
