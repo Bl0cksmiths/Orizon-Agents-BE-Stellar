@@ -360,7 +360,8 @@ the network. The rating is reported as `FAILED` with the cause in `reason=` on
 the ERROR line, and nothing is recorded or in flight. Re-running is safe but
 will be refused the same way until that cause is fixed. `TIMEOUT` ("it may
 still land") is reserved for failures after the send: a connection dropped
-mid-send, a `DUPLICATE`, or a poll that ran out.
+mid-send, or a poll that ran out. A send answered `DUPLICATE` (the same signed
+bytes already pending) is polled by its hash like any other send.
 
 Every dispute-rating log line reads `dispute rating <event>: outcome=<SUCCESS|REPLAY|TIMEOUT|FAILED|->
 dispute=… job=… derived=… agent=… payer=… credited_usdc=… refund_tx=… tx=…
