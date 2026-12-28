@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 from ..config import settings
 from ..stellar import client as sc
 from . import rating_writer, reputation_svc
-from .dispute_store import get_dispute_store
+from .dispute_store import HoldRating, HoldRow, get_dispute_store
 
 if TYPE_CHECKING:
     from .escrow_v3 import Invocation
@@ -189,17 +189,34 @@ async def build_rate(*, payer: str, escrow: str, hold_id_hex: str, rating: int) 
         raise RatingRefusal("unknown_hold", "no escrow v3 hold with that id on that escrow", 404)
     if payer != hold.payer:
         raise RatingRefusal("not_the_payer", "only the wallet that paid for this step can rate it", 403)
-    if payer == hold.owner:
-        raise RatingRefusal("own_agent", "an agent's owner cannot rate their own agent", 409)
-    if hold.state == "disputed":
-        raise RatingRefusal("rating_after_resolution", "rate this step once its dispute is resolved", 409)
-    if hold.paid_stroops == 0:
-        raise RatingRefusal("nothing_to_rate", "this step was fully refunded, so there is nothing to rate", 409)
-    rated = (await store.hold_ratings([(escrow, hold_id_hex)])).get((escrow, hold_id_hex))
-    if rated is not None and rated.buyer_rating_tx is not None:
-        raise RatingRefusal("already_rated", "you have already rated this step", 409)
+    refused = _hold_refusal(hold, (await store.hold_ratings([(escrow, hold_id_hex)])).get((escrow, hold_id_hex)))
+    if refused is not None:
+        raise refused
     xdr = await asyncio.to_thread(build_rate_xdr, payer, escrow, hold_id_hex, rating)
     return RateBuild(xdr=xdr, ledger_contract=ledger, escrow_contract=escrow, hold_id_hex=hold_id_hex, rating=rating)
+
+
+def _hold_refusal(hold: HoldRow, rated: HoldRating | None) -> RatingRefusal | None:
+    """Why the hold's payer may not rate it now, or None: the rules the receipt and the build share."""
+    if hold.payer == hold.owner:
+        return RatingRefusal("own_agent", "an agent's owner cannot rate their own agent", 409)
+    if hold.state == "disputed":
+        return RatingRefusal("rating_after_resolution", "rate this step once its dispute is resolved", 409)
+    if hold.paid_stroops == 0:
+        return RatingRefusal("nothing_to_rate", "this step was fully refunded, so there is nothing to rate", 409)
+    if rated is not None and rated.buyer_rating_tx is not None:
+        return RatingRefusal("already_rated", "you have already rated this step", 409)
+    return None
+
+
+def rateable(hold: HoldRow, rated: HoldRating | None) -> bool:
+    """Whether the receipt offers the hold's payer a rating: what `build_rate` would build.
+
+    Buyer ratings on, ledger v3 set, and none of `_hold_refusal`'s reasons.
+    Who is asking is the frontend's viewer rule (the payer only).
+    """
+    enabled = settings.buyer_rating_enabled and settings.reputation_enabled and bool(rating_writer.ledger_id("v3"))
+    return enabled and _hold_refusal(hold, rated) is None
 
 
 async def adopt_submitted_rating(invocation: Invocation, result: dict[str, object]) -> dict[str, object] | None:
