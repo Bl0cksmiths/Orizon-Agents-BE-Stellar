@@ -1954,6 +1954,12 @@ async def _is_v3_dispute(dispute: DisputeRecord) -> bool:
     return is_v3_settlement(await get_dispute_store().get_settlement(dispute.job_id_hex))
 
 
+async def is_v3_dispute_id(dispute_id: str) -> bool:
+    """Whether a dispute id names a v3 dispute; False for an unknown id (the v2 gate then answers)."""
+    dispute = await get_dispute_store().get_dispute(dispute_id)
+    return dispute is not None and await _is_v3_dispute(dispute)
+
+
 def _refuse_onchain(job_id_hex: str, step_index: int) -> DisputeError:
     return _refuse(
         "dispute_onchain",
