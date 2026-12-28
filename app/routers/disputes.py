@@ -592,6 +592,17 @@ def _payee_role(payee: str | None) -> PayeeRole | None:
     return "platform_treasury" if payee == treasury else "operator"
 
 
+def _run_escrow(holds: Sequence[HoldRow]) -> str | None:
+    """The one escrow a run's holds sit on, or None when it holds nothing.
+
+    A run authorizes once, on one escrow, so its holds cannot disagree; if a
+    corrupted mirror ever says they do, naming either would point the buyer's
+    wallet at a contract that does not hold their step, so the answer is None.
+    """
+    escrows = {h.escrow for h in holds}
+    return escrows.pop() if len(escrows) == 1 else None
+
+
 def _amount(stroops: int | None) -> Amount | None:
     return None if stroops is None else Amount.of(stroops)
 
@@ -716,6 +727,7 @@ class SettlementView(BaseModel):
             policy=CreditPolicy.in_force(fraction),
             totals=SettlementTotals.of(record, steps),
             escrow_version=3 if dispute_svc.is_v3_settlement(record) else None,
+            escrow_contract=_run_escrow(holds),
         )
 
 
