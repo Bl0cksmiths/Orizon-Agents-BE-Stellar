@@ -84,6 +84,15 @@ def _rpc(
     return rpc
 
 
+def test_every_send_answer_is_either_accepted_or_a_refusal():
+    """A send not accepted is treated as refused, and `NotSubmittedError` is
+    the promise that nothing can land. That holds while the SDK knows these
+    four answers only; a new one must be sorted before it can be trusted."""
+    refusals = {SendTransactionStatus.ERROR, SendTransactionStatus.TRY_AGAIN_LATER}
+    assert set(SendTransactionStatus) == set(sc._SEND_ACCEPTED) | refusals
+    assert not set(sc._SEND_ACCEPTED) & refusals
+
+
 # ── backend-signed, from the platform account ───────────────────
 
 
