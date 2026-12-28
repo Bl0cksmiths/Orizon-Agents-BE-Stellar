@@ -2184,11 +2184,7 @@ async def _finish_resolved(
     )
     finished = _recorded(written, dispute.id, status)
     resolved_row = await store.get_hold(row.escrow, row.hold_id_hex) or row
-    for hook in list(ON_RESOLVED):
-        try:
-            await hook(finished, resolved_row, bps)
-        except Exception:
-            logger.exception("on_resolved hook failed: dispute=%s", finished.id)
+    await _run_on_resolved(finished, resolved_row, bps)
     logger.info(
         "v3 dispute resolved: id=%s status=%s bps=%s refund=%s paid=%s",
         finished.id,
@@ -2198,6 +2194,15 @@ async def _finish_resolved(
         hold.paid,
     )
     return finished
+
+
+async def _run_on_resolved(dispute: DisputeRecord, row: HoldRow, refund_bps: int) -> None:
+    """Run each `ON_RESOLVED` hook; one that raises is logged and the rest still run."""
+    for hook in list(ON_RESOLVED):
+        try:
+            await hook(dispute, row, refund_bps)
+        except Exception:
+            logger.exception("on_resolved hook failed: dispute=%s", dispute.id)
 
 
 async def resolve(dispute_id: str, *, refund_bps: int, note: str) -> DisputeRecord:
@@ -2233,6 +2238,11 @@ async def resolve(dispute_id: str, *, refund_bps: int, note: str) -> DisputeReco
             raise DisputeError("already_adjudicated", f"this dispute is {reconciled.status}", 409, existing=reconciled)
         dispute = reconciled
     if dispute.status != "open":
+        if dispute.status == "refunded":
+            # A repeat resolve answers with the record and retries whatever
+            # the first one's hooks did not finish (the S2-33 amendment); each
+            # hook keeps its own state, so a finished one does nothing.
+            await _run_on_resolved(dispute, row, row.refund_bps or 0)
         raise DisputeError("already_adjudicated", f"this dispute is {dispute.status}", 409, existing=dispute)
     await _check_arbiter(row.escrow)
     claimed = await store.append_status(dispute_id, "resolving", note=cleaned, expected_status="open")
