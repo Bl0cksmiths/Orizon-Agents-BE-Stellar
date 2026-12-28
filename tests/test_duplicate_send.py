@@ -1,0 +1,139 @@
+"""A send the RPC answers `DUPLICATE` is already submitted (S2-22, Week 2 stage C).
+
+`DUPLICATE` says these exact bytes are already pending: an earlier send of the
+same envelope reached the RPC first. In stage C two processes built identical
+transactions on one channel and sequence; one landed, and the other's send was
+answered `DUPLICATE`, which surfaced as an error although its transaction
+succeeded. Same bytes, same hash: the outcome is that hash's, so a duplicate is
+polled exactly as a `PENDING` send is, and nothing is rebuilt, re-signed or
+re-fee'd. A fake Soroban RPC stands in for the network.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+import pytest
+from stellar_sdk import Account, Keypair, StrKey
+from stellar_sdk.soroban_rpc import GetTransactionStatus, SendTransactionStatus
+
+from app.stellar import client as sc
+
+SIGNER = Keypair.from_raw_ed25519_seed(b"\x05" * 32)
+CONTRACT = StrKey.encode_contract(b"\x07" * 32)
+ACCEPTED = [SendTransactionStatus.PENDING, SendTransactionStatus.DUPLICATE]
+
+
+class _Sent:
+    def __init__(self, status: SendTransactionStatus, tx_hash: str) -> None:
+        self.status = status
+        self.hash = tx_hash
+        self.error_result_xdr = None
+
+
+class _Final:
+    """What `getTransaction` answers once the transaction is in a ledger."""
+
+    def __init__(self, status: GetTransactionStatus) -> None:
+        self.status = status
+        self.ledger = 7
+        self.result_meta_xdr = None
+        self.result_xdr = None
+        self.diagnostic_events_xdr = None
+
+
+class _Rpc:
+    """Answers every send with `send_status` and every poll with `outcome`,
+    recording each call so a test can see nothing ran twice."""
+
+    def __init__(self, send_status: SendTransactionStatus, outcome: GetTransactionStatus) -> None:
+        self.send_status = send_status
+        self.outcome = outcome
+        self.loads = 0
+        self.prepared = 0
+        self.sent: list[Any] = []
+        self.polled: list[str] = []
+
+    def load_account(self, account_id: str) -> Account:
+        self.loads += 1
+        return Account(account_id, 1)
+
+    def prepare_transaction(self, tx: Any) -> Any:
+        self.prepared += 1
+        return tx
+
+    def send_transaction(self, envelope: Any) -> _Sent:
+        self.sent.append(envelope)
+        return _Sent(self.send_status, envelope.hash_hex())
+
+    def get_transaction(self, tx_hash: str) -> _Final:
+        self.polled.append(tx_hash)
+        return _Final(self.outcome)
+
+
+def _rpc(
+    monkeypatch: pytest.MonkeyPatch,
+    send_status: SendTransactionStatus = SendTransactionStatus.DUPLICATE,
+    outcome: GetTransactionStatus = GetTransactionStatus.SUCCESS,
+) -> _Rpc:
+    rpc = _Rpc(send_status, outcome)
+    monkeypatch.setattr(sc, "_signer_keypair", lambda: SIGNER)
+    monkeypatch.setattr(sc, "_server", lambda *, submit=False: rpc)
+    return rpc
+
+
+# ── backend-signed, from the platform account ───────────────────
+
+
+def test_a_duplicate_send_returns_the_hash_it_signed(monkeypatch):
+    rpc = _rpc(monkeypatch)
+
+    tx_hash = sc._send_server_signed(CONTRACT, "submit", [])
+
+    [envelope] = rpc.sent
+    assert tx_hash == envelope.hash_hex()
+    # Built, prepared and signed once: no rebuild, no second signature, no new fee.
+    assert (rpc.loads, rpc.prepared) == (1, 1)
+    assert len(envelope.signatures) == 1
+
+
+@pytest.mark.parametrize("send_status", ACCEPTED)
+@pytest.mark.parametrize("outcome", [GetTransactionStatus.SUCCESS, GetTransactionStatus.FAILED])
+def test_an_accepted_send_is_polled_to_its_outcome_on_the_loop(monkeypatch, send_status, outcome):
+    """A duplicate whose hash reports SUCCESS is a success; one that reports
+    FAILED is the same FAILED result a PENDING send gets."""
+    rpc = _rpc(monkeypatch, send_status, outcome)
+
+    result = asyncio.run(sc.invoke_with_server_key_async(CONTRACT, "submit", []))
+
+    [envelope] = rpc.sent
+    tx_hash = envelope.hash_hex()
+    assert result == {"hash": tx_hash, "status": outcome.value, "ledger": 7, "result": None}
+    assert rpc.polled == [tx_hash]
+
+
+@pytest.mark.parametrize("send_status", ACCEPTED)
+@pytest.mark.parametrize("outcome", [GetTransactionStatus.SUCCESS, GetTransactionStatus.FAILED])
+def test_an_accepted_send_is_polled_to_its_outcome_by_the_script_path(monkeypatch, send_status, outcome):
+    rpc = _rpc(monkeypatch, send_status, outcome)
+
+    result = sc.invoke_with_server_key(CONTRACT, "submit", [])
+
+    [envelope] = rpc.sent
+    tx_hash = envelope.hash_hex()
+    assert result == {"hash": tx_hash, "status": outcome.value, "ledger": 7, "result": None}
+    assert rpc.polled == [tx_hash]
+
+
+def test_a_duplicate_send_is_logged_as_one_not_as_a_failure(monkeypatch, caplog):
+    rpc = _rpc(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger=sc.logger.name):
+        sc._send_server_signed(CONTRACT, "submit", [])
+
+    [line] = [r for r in caplog.records if "] submit " in r.getMessage()]
+    assert line.levelno == logging.INFO
+    assert "duplicate=True" in line.getMessage()
+    assert f"tx={rpc.sent[0].hash_hex()}" in line.getMessage()
