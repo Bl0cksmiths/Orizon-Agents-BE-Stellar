@@ -206,6 +206,9 @@ def test_settle_writes_one_hold_per_step_and_records_them(chain, store, monkeypa
     assert (contract, auth_id, sent_job) == (CONTRACT, AUTH, job_id)
     assert [(p.agent_id, p.amount) for p in payouts] == [("agt_0", 100_000), ("agt_1", 200_000)]
     assert moved == [(SETTLE_TX, 300_000)]
+    # Held for the dispute window, not paid yet.
+    [held] = [line.msg for line in state.traces[TASK] if line.settlement == "settled"]
+    assert held.startswith(f"x402 settle → {execution_svc._amount(300_000)} held for 2 steps until the window closes")
 
     record = asyncio.run(store.get_settlement(job_id.hex()))
     assert record is not None and record.auth_id_hex == AUTH_HEX
@@ -346,3 +349,4 @@ def test_nothing_delivered_on_v3_releases_custody(chain, store, monkeypatch) -> 
     assert job_id == execution_svc.unsettled_job_id(TASK)
     assert escrow.released == ["nothing_delivered"] and escrow.settles == []
     assert run_state.settle_attempted
+    assert settlements() == ["released"]
