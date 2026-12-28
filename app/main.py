@@ -894,6 +894,20 @@ class RatingsReadiness(BaseModel):
     scorer: str | None  # the ledger's stored Scorer as last read; null unless a read found one
 
 
+class RatingsV3Readiness(BaseModel):
+    """`ratings` for the receipt-bound ReputationLedger v3 (S2-33).
+
+    The same verdict from the same kind of cached read, for the ledger v3
+    runs and refunded disputes write to. `disabled` with `ledger` null while
+    REPUTATION_LEDGER_V3 is unset. `ledger` is public chain data, named so a
+    verdict can be checked against the address book.
+    """
+
+    writer: rating_writer.WriterStatus  # disabled | no_signer | scorer | not_scorer | unchecked
+    signer: str | None  # G… ratings are signed with; null unless the chain decides
+    ledger: str | None  # REPUTATION_LEDGER_V3 as this process has it; null while unset
+
+
 class RefundReconcileReadiness(BaseModel):
     """The refund reconcile sweep (services/refund_reconcile.py) and its last pass.
 
@@ -1202,6 +1216,7 @@ class ReadinessResponse(BaseModel):
     pdax: str  # "configured" | "unconfigured" — informational
     cold_start: ColdStartReadiness  # informational, never gates readiness
     ratings: RatingsReadiness  # informational, never gates readiness
+    ratings_v3: RatingsV3Readiness  # informational, never gates readiness
     disputes: DisputesReadiness  # informational, never gates readiness
     escrow: EscrowReadiness  # informational, never gates readiness
     registry: RegistryReadiness  # informational, never gates readiness
@@ -1270,6 +1285,8 @@ async def readiness(
     # RatingsReadiness.
     writer = rating_writer.verdict()
     rating_writer.refresh_if_stale()
+    writer_v3 = rating_writer.verdict("v3")
+    rating_writer.refresh_if_stale("v3")
     sync = registry_sync.status()
     return ReadinessResponse(
         status="ready" if ready else "not_ready",
@@ -1284,6 +1301,9 @@ async def readiness(
             margin_bps=margin.margin_bps,
         ),
         ratings=RatingsReadiness(writer=writer.status, signer=writer.signer, scorer=writer.scorer),
+        ratings_v3=RatingsV3Readiness(
+            writer=writer_v3.status, signer=writer_v3.signer, ledger=rating_writer.ledger_id("v3") or None
+        ),
         disputes=_disputes_readiness(),
         escrow=_escrow_readiness(),
         registry=RegistryReadiness(
