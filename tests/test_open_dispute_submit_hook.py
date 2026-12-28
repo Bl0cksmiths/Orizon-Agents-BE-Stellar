@@ -1,11 +1,11 @@
-"""The v3 `open_dispute` submit-hook entry (S2-31 on S2-30's `SUBMIT_HOOKS`, R-13).
+"""A wallet-signed escrow v3 `open_dispute`, end to end over HTTP (S2-31 on S2-30's hooks, R-13).
 
-Registered at boot for each configured escrow v3 instance, so a buyer's
-wallet-signed `open_dispute` relayed through `/api/stellar/submit` is adopted
-as a dispute once the hold reads Disputed. These tests pin the table's
-entries and walk the whole path over HTTP: build, the buyer's wallet (faked),
-the relay and the dispute it records. The hook's own rules are
-`dispute_svc.adopt_submitted_dispute`'s and are pinned in test_dispute_v3.py.
+The build route answers the unsigned call, the buyer's wallet (faked) signs
+it, `/api/stellar/submit` relays it, and the `open_dispute` entry S2-30 wires
+at boot (`main.wire_escrow_v3`) adopts the dispute once the hold reads
+Disputed, with the buyer's words from the stash the build made. The table's
+entries are pinned in test_escrow_v3_wiring.py and the hook's own rules in
+test_dispute_v3.py; this file pins that the pieces meet.
 """
 
 from __future__ import annotations
@@ -17,16 +17,15 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from stellar_sdk import Account, Network, StrKey, TransactionBuilder
+from stellar_sdk import Account, Network, TransactionBuilder
 from test_dispute_v3 import ESCROW, HOLD, JOB, PAYER, Chain, chain_hold, seed
 
 from app.config import settings
 from app.main import app
 from app.routers import stellar as stellar_router
-from app.services import dispute_store, dispute_svc
+from app.services import dispute_store
 from app.stellar import client as sc
 
-USDC_ESCROW = StrKey.encode_contract(bytes(range(64, 96)))
 TX_HASH = "ee" * 32
 
 
@@ -38,33 +37,6 @@ def fresh(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(settings, "escrow_v3_usdc_contract", "")
     yield
     dispute_store._store = None
-
-
-def booted() -> dict[tuple[str, str], Any]:
-    with TestClient(app):
-        return dict(stellar_router.SUBMIT_HOOKS)
-
-
-def test_boot_registers_open_dispute_on_the_v3_escrow() -> None:
-    assert booted() == {(ESCROW, "open_dispute"): dispute_svc.adopt_submitted_dispute}
-
-
-def test_boot_registers_both_v3_instances_when_both_are_configured(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(settings, "escrow_v3_usdc_contract", USDC_ESCROW)
-
-    assert set(booted()) == {(ESCROW, "open_dispute"), (USDC_ESCROW, "open_dispute")}
-
-
-def test_no_v3_escrow_configured_registers_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(settings, "escrow_v3_contract", "")
-
-    assert booted() == {}
-
-
-def test_a_restart_registers_the_same_entry_once() -> None:
-    booted()
-
-    assert booted() == {(ESCROW, "open_dispute"): dispute_svc.adopt_submitted_dispute}
 
 
 def _open_dispute_envelope(reason_hash_hex: str) -> str:
