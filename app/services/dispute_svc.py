@@ -195,6 +195,10 @@ class DisputeError(Exception):
     answers it with the dispute they already have, unchanged.
     """
 
+    # Declared on the class too, so an instance built without `__init__` (a
+    # test's stand-in) still reads as carrying no state.
+    state: str | None = None
+
     def __init__(
         self,
         code: str,
