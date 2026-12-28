@@ -696,6 +696,14 @@ def _before_send(stage: str) -> Iterator[None]:
 # already pending, which may yet land.
 _SEND_REFUSED = frozenset({SendTransactionStatus.ERROR, SendTransactionStatus.TRY_AGAIN_LATER})
 
+# The send answers that leave the transaction with the RPC, to be polled by its
+# hash. `DUPLICATE` says these exact bytes are already pending: another send of
+# the same envelope got there first (a retried request, or a second process
+# that built the identical transaction on the same source and sequence). Same
+# bytes, same hash, so its outcome is that hash's, polled like `PENDING`;
+# nothing is rebuilt, re-signed or re-fee'd.
+_SEND_ACCEPTED = frozenset({SendTransactionStatus.PENDING, SendTransactionStatus.DUPLICATE})
+
 
 def _send_refusal(message: str, status: Any) -> RuntimeError:
     """The exception for a send answered with something other than PENDING."""
