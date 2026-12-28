@@ -752,6 +752,12 @@ async def _settle_paid_run(
         _finalize_task(task_id, status, run.charged, run.last_artifact, settle_tx, None)
         run.finalized = True
 
+    if run.succeeded == 0 and len(auth_id_hex) == 64:
+        # Escrow v3: the same full return, as an empty v3 settle, which
+        # `release_authorization` sends on the escrow the id names.
+        run.settle_attempted = True
+        run.charge_tx = await release_authorization(auth_id_hex, reason="nothing_delivered")
+        return unsettled_job_id(task_id)
     if run.succeeded == 0 and await _escrow_version() >= 2:
         # v2 holds the buyer's funds in custody from `authorize`, so
         # "bill nothing" is not the same as "do nothing": an empty
