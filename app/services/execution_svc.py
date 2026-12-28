@@ -4039,6 +4039,7 @@ class _V3Settle:
         """`release_sweeper.retry_later`'s attempt after a busy channel pool: True once there is an answer."""
         from ..stellar import channels
         from ..stellar import client as sc
+        from . import release_sweeper
 
         try:
             answer = await self.submit()
@@ -4051,14 +4052,25 @@ class _V3Settle:
             logger.warning("task %s: retried v3 settle refused (%s); reading the authorization", self.task_id, e)
             answer = {}
         tx = answer.get("hash")
+        # The sweeper runs this on its own clock, so its database writes wait
+        # for the API to be in use (OD-E20), as every sweeper write does.
         if answer.get("status") == "SUCCESS" and isinstance(tx, str):
             ids = sc.hold_ids(answer.get("result")) or []
-            await self.record(tx, await asyncio.to_thread(_read_v3_holds, self.contract, ids))
+            holds = await asyncio.to_thread(_read_v3_holds, self.contract, ids)
+
+            async def _record() -> None:
+                await self.record(tx, holds)
+
+            await release_sweeper.write_when_active(f"task {self.task_id} retried v3 settle", _record)
             logger.info("task %s: v3 settle landed on retry · tx %s; the run is not sealed", self.task_id, tx)
             return True
         state_now = await self.chain_state()
         if state_now == "settled":
-            await self.adopt(None)
+
+            async def _adopt() -> None:
+                await self.adopt(None)
+
+            await release_sweeper.write_when_active(f"task {self.task_id} adopted v3 settle", _adopt)
         elif state_now == "open":
             await release_authorization(self.auth_id_hex, reason="settle_not_submitted")
         elif state_now is None:
