@@ -85,7 +85,7 @@ import asyncio
 import logging
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any, Literal
@@ -797,6 +797,42 @@ async def _merged_state(agent_id: str) -> dict[str, int]:
     return _merge_states(legacy, v3)
 
 
+# ── Who may hold ledger v3 evidence (OD-S33-A) ──────────────────
+# The full-registry page batch already runs past its deadline for most agents,
+# and a merged read doubles its cold RPCs. Almost no agent holds v3 evidence,
+# so the v3 read is skipped for agents known to hold none. Known means seeded:
+# once at boot from the stored ledger v3 events (chain_ingest), then added to
+# by the ingester's new rows and by our own v3 ratings (`invalidate_rep`).
+# Until the seed lands every agent is read on both ledgers, so a missing seed
+# costs RPC, never evidence.
+_v3_evidence: set[str] = set()
+_v3_evidence_seeded = False
+
+
+def seed_v3_evidence(agent_ids: Iterable[str]) -> None:
+    """Record the agents the stored ledger v3 events name, and start skipping
+    the v3 read for every other agent."""
+    global _v3_evidence_seeded
+    _v3_evidence.update(agent_ids)
+    _v3_evidence_seeded = True
+
+
+def note_v3_evidence(agent_id: str) -> None:
+    """Record that ledger v3 now holds evidence for `agent_id`."""
+    _v3_evidence.add(agent_id)
+
+
+def reset_v3_evidence() -> None:
+    """Forget the seed and every note (tests, and a process that unsets the ledger)."""
+    global _v3_evidence_seeded
+    _v3_evidence.clear()
+    _v3_evidence_seeded = False
+
+
+def _may_hold_v3_evidence(agent_id: str) -> bool:
+    return not _v3_evidence_seeded or agent_id in _v3_evidence
+
+
 async def _read_rep(agent_id: str) -> tuple[RepInfo, str | None]:
     """Core single-agent read: returns (info, failure).
 
@@ -815,7 +851,10 @@ async def _read_rep(agent_id: str) -> tuple[RepInfo, str | None]:
     # With ledger v3 set the one cached state is the merged one (OD-E13);
     # unset, it is the legacy read exactly as before.
     if settings.reputation_ledger_v3.strip():
-        _read = partial(_merged_state, agent_id)
+        if _may_hold_v3_evidence(agent_id):
+            _read = partial(_merged_state, agent_id)
+        else:
+            _read = partial(_legacy_state, agent_id)
     else:
         _read = partial(_read_state, sc.contract_ids().reputation_ledger, agent_id)
 
@@ -1121,6 +1160,8 @@ def invalidate_rep(agent_id: str, *, ledger: Literal["legacy", "v3"] = "legacy")
     """
     from ..stellar import cache as rcache
 
+    if ledger == "v3":
+        note_v3_evidence(agent_id)
     rcache.invalidate(_rep_cache_key(agent_id))
     if ledger == "legacy":
         rcache.invalidate(_legacy_cache_key(agent_id))
