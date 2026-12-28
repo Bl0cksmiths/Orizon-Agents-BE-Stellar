@@ -713,6 +713,7 @@ class Settings(BaseSettings):
         for name, key in (
             ("STELLAR_SIGNING_KEY", self.stellar_signing_key),
             ("ORIZON_DISPATCH_SIGNING_KEY", self.orizon_dispatch_signing_key),
+            ("ARBITER_SIGNING_KEY", self.arbiter_signing_key),
         ):
             if _public_key_of(key) in channels:
                 raise ValueError(
