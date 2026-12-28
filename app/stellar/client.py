@@ -651,9 +651,9 @@ class InFlightError(RuntimeError):
 
     The opposite of `NotSubmittedError`, and raised only once the transaction
     is signed: the send raised (the request may have reached the RPC before
-    the connection dropped), the RPC answered `DUPLICATE` (an identical
-    transaction is already pending), or the status poll itself raised. Any of
-    these may still land, so a caller must keep treating it as in flight.
+    the connection dropped), or the status poll itself raised. Either may
+    still land, so a caller must keep treating it as in flight. (A `DUPLICATE`
+    send is not one of these: its hash is polled to an outcome.)
 
     What it adds over a bare exception is `tx_hash`, the hash of the signed
     transaction. It is known the moment the envelope is signed, and it is the
