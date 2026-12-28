@@ -686,14 +686,15 @@ _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
 }
 
 
-def _error_envelope(detail: Any, code: str, message: str) -> dict[str, Any]:
+def _error_envelope(detail: Any, code: str, message: str, state: str | None = None) -> dict[str, Any]:
     """Unified error body: the legacy FastAPI "detail" key (unchanged, so
     existing clients keep working) plus an "error" object carrying a stable
-    snake_case code, a human message, and the request id for support."""
-    return {
-        "detail": detail,
-        "error": {"code": code, "message": message, "request_id": request_id_var.get()},
-    }
+    snake_case code, a human message, and the request id for support — and,
+    only on a refusal about an on-chain object, that object's public `state`."""
+    error: dict[str, Any] = {"code": code, "message": message, "request_id": request_id_var.get()}
+    if state is not None:
+        error["state"] = state
+    return {"detail": detail, "error": error}
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -723,7 +724,7 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException) 
         message = detail if isinstance(detail, str) else "request failed"
     return JSONResponse(
         status_code=exc.status_code,
-        content=_error_envelope(jsonable_encoder(detail), code, message),
+        content=_error_envelope(jsonable_encoder(detail), code, message, getattr(exc, "state", None)),
         headers=headers,
     )
 
