@@ -59,8 +59,10 @@ def chain(monkeypatch):
     monkeypatch.setattr(sc, "sym", lambda s: s)
     monkeypatch.setattr(sc, "simulate_read", fake.simulate_read)
     cache.clear()
+    reputation_svc.reset_v3_evidence()
     yield fake
     cache.clear()
+    reputation_svc.reset_v3_evidence()
 
 
 def _read() -> tuple[reputation_svc.RepInfo, str | None]:
@@ -235,3 +237,42 @@ def test_legacy_cached_for_an_hour_v3_for_ttl(chain):
     chain.calls.clear()
     _read()
     assert chain.calls == [V3]
+
+
+def test_no_v3_evidence_costs_no_rpc(chain):
+    """OD-S33-A: once seeded, an agent no ledger v3 event names is read on the
+    legacy ledger alone, by the same OD-E25 rule."""
+    reputation_svc.seed_v3_evidence({"someone-else"})
+    info, failure = _read()
+    assert failure is None
+    assert (info.weight, info.count) == (4 * W, 6)
+    assert chain.calls == [LEGACY]
+
+
+def test_an_unseeded_process_reads_both_ledgers(chain):
+    _read()
+    assert sorted(chain.calls) == sorted([LEGACY, V3])
+
+
+def test_evidence_seeded_or_noted_brings_the_v3_read_back(chain):
+    reputation_svc.seed_v3_evidence([AGENT])
+    _read()
+    assert sorted(chain.calls) == sorted([LEGACY, V3])
+    reputation_svc.reset_v3_evidence()
+    reputation_svc.seed_v3_evidence([])
+    reputation_svc.note_v3_evidence(AGENT)
+    _expire(reputation_svc._rep_cache_key(AGENT))
+    chain.calls.clear()
+    _read()
+    assert chain.calls == [V3]
+
+
+def test_our_own_v3_rating_marks_the_agent(chain):
+    reputation_svc.seed_v3_evidence([])
+    _read()
+    assert chain.calls == [LEGACY]
+    reputation_svc.invalidate_rep(AGENT, ledger="v3")
+    chain.calls.clear()
+    info, _failure = _read()
+    assert chain.calls == [V3]
+    assert info.count == 8
