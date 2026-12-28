@@ -912,6 +912,7 @@ def test_the_task_listing_carries_the_settlement_a_first_dispute_starts_from(cli
             "surplus": None,
         },
         "escrow_version": None,
+        "escrow_contract": None,
     }
     # Older clients read the deadline at the top level, and it must be the
     # same instant the settlement carries, not a second opinion about it.
