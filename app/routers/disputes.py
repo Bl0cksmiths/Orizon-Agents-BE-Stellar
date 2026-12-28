@@ -518,9 +518,12 @@ class SettlementStepView(BaseModel):
     dispute_tx: str | None = None
     resolve_tx: str | None = None
     refund_bps: int | None = None
-    # What the resolve split the hold into: back to the buyer, and to the operator.
-    hold_refunded: Amount | None = None
-    hold_paid: Amount | None = None
+    # What the hold carries, and what the resolve split it into: back to the
+    # buyer (`refund`) and to the operator (`paid_out`). Named as the S2-30/S2-31
+    # wire contract names them; the frontend reads exactly these keys.
+    held: Amount | None = None
+    refund: Amount | None = None
+    paid_out: Amount | None = None
 
     @classmethod
     def of(cls, step: SettlementStep, fraction: float, hold: HoldRow | None = None) -> SettlementStepView:
