@@ -21,6 +21,13 @@ module adds around it, in the `/execute` route (ADR 0011):
     back;
   - the pre-check behind `POST /api/stellar/build/reclaim`.
 
+Which escrow an authorization lives on is read from its id (S2-30): 16 bytes
+is the configured v2 escrow, 32 bytes the v3 instance (`escrow_for`), whatever
+`ESCROW_VERSION_FOR_NEW_RUNS` says — that flag only picks where NEW
+authorizations are built. A v3 instance is used only once its cached roles
+prove it is v3, holds this deployment's asset and names this backend as its
+settler; otherwise 503 `escrow_v3_misconfigured`.
+
 Every refusal uses the settle lane's code for the same condition, so a client
 sees one vocabulary. Every read is a read-only simulate; nothing is signed.
 Against a v1 escrow nothing is claimed, released or refused.
@@ -42,6 +49,7 @@ from typing import Any
 from ..security import CodedHTTPException
 from ..state import state
 from ..stellar import client as sc
+from . import escrow_v3
 
 logger = logging.getLogger(__name__)
 
@@ -87,12 +95,19 @@ def _unreadable(what: str) -> AuthorizationRefused:
     )
 
 
+def _misconfigured(what: str) -> AuthorizationRefused:
+    logger.error("escrow v3 refused: %s", what)
+    return AuthorizationRefused(
+        503, "escrow_v3_misconfigured", "this deployment cannot settle on the v3 escrow right now — try again later"
+    )
+
+
 @dataclass(frozen=True)
 class OnChainAuthorization:
-    """`authorization(auth_id)` as v2 returns it. Amounts in stroops, time in epoch seconds."""
+    """`authorization(auth_id)` as v2 or v3 returns it. Amounts in stroops, time in epoch seconds."""
 
     payer: str
-    label: str  # the `agent_id` it was authorized under: the plan id on v2
+    label: str  # what it was authorized under: the plan id (v2's `agent_id`, v3's `label`)
     max_amount: int
     spent: int
     expires_at: int
@@ -149,7 +164,63 @@ def _definite_version(escrow: str, value: Any) -> int:
     return value
 
 
-async def escrow_version() -> int:
+async def _v3_escrow() -> str:
+    """The v3 instance, once its roles prove it can settle here. Raises a coded 503 otherwise.
+
+    One read of `version`, `token`, `settler` and `arbiter` per contract for
+    the life of the process (`escrow_v3.read_roles`); an unreadable answer is
+    never cached. The refusal names the roles that disagree, never their
+    values. The arbiter is checked where it signs (`resolve`), not here.
+    """
+    try:
+        contract = escrow_v3.v3_contract()
+    except escrow_v3.EscrowV3NotConfigured:
+        raise _misconfigured("a v3 authorization arrived and ESCROW_V3_CONTRACT is unset") from None
+    try:
+        roles = await asyncio.wait_for(asyncio.to_thread(escrow_v3.read_roles, contract), timeout=READ_TIMEOUT_SECONDS)
+    except Exception as e:
+        raise _unreadable(f"escrow v3 {contract} roles unreadable: {type(e).__name__}: {str(e)[:200]}") from e
+    try:
+        settler: str | None = sc.signer_public_key()
+    except Exception:
+        settler = None
+    wrong = [
+        role
+        for role, ok in (
+            ("version", roles.version == 3),
+            ("token", roles.token == sc.contract_ids().asset_sac),
+            ("settler", settler is not None and roles.settler == settler),
+        )
+        if not ok
+    ]
+    if wrong:
+        raise _misconfigured(f"escrow v3 {contract} does not match this deployment: {', '.join(wrong)}")
+    return contract
+
+
+async def escrow_for(auth_id_hex: str) -> tuple[str, int]:
+    """(escrow contract, version) for this authorization, chosen by its id's width. Raises a coded 503.
+
+    64 hex is the v3 instance (version 3, roles checked); anything else is the
+    configured v2-or-v1 escrow and its read `version()`.
+    """
+    if escrow_v3.is_v3_auth(auth_id_hex):
+        return await _v3_escrow(), 3
+    return _escrow_id(), await _configured_version()
+
+
+async def escrow_version(auth_id_hex: str | None = None) -> int:
+    """The version of the escrow `auth_id_hex` lives on; with no id, the configured escrow's.
+
+    3 for a 64-hex id, once the v3 instance's roles check out. Raises 503 when
+    unreadable or misconfigured, never guesses.
+    """
+    if auth_id_hex is not None and escrow_v3.is_v3_auth(auth_id_hex):
+        return (await escrow_for(auth_id_hex))[1]
+    return await _configured_version()
+
+
+async def _configured_version() -> int:
     """The configured escrow's `version()`: 1 when it has none. Raises 503 when unreadable.
 
     Through the client's own `escrow_version` when this build has it, so the
@@ -184,8 +255,33 @@ async def escrow_version() -> int:
     return version
 
 
+async def _read_v3_authorization(auth_id_hex: str) -> OnChainAuthorization | None:
+    """Read one v3 authorization on the checked instance; None on `NotFound`. Raises 503 otherwise."""
+    contract = await _v3_escrow()
+    try:
+        auth = await asyncio.wait_for(
+            asyncio.to_thread(escrow_v3.read_authorization, contract, bytes.fromhex(auth_id_hex)),
+            timeout=READ_TIMEOUT_SECONDS,
+        )
+    except Exception as e:
+        raise _unreadable(f"v3 authorization {auth_id_hex} unreadable: {type(e).__name__}: {str(e)[:200]}") from e
+    if auth is None:
+        return None
+    return OnChainAuthorization(
+        payer=auth.payer,
+        label=auth.label,
+        max_amount=auth.max_amount,
+        spent=auth.spent,
+        expires_at=auth.expires_at,
+        revoked=auth.revoked,
+        settled=auth.settled,
+    )
+
+
 async def read_authorization(auth_id_hex: str) -> OnChainAuthorization | None:
-    """Read one v2 authorization; None when the escrow answers `NotFound`. Raises 503 otherwise."""
+    """Read one authorization on the escrow its id names; None on `NotFound`. Raises 503 otherwise."""
+    if escrow_v3.is_v3_auth(auth_id_hex):
+        return await _read_v3_authorization(auth_id_hex)
     escrow = _escrow_id()
     try:
         record = await _simulate(escrow, "authorization", [sc.bytes16(bytes.fromhex(auth_id_hex))])
@@ -256,15 +352,15 @@ def check_ownership(auth: OnChainAuthorization, *, auth_id_hex: str, payer: str,
 
 async def _read_enforced(auth_id_hex: str) -> tuple[int, OnChainAuthorization | None]:
     """(version, authorization). The authorization is None on v1; a missing one is a 404."""
-    version = await escrow_version()
+    version = await escrow_version(auth_id_hex)
     if version == 1:
         return 1, None
-    if version != 2:
+    if version not in (2, 3):
         raise _unreadable(f"PaymentEscrow version {version} is not one this guard knows")
     auth = await read_authorization(auth_id_hex)
     if auth is None:
         raise AuthorizationRefused(404, "authorization_not_found", f"no such authorization — {_REAUTHORIZE}")
-    return 2, auth
+    return version, auth
 
 
 async def verify_ownership(auth_id_hex: str, payer: str, plan_id: str) -> Verified:
@@ -306,12 +402,12 @@ async def check_reclaimable(auth_id_hex: str, payer: str) -> OnChainAuthorizatio
     settled (`Replay`), reclaimed (`Revoked`), not yet expired (`Locked`) — so
     the buyer learns why BEFORE signing, not from a failed transaction after.
     """
-    version = await escrow_version()
+    version = await escrow_version(auth_id_hex)
     if version == 1:
         raise AuthorizationRefused(
             409, "reclaim_unsupported", "this escrow holds no custody, so there is nothing to reclaim"
         )
-    if version != 2:
+    if version not in (2, 3):
         raise _unreadable(f"PaymentEscrow version {version} is not one this guard knows")
     key = auth_id_hex.lower()
     auth = await read_authorization(key)
