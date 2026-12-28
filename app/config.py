@@ -482,6 +482,15 @@ class Settings(BaseSettings):
     # make one job count for less (0.25 = a quarter of the prior); it is one
     # number so it can be changed without touching code. Finite and above zero.
     reputation_max_rating_to_prior_ratio: float = 1.0
+    # How long the legacy ledger's rep_state read is kept once
+    # REPUTATION_LEDGER_V3 is set (OD-E13). That ledger takes no new writes
+    # but v2 runs still in flight, and each of those drops this cache, so an
+    # hour costs no freshness and keeps a merged read at one RPC an agent.
+    # Unused while REPUTATION_LEDGER_V3 is unset. Finite and above zero.
+    reputation_legacy_read_ttl_seconds: float = 3600.0
+    # Kill switch for the buyer's signed rating (S2-33): off, the build route
+    # answers 503 and no receipt step offers a rating.
+    buyer_rating_enabled: bool = True
 
     # ── Disputes (story 4.02 — ADR 0002) ──────────────────────
     # How long after a paid workflow settles its buyer may dispute a step.
