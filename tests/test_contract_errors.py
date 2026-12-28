@@ -121,8 +121,9 @@ def test_any_other_simulation_failure_stays_a_plain_runtime_error(monkeypatch):
 # Every raise on the backend-signed submit path is on one side of
 # `sendTransaction` or the other. Before it, no transaction exists anywhere
 # but this process, so nothing can land later: that is `NotSubmittedError`.
-# After it — a send that raised, a DUPLICATE, a poll that lost track — the
-# transaction may be on its way, and must never be reported as refused.
+# After it — a send that raised, a poll that lost track — the transaction may
+# be on its way, and must never be reported as refused. (A DUPLICATE is not
+# a failure at all: it is polled like PENDING, tests/test_duplicate_send.py.)
 
 HOST_SIMULATION_ERROR = (
     "HostError: Error(Value, InvalidInput)\n\nEvent log (newest first):\n   0: [Diagnostic Event] "
