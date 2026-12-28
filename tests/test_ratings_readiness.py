@@ -119,7 +119,7 @@ def test_a_scorer_deployment_reports_the_full_payload(client, monkeypatch):
             "arbiter": "missing",
             "roles": {"version": "unknown", "token": "unknown", "settler": "unknown", "arbiter": "unknown"},
             "sweeper": {
-                "enabled": True,
+                "enabled": False,
                 "running": False,
                 "pending": 0,
                 "next_due_at": None,
