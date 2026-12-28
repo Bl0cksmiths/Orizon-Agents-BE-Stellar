@@ -39,6 +39,8 @@ from app.services.store_errors import StoreUnavailable
 
 ESCROW = "CCNO5TENCK3EK532I3OZLZ63323FEEULPAKJ74CUP3JZK3XQINRQ5VC4"
 LEDGER = "CDCSOBEVZUPQZV5GV4D6KYHZCLNGW2KXY74RUHSZ3EZUXF34DPW422ZT"
+ESCROW_V3 = "CDLGVMX3U3VPZOWYVPVGBIRYNRETV5W7J5WVXL2BDZSNXQAAVEHHB2NY"
+ESCROW_V3_USDC = "CBU27OISDX3ESU7QZ576BOX5L7NTES4EBA34GXDI4P7NVAD5LXQJTUUX"
 # Synthetic wallets: the repo is public, so no real outside wallet goes in a fixture.
 PAYER = Keypair.from_raw_ed25519_seed(bytes(range(32))).public_key
 OWNER = Keypair.from_raw_ed25519_seed(bytes(range(1, 33))).public_key
@@ -124,6 +126,42 @@ def charged(auth: str, job: str, amount: int, at: float = NOW - DAY, agent: str 
 
 def rated(kind_: str, at: float = NOW - DAY, agent: str = AGENT) -> ChainEventRow:
     return _event(LEDGER, "ledger_v2", ("rated", agent), [10, 1_200_000, "ab" * 16, kind_], at, agent)
+
+
+def held(
+    hold: int,
+    job: str,
+    amount: int,
+    payer: str = PAYER,
+    *,
+    owner: str = OWNER,
+    at: float = NOW - 2 * DAY,
+    contract: str = ESCROW_V3,
+    agent: str = AGENT,
+) -> ChainEventRow:
+    """A v3 `held`: (hold, auth, job, owner, payer, amount, release_after), as SC #10 publishes it."""
+    kind = "escrow_v3_usdc" if contract == ESCROW_V3_USDC else "escrow_v3"
+    data = [f"{hold:064x}", "ab" * 32, job, owner, payer, amount, int(at + DAY)]
+    return _event(contract, kind, ("v3", "held", agent), data, at, agent)
+
+
+def released(
+    hold: int, amount: int, *, at: float = NOW - DAY, contract: str = ESCROW_V3, agent: str = AGENT
+) -> ChainEventRow:
+    """A v3 `released`: (hold, owner, amount)."""
+    kind = "escrow_v3_usdc" if contract == ESCROW_V3_USDC else "escrow_v3"
+    return _event(contract, kind, ("v3", "released", agent), [f"{hold:064x}", OWNER, amount], at, agent)
+
+
+def resolved(hold: int, refund: int, paid: int, *, at: float = NOW - DAY, agent: str = AGENT) -> ChainEventRow:
+    """A v3 `resolved`: (hold, refund, paid, reason hash)."""
+    data = [f"{hold:064x}", refund, paid, "cd" * 32]
+    return _event(ESCROW_V3, "escrow_v3", ("v3", "resolved", agent), data, at, agent)
+
+
+def disputed(hold: int, *, at: float = NOW - DAY - 60, agent: str = AGENT) -> ChainEventRow:
+    """A v3 `disputed`: (hold, payer, reason hash)."""
+    return _event(ESCROW_V3, "escrow_v3", ("v3", "disputed", agent), [f"{hold:064x}", PAYER, "ef" * 32], at, agent)
 
 
 async def put_events(store: MetricsStore, *rows: ChainEventRow) -> None:
@@ -273,14 +311,86 @@ def test_v2_dispute_rating_counts_as_upheld(with_store: Any) -> None:
     assert (m.disputes, m.upheld_disputes) == (2, 2)
 
 
-@pytest.mark.skip(reason="OD-S12-B: the v3 signal SQL follows S2-30/S2-33; v3 events are already stored")
-def test_v3_released_and_resolved_paid_count_as_settled() -> None:
-    raise AssertionError
+# ── the chain half (escrow v3, OD-E18) ────────────────────────────────────
 
 
-@pytest.mark.skip(reason="OD-S12-B: the v3 signal SQL follows S2-30/S2-33; v3 events are already stored")
-def test_resolved_with_refund_is_an_upheld_dispute() -> None:
-    raise AssertionError
+def test_v3_released_and_resolved_paid_count_as_settled(with_store: Any) -> None:
+    """A hold is paid work when it is released, or resolved with something paid to
+    the operator; its job and payer come from its `held` on the same escrow."""
+
+    async def body(store: MetricsStore) -> AgentMetrics:
+        await put_events(
+            store,
+            held(1, "j1" * 16, 240_000),
+            released(1, 240_000),
+            held(2, "j1" * 16, 360_000),  # the same job, a second step: one job, both amounts
+            resolved(2, 0, 360_000),  # a rejected dispute: the operator is paid in full
+            held(3, "j2" * 16, 100_000),
+            resolved(3, 40_000, 60_000),  # a partial refund: the paid part counts
+            held(4, "j3" * 16, 100_000),
+            resolved(4, 100_000, 0),  # a full refund: nothing was paid
+            held(5, "j4" * 16, 500_000),  # still held: not paid yet
+            held(6, "j5" * 16, 10**24 + 7, contract=ESCROW_V3_USDC),
+            released(6, 10**24 + 7, contract=ESCROW_V3_USDC),  # exact, on the USDC escrow too
+            authd("a_buyer", PAYER),
+            charged("a_buyer", "j9", 30_000),  # v2 work still counts beside it
+        )
+        return await agent_metrics.refresh(AGENT, owner=OWNER, now=NOW)
+
+    m = with_store(body)
+
+    assert m.settled_jobs == 4
+    assert m.settled_stroops == 240_000 + 360_000 + 60_000 + 10**24 + 7 + 30_000
+    assert isinstance(m.settled_stroops, int)
+
+
+def test_v3_payment_without_an_outside_payer_is_not_counted(with_store: Any) -> None:
+    """The same fail-closed rule as v2: the payer must be read, and be neither the
+    agent's owner nor the owner the hold itself records."""
+    other = Keypair.from_raw_ed25519_seed(bytes(range(3, 35))).public_key
+
+    async def body(store: MetricsStore) -> AgentMetrics:
+        await put_events(
+            store,
+            held(1, "j1" * 16, 240_000, payer=OWNER),
+            released(1, 240_000),  # the owner paying itself
+            released(2, 240_000),  # its held was never read: the payer is unknown
+            held(3, "j3" * 16, 240_000, contract=ESCROW_V3_USDC),
+            released(3, 240_000),  # the same hold id, but held on the other escrow
+            held(4, "j4" * 16, 240_000, payer=other, owner=other),
+            released(4, 240_000),  # the payer is the owner the hold records
+            held(5, "j5" * 16, 240_000, at=NOW - WINDOW_SECONDS - DAY),
+            released(5, 240_000, at=NOW - WINDOW_SECONDS - 1),  # paid before the window
+        )
+        return await agent_metrics.refresh(AGENT, owner=OWNER, now=NOW)
+
+    m = with_store(body)
+
+    assert (m.settled_jobs, m.settled_stroops) == (0, 0)
+
+
+def test_resolved_with_refund_is_an_upheld_dispute(with_store: Any) -> None:
+    """A v3 dispute is seen when it opens; it is upheld when its resolve refunds
+    anything. A rejected one (0 bps) is not upheld."""
+
+    async def body(store: MetricsStore) -> AgentMetrics:
+        await put_events(
+            store,
+            disputed(1),
+            resolved(1, 240_000, 0),  # refunded in full: upheld
+            disputed(2),
+            resolved(2, 0, 240_000),  # rejected: not upheld
+            disputed(3),
+            resolved(3, 1, 239_999),  # any refund at all: upheld
+            disputed(4),  # still open
+            resolved(5, 240_000, 0, at=NOW - WINDOW_SECONDS - 1),  # before the window
+            rated("dispute"),  # a v2 upheld dispute counts beside them
+        )
+        return await agent_metrics.refresh(AGENT, owner=OWNER, now=NOW)
+
+    m = with_store(body)
+
+    assert (m.disputes, m.upheld_disputes) == (5, 3)
 
 
 # ── owners ─────────────────────────────────────────────────────────────────
