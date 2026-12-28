@@ -3,7 +3,7 @@
 Once REPUTATION_LEDGER_V3 is set, an agent's score is the sum of both ledgers'
 decayed evidence (R-05 declined: plain sums). The merged state is the one key
 `_read_rep`, `_stale_info` and `invalidate_rep` know (OD-E13); the frozen
-legacy side sits under an inner, longer-lived key. A legacy read that fails is
+legacy side is kept longer, in its own bounded LRU. A legacy read that fails is
 judged by OD-E25: absent is zero, an RPC error serves the last legacy value
 stored, and with none stored the read fails. A v3 failure always fails it.
 """
@@ -60,9 +60,11 @@ def chain(monkeypatch):
     monkeypatch.setattr(sc, "simulate_read", fake.simulate_read)
     cache.clear()
     reputation_svc.reset_v3_evidence()
+    reputation_svc.reset_legacy_cache()
     yield fake
     cache.clear()
     reputation_svc.reset_v3_evidence()
+    reputation_svc.reset_legacy_cache()
 
 
 def _read() -> tuple[reputation_svc.RepInfo, str | None]:
@@ -73,6 +75,13 @@ def _expire(key: str) -> None:
     """Age a stored entry past its TTL, keeping it as the last value stored."""
     _expiry, value = cache._store[key]
     cache._store[key] = (time.monotonic() - 1.0, value)
+
+
+def _expire_legacy() -> None:
+    """Age the stored legacy entry past its TTL, keeping it as the last value read."""
+    entry = reputation_svc._legacy_stored(AGENT)
+    assert entry is not None
+    entry.expiry = time.monotonic() - 1.0
 
 
 def _expire_failure(key: str) -> None:
@@ -95,7 +104,7 @@ def test_merge_sums_decayed_states(chain):
         "count": 8,
         "disputed": 2,
     }
-    assert cache.last_stored(reputation_svc._legacy_cache_key(AGENT)).value == LEGACY_STATE
+    assert reputation_svc._legacy_stored(AGENT).value == LEGACY_STATE
 
 
 def test_v3_unset_reads_legacy_only_with_short_ttl(chain, monkeypatch):
@@ -104,7 +113,7 @@ def test_v3_unset_reads_legacy_only_with_short_ttl(chain, monkeypatch):
     assert failure is None
     assert (info.weight, info.count) == (4 * W, 6)
     assert chain.calls == [LEGACY]
-    assert cache.last_stored(reputation_svc._legacy_cache_key(AGENT)) is None
+    assert reputation_svc._legacy_stored(AGENT) is None
     stored = cache.last_stored(reputation_svc._rep_cache_key(AGENT))
     assert stored.expiry - time.monotonic() <= settings.reputation_read_ttl_seconds
 
@@ -145,7 +154,7 @@ def test_one_ledger_failing_is_a_failed_read_served_stale(chain):
 def test_a_legacy_rpc_error_serves_the_last_legacy_value_at_any_age(chain):
     _read()
     _expire(reputation_svc._rep_cache_key(AGENT))
-    _expire(reputation_svc._legacy_cache_key(AGENT))
+    _expire_legacy()
     chain.answers[LEGACY] = RuntimeError("rpc down")
     chain.answers[V3] = {**V3_STATE, "count": 3}
     info, failure = _read()
@@ -165,7 +174,7 @@ def test_a_legacy_error_after_a_legacy_rating_is_a_failed_read(chain):
     """A superseded legacy value predates a rating; serving it as current
     would hide the rating from the routing floor."""
     _read()
-    cache.invalidate(reputation_svc._legacy_cache_key(AGENT))
+    reputation_svc._supersede_legacy(AGENT)
     _expire(reputation_svc._rep_cache_key(AGENT))
     chain.answers[LEGACY] = RuntimeError("rpc down")
     info, failure = _read()
@@ -191,14 +200,14 @@ def test_merge_states_checks_the_sum():
 def test_legacy_write_drops_the_long_cache(chain):
     _read()
     reputation_svc.invalidate_rep(AGENT)
-    assert cache.last_stored(reputation_svc._legacy_cache_key(AGENT)).superseded
+    assert reputation_svc._legacy_stored(AGENT).superseded
     assert cache.last_stored(reputation_svc._rep_cache_key(AGENT)).superseded
 
 
 def test_a_v3_write_keeps_the_legacy_cache(chain):
     _read()
     reputation_svc.invalidate_rep(AGENT, ledger="v3")
-    assert not cache.last_stored(reputation_svc._legacy_cache_key(AGENT)).superseded
+    assert not reputation_svc._legacy_stored(AGENT).superseded
     assert cache.last_stored(reputation_svc._rep_cache_key(AGENT)).superseded
     chain.calls.clear()
     info, failure = _read()
@@ -228,7 +237,7 @@ def test_invalidate_keeps_superseded_and_refreshes(chain):
 def test_legacy_cached_for_an_hour_v3_for_ttl(chain):
     _read()
     now = time.monotonic()
-    legacy = cache.last_stored(reputation_svc._legacy_cache_key(AGENT))
+    legacy = reputation_svc._legacy_stored(AGENT)
     merged = cache.last_stored(reputation_svc._rep_cache_key(AGENT))
     assert legacy.expiry - now == pytest.approx(settings.reputation_legacy_read_ttl_seconds, abs=5)
     assert merged.expiry - now == pytest.approx(settings.reputation_read_ttl_seconds, abs=5)
