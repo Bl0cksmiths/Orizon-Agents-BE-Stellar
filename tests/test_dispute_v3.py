@@ -483,3 +483,46 @@ def test_the_sweeper_counts_a_dispute_until_it_is_resolved(monkeypatch: pytest.M
     asyncio.run(dispute_svc.resolve(dispute.id, refund_bps=0, note="matched the brief"))
     assert (ESCROW, HOLD.hex()) not in release_sweeper._state.disputed
     release_sweeper._reset_for_tests()
+
+
+def test_a_second_finish_of_one_resolve_runs_no_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Two callers that both saw `resolving` (a double-clicked resolve) both read
+    # the hold Resolved: only the first records the verdict and runs the hooks.
+    seed()
+    chain = Chain(monkeypatch, chain_hold())
+    dispute = open_v3(chain)
+    calls: list[str] = []
+
+    async def hook(d: dispute_store.DisputeRecord, row: HoldRow, bps: int) -> None:
+        calls.append(d.status)
+
+    dispute_svc.ON_RESOLVED.append(hook)
+    store = dispute_store.get_dispute_store()
+    stale = asyncio.run(store.append_status(dispute.id, "resolving", note="n", expected_status="open"))
+    assert stale is not None
+    row = asyncio.run(store.get_hold(ESCROW, HOLD.hex()))
+    assert row is not None
+    landed = chain_hold("resolved", refunded=1_200_000)
+    first = asyncio.run(dispute_svc._finish_resolved(stale, row, landed, refund_bps=None, resolve_tx=None, note=None))
+    second = asyncio.run(dispute_svc._finish_resolved(stale, row, landed, refund_bps=None, resolve_tx=None, note=None))
+    assert first.status == second.status == "refunded"
+    assert calls == ["refunded"]
+
+
+def test_an_unconfirmed_resolve_records_the_bps_the_hold_shows(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The resolve raised, but an earlier one (a different split) is what landed.
+    from app.stellar import client as sc
+
+    seed()
+    chain = Chain(monkeypatch, chain_hold())
+    dispute = open_v3(chain)
+
+    async def earlier_landed(contract: str, hold_id: bytes, bps: int, reason_hash: bytes) -> dict[str, Any]:
+        assert chain.hold is not None
+        chain.hold = replace(chain.hold, state="resolved", refunded=chain.hold.amount // 4)
+        raise sc.InFlightError("poll timed out", "ee" * 32)
+
+    monkeypatch.setattr(escrow_v3, "resolve", earlier_landed)
+    asyncio.run(dispute_svc.resolve(dispute.id, refund_bps=10_000, note="refund"))
+    row = asyncio.run(dispute_store.get_dispute_store().get_hold(ESCROW, HOLD.hex()))
+    assert row is not None and row.refund_bps == 2_500
