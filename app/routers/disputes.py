@@ -1552,7 +1552,9 @@ async def resolve_dispute(
     except dispute_svc.DisputeError as e:
         logger.warning("resolve refused: dispute_id=%s reason=%s", dispute_id, e.code)
         if e.existing is not None:
-            return _duplicate_envelope(e, e.existing)
+            # The arbiter's own keyed route: it reads the record whole, as its
+            # 200 does.
+            return duplicate_envelope(e, e.existing, free_text=True)
         raise _refuse(e) from None
     logger.info(
         "dispute resolved: id=%s job_id=%s task_id=%s step=%d status=%s refund_tx=%s",
