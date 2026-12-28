@@ -52,6 +52,24 @@ def is_meaningful(scope: MutableMapping[str, Any]) -> bool:
     return isinstance(path, str) and path.startswith(API_PREFIX) and path not in IGNORED_PATHS
 
 
+# Called, on the loop, on every meaningful request. For work that has been
+# HELD while the API was idle and must go out on the next request rather than
+# on a timer (the release sweeper's buffered writes, OD-E20). A listener must
+# be cheap and must not raise: it runs inside the request's own middleware.
+_listeners: list[Callable[[], None]] = []
+
+
+def add_listener(listener: Callable[[], None]) -> None:
+    """Call `listener` on every meaningful request from now on. Idempotent."""
+    if listener not in _listeners:
+        _listeners.append(listener)
+
+
+def remove_listener(listener: Callable[[], None]) -> None:
+    if listener in _listeners:
+        _listeners.remove(listener)
+
+
 class ActivityTracker:
     """The monotonic time of the last meaningful request; boot counts as one."""
 
@@ -60,8 +78,10 @@ class ActivityTracker:
         self._last = clock()
 
     def note(self) -> None:
-        """Record a meaningful request, now."""
+        """Record a meaningful request, now, and tell the listeners."""
         self._last = self.clock()
+        for listener in tuple(_listeners):
+            listener()
 
     def seconds_since_last_request(self) -> float:
         return max(0.0, self.clock() - self._last)
