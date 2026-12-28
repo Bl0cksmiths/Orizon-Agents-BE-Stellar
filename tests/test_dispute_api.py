@@ -872,6 +872,7 @@ def test_the_task_listing_carries_the_settlement_a_first_dispute_starts_from(cli
                 "refund_bps": None,
                 "hold_refunded": None,
                 "hold_paid": None,
+                "rating": None,
             },
             {
                 "step_index": 1,
@@ -898,6 +899,7 @@ def test_the_task_listing_carries_the_settlement_a_first_dispute_starts_from(cli
                 "refund_bps": None,
                 "hold_refunded": None,
                 "hold_paid": None,
+                "rating": None,
             },
         ],
         "policy": {"credited_fraction": 1.0, "funded_by": "platform", "adjudicated_by": "platform"},
