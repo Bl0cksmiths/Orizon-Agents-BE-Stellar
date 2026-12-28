@@ -221,3 +221,17 @@ def test_invalidate_keeps_superseded_and_refreshes(chain):
     info = asyncio.run(scenario())
     assert info is not None and info.count == 9
     assert chain.calls == [V3]
+
+
+def test_legacy_cached_for_an_hour_v3_for_ttl(chain):
+    _read()
+    now = time.monotonic()
+    legacy = cache.last_stored(reputation_svc._legacy_cache_key(AGENT))
+    merged = cache.last_stored(reputation_svc._rep_cache_key(AGENT))
+    assert legacy.expiry - now == pytest.approx(settings.reputation_legacy_read_ttl_seconds, abs=5)
+    assert merged.expiry - now == pytest.approx(settings.reputation_read_ttl_seconds, abs=5)
+    # Past the merged TTL only ledger v3 is read again.
+    _expire(reputation_svc._rep_cache_key(AGENT))
+    chain.calls.clear()
+    _read()
+    assert chain.calls == [V3]
