@@ -459,6 +459,11 @@ class _Child:
         return json.dumps(self.report), None
 
 
+def _without_index(argv: list[str]) -> list[str]:
+    at = argv.index("--process-index")
+    return argv[:at] + argv[at + 2 :]
+
+
 def test_stage_c_starts_the_processes_together_and_merges_their_reports(monkeypatch, cli, capsys) -> None:
     spawned: list[list[str]] = []
     reports = [
@@ -477,7 +482,10 @@ def test_stage_c_starts_the_processes_together_and_merges_their_reports(monkeypa
     report = json.loads(capsys.readouterr().out)
     assert code == 0
     assert len(spawned) == 2
-    assert spawned[0] == spawned[1]
+    # The same run in each, but each with its own index, so the two never
+    # build byte-identical transfers (test_a_stage_c_process_sends_its_own_amount).
+    assert [argv[argv.index("--process-index") + 1] for argv in spawned] == ["0", "1"]
+    assert [_without_index(argv) for argv in spawned] == [_without_index(spawned[0])] * 2
     child = spawned[0]
     assert "--processes" not in child
     assert child[child.index("--keys-from-stellar-cli") + 1] == "chan-1,chan-2,chan-3,chan-4"
