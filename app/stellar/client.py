@@ -1054,10 +1054,12 @@ def _send_signed_xdr(signed_xdr: str) -> str:
     with _rpc_span("submit-signed", _short(tx_hash), slow_ms=SLOW_SUBMIT_MS, notable=True) as span:
         span["src"] = _short(src)
         sent = server.send_transaction(env)
-        if sent.status != SendTransactionStatus.PENDING:
+        if sent.status not in _SEND_ACCEPTED:
             detail = f"status={sent.status} error={getattr(sent, 'error_result_xdr', None)} hash={sent.hash}"
             logger.error("[stellar.submit] send failed: %s", detail)
-            raise _send_refusal(f"submit failed ({detail})", sent.status)
+            raise NotSubmittedError(f"submit failed ({detail})")
+        if sent.status == SendTransactionStatus.DUPLICATE:
+            span["duplicate"] = True
         span["stage"] = "pending"
     return sent.hash
 
