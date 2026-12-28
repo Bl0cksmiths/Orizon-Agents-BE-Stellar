@@ -15,7 +15,7 @@ import time
 from typing import Any
 
 import pytest
-from escrow_fakes import AUTH, ESCROW, OTHER, PAYER, make_plan, record
+from escrow_fakes import AUTH, ESCROW, make_plan, record
 from fastapi.testclient import TestClient
 from stellar_sdk import Keypair, scval
 
@@ -32,11 +32,14 @@ TOKEN = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
 SETTLER = Keypair.from_raw_ed25519_seed(bytes([7]) * 32)
 ARBITER = "GBBON62B6ZGBV5WFA3GGCNL3CNVJNWASQD5YSUWWUAGUBC7LBX5UVOUG"
 AUTH3 = "69674817df02349835cafafe3a53ff863ae97c1e0a59806f640afd69d919f958"
+# Real strkeys: the v3 authorize builds `sc.addr(payer)`, which parses them.
+PAYER = "GA7AI5TAJEZA27I666DSJC4MUJYBEWUYNNZWPU7R2ONA7IZQVO6R5OQV"
+OTHER = Keypair.from_raw_ed25519_seed(bytes([9]) * 32).public_key
 PLAN_ID = "pln_0a1b2c3d"
 
 
 def v3_record(**overrides: Any) -> dict[str, Any]:
-    base = record(now=time.time())
+    base = record(now=time.time(), payer=PAYER)
     base.pop("agent_id")
     base.update(label=PLAN_ID, holds=0)
     base.update(overrides)
@@ -47,7 +50,7 @@ class Chain:
     """Answers `simulate_read` for the v2 escrow and the v3 instance, and counts every read."""
 
     def __init__(self, **v3: Any) -> None:
-        self.v2: dict[str, Any] = {"version": 2, "authorization": record(now=time.time())}
+        self.v2: dict[str, Any] = {"version": 2, "authorization": record(now=time.time(), payer=PAYER)}
         self.v3: dict[str, Any] = {
             "version": 3,
             "token": TOKEN,
@@ -290,18 +293,18 @@ def test_label_mismatch_on_v3_is_authorization_plan_mismatch(
 ) -> None:
     with pytest.raises(execution_svc.AuthorizationRefusedError) as info:
         _authorize(chain, **overrides)
-    assert (info.value.status_code, info.value.code) == (status, code)
+    assert (info.value.status_code, info.value.detail) == (status, code)
 
 
 def test_v3_authorization_not_found_and_unreadable(chain: Chain) -> None:
     chain.v3["authorization"] = RuntimeError("simulate failed: HostError: Error(Contract, #2)")
     with pytest.raises(execution_svc.AuthorizationRefusedError) as info:
         asyncio.run(execution_svc._authorize_for_execute(make_plan(PLAN_ID), AUTH3, PAYER))
-    assert info.value.code == "authorization_not_found"
+    assert info.value.detail == "authorization_not_found"
     chain.v3["authorization"] = RuntimeError("simulate failed: rpc down")
     with pytest.raises(execution_svc.AuthorizationRefusedError) as info:
         asyncio.run(execution_svc._authorize_for_execute(make_plan(PLAN_ID), AUTH3, PAYER))
-    assert info.value.code == "authorization_unreadable"
+    assert info.value.detail == "authorization_unreadable"
 
 
 def test_guard_ownership_reads_the_v3_label(chain: Chain) -> None:
