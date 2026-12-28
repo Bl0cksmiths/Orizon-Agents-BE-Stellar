@@ -194,21 +194,55 @@ def test_idle_with_due_holds_releases_on_chain_and_writes_only_on_the_next_reque
     rows = with_holds(chain, store, chain_hold(0), chain_hold(1), chain_hold(2))
 
     async def run() -> None:
+        await release_sweeper.start()
+        await asyncio.sleep(0.01)  # the boot read
+        store.calls.clear()
         idle(clock, tracker)
-        release_sweeper.schedule(rows)
-        clock.now += 7_200
-        assert await release_sweeper.run_due() == 3
+        release_sweeper.schedule(rows)  # wakes the running loop
+        await asyncio.sleep(0.05)
         assert len(chain.releases) == 3
         assert store.calls == []
         assert release_sweeper.snapshot()["held_writes"] == 3
-        await release_sweeper.stop()  # idle: nothing flushed at shutdown either
-        assert store.calls == []
-        tracker.note()  # one meaningful request
-        await release_sweeper._flush()
+        tracker.note()  # one meaningful request: the listener wakes the loop
+        await asyncio.sleep(0.05)
+        await release_sweeper.stop()
 
     asyncio.run(run())
     assert [args[2] for args in store.cas()] == ["released"] * 3
     assert release_sweeper.snapshot()["held_writes"] == 0
+
+
+def test_stop_while_idle_writes_nothing(world) -> None:
+    clock, chain, store, tracker = world
+    rows = with_holds(chain, store, chain_hold(0))
+
+    async def run() -> None:
+        idle(clock, tracker)
+        release_sweeper.schedule(rows)
+        await release_sweeper.run_due()
+        await release_sweeper.stop()
+
+    asyncio.run(run())
+    assert len(chain.releases) == 1 and store.calls == []
+
+
+def test_the_loop_sleeps_until_the_soonest_hold_is_due(world) -> None:
+    clock, chain, store, tracker = world
+    hold = chain_hold(0, release_after=int(NOW) - 15 + 1)  # due one second from now
+    rows = with_holds(chain, store, hold)
+
+    async def run() -> None:
+        await release_sweeper.start()
+        await asyncio.sleep(0.01)
+        release_sweeper.schedule(rows)
+        await asyncio.sleep(0.05)
+        assert chain.releases == []  # waiting on the timeout, not polling
+        clock.now += 1
+        await asyncio.sleep(1.1)  # the real wait_for timeout fires
+        await release_sweeper.stop()
+
+    asyncio.run(run())
+    assert chain.releases == [hold.hold_id]
 
 
 def test_the_activity_listener_wakes_the_loop_only_for_held_work(world) -> None:
@@ -585,3 +619,77 @@ def test_a_store_outage_keeps_the_write_for_the_next_request(world) -> None:
     asyncio.run(run())
     assert release_sweeper.snapshot()["held_writes"] == 0
     assert store.rows[(XLM, rows[0].hold_id_hex)].state == "released"
+
+
+def test_a_settled_authorization_with_an_unreadable_hold_is_retried_not_half_recorded(world) -> None:
+    clock, chain, store, tracker = world
+    holds = [chain_hold(0, release_after=int(NOW) + 86_400), chain_hold(1, release_after=int(NOW) + 86_400)]
+    for h in holds:
+        chain.holds[h.hold_id] = h
+    got: list[list[escrow_v3.Hold]] = []
+
+    async def on_settled(found: list[escrow_v3.Hold]) -> None:
+        got.append(found)
+
+    chain.auth = escrow_v3.V3Authorization(
+        payer=PAYER, label="pln_0a1b2c3d", max_amount=1, spent=0, expires_at=0, revoked=False, settled=True, holds=2
+    )
+    real_read = chain.read_hold
+    flaky = {"left": 1}
+
+    def read_hold(contract: str, hold_id: bytes) -> escrow_v3.Hold | None:
+        if hold_id == holds[1].hold_id and flaky["left"]:
+            flaky["left"] -= 1
+            raise RuntimeError("rpc blip")
+        return real_read(contract, hold_id)
+
+    escrow_v3.read_hold = read_hold  # type: ignore[assignment]
+
+    async def run() -> None:
+        tracker.note()
+        release_sweeper.check_settle_later(XLM, AUTH.hex(), "task", on_settled)
+        clock.now += 60
+        await release_sweeper.run_due()
+        assert got == []
+        clock.now += 240
+        await release_sweeper.run_due()
+
+    asyncio.run(run())
+    assert [[h.index for h in found] for found in got] == [[0, 1]]
+
+
+def test_a_write_that_keeps_failing_is_dropped_so_later_ones_go_out(world) -> None:
+    clock, chain, store, tracker = world
+    wrote: list[str] = []
+
+    async def broken() -> None:
+        raise ValueError("not a store error")
+
+    async def fine() -> None:
+        wrote.append("fine")
+
+    async def run() -> None:
+        idle(clock, tracker)
+        await release_sweeper.write_when_active("broken", broken)
+        await release_sweeper.write_when_active("fine", fine)
+        tracker.note()
+        for _ in range(release_sweeper.MAX_WRITE_FAILURES):
+            await release_sweeper._flush()
+
+    asyncio.run(run())
+    assert wrote == ["fine"]
+    assert release_sweeper.snapshot()["held_writes"] == 0
+
+
+def test_a_disputed_hold_without_an_adopter_leaves_the_row_alone(world) -> None:
+    clock, chain, store, tracker = world
+    rows = with_holds(chain, store, chain_hold(0))
+    chain.holds[chain_hold(0).hold_id] = chain_hold(0, state="disputed")
+
+    async def run() -> None:
+        release_sweeper.schedule(rows)
+        await release_sweeper.run_due()
+
+    asyncio.run(run())
+    assert store.cas() == []
+    assert release_sweeper._state.disputed
