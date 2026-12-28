@@ -693,8 +693,12 @@ def _rep_cache_key(agent_id: str) -> str:
     return f"repstate:{agent_id}"
 
 
-async def _read_state(ledger: str, agent_id: str) -> dict[str, Any]:
+async def _read_state(ledger: str, agent_id: str, *, absent_is_zero: bool = False) -> dict[str, Any]:
     """One `rep_state` read of `agent_id` on `ledger`, checked. Raises on failure.
+
+    `absent_is_zero` is the legacy side of a merged read (OD-E25): an empty
+    answer there means the frozen ledger holds nothing for the agent, which is
+    zero evidence, not a failed read.
 
     load_source=False: a view read needs no sequence number, so the
     load_account hop is skipped and each read is ONE round trip, not two
@@ -707,6 +711,8 @@ async def _read_state(ledger: str, agent_id: str) -> dict[str, Any]:
         _read_pool(),
         partial(sc.simulate_read, ledger, "rep_state", [sc.sym(agent_id)], load_source=False),
     )
+    if raw is None and absent_is_zero:
+        return dict(_ZERO_STATE)
     # Refused HERE, inside the cache's producer, so the cache records a
     # failure — negatively cached for its short window and retried after it —
     # rather than storing the bad payload as a success that every hit then
@@ -715,6 +721,78 @@ async def _read_state(ledger: str, agent_id: str) -> dict[str, Any]:
     # refused the same way.
     _checked_state(raw)
     return raw
+
+
+_ZERO_STATE: dict[str, int] = dict.fromkeys(_STATE_FIELDS, 0)
+
+
+def _legacy_cache_key(agent_id: str) -> str:
+    """The inner cache key for the legacy ledger's side of a merged read.
+
+    Only ever read through the merged key's producer (`_merged_state`), so
+    `_read_rep`, `_stale_info` and `invalidate_rep` still know one key per
+    agent and stale, superseded and degraded handling work unchanged.
+    """
+    return f"repstate:legacy:{agent_id}"
+
+
+def _merge_states(legacy: Any, v3: Any) -> dict[str, int]:
+    """Add two ledgers' decayed states field by field (R-05: plain sums).
+
+    Both `rep_state` views decay to the same now on the same weekly epoch, so
+    the decayed sums add; `count` and `disputed` are lifetime counters and add
+    as they are. Each side is checked, and so is the sum, before it is scored.
+    """
+    a = _checked_state(legacy)
+    b = _checked_state(v3)
+    merged = {field: x + y for field, x, y in zip(_STATE_FIELDS, a, b, strict=True)}
+    _checked_state(merged)
+    return merged
+
+
+async def _legacy_state(agent_id: str) -> dict[str, Any]:
+    """The legacy ledger's side of a merged read, by OD-E25's rule.
+
+    An agent the legacy ledger holds nothing for reads as zero, and an
+    archived entry is no failure (simulation reads it). A read that fails
+    serves the last legacy value stored, at any age: that ledger is frozen, so
+    an old read of it is still its answer — unless a legacy rating has landed
+    since (the entry is superseded), or none was ever stored. Then the whole
+    read fails and takes the stale-then-degraded path.
+    """
+    from ..stellar import cache as rcache
+    from ..stellar import client as sc
+
+    key = _legacy_cache_key(agent_id)
+    producer = partial(_read_state, sc.contract_ids().reputation_ledger, agent_id, absent_is_zero=True)
+    try:
+        state: dict[str, Any] = await rcache.get_or_set(key, settings.reputation_read_ttl_seconds, producer)
+    except Exception:
+        last = rcache.last_stored(key)
+        if last is None or last.superseded:
+            raise
+        return dict(last.value)
+    return state
+
+
+async def _merged_state(agent_id: str) -> dict[str, int]:
+    """Both ledgers' evidence for one agent, summed. Raises when either fails.
+
+    A v3 failure always fails the read: a half-merged score would understate
+    an agent with evidence there, which is worse than a stale one. The two
+    reads run together, so a cold merge costs one read's latency, not two.
+    """
+    sides: tuple[dict[str, Any] | BaseException, dict[str, Any] | BaseException] = await asyncio.gather(
+        _legacy_state(agent_id),
+        _read_state(settings.reputation_ledger_v3.strip(), agent_id),
+        return_exceptions=True,
+    )
+    legacy, v3 = sides
+    if isinstance(v3, BaseException):
+        raise v3
+    if isinstance(legacy, BaseException):
+        raise legacy
+    return _merge_states(legacy, v3)
 
 
 async def _read_rep(agent_id: str) -> tuple[RepInfo, str | None]:
@@ -732,7 +810,12 @@ async def _read_rep(agent_id: str) -> tuple[RepInfo, str | None]:
     from ..stellar import cache as rcache
     from ..stellar import client as sc
 
-    _read = partial(_read_state, sc.contract_ids().reputation_ledger, agent_id)
+    # With ledger v3 set the one cached state is the merged one (OD-E13);
+    # unset, it is the legacy read exactly as before.
+    if settings.reputation_ledger_v3.strip():
+        _read = partial(_merged_state, agent_id)
+    else:
+        _read = partial(_read_state, sc.contract_ids().reputation_ledger, agent_id)
 
     try:
         state = await rcache.get_or_set(_rep_cache_key(agent_id), settings.reputation_read_ttl_seconds, _read)
@@ -992,7 +1075,7 @@ def _notify_change(agent_id: str) -> None:
             logger.warning("reputation change listener failed for %s: %s", agent_id, _describe(e))
 
 
-def invalidate_rep(agent_id: str) -> None:
+def invalidate_rep(agent_id: str, *, ledger: Literal["legacy", "v3"] = "legacy") -> None:
     """Retire the cached rep_state for one agent, so the next read goes back
     to the ledger.
 
@@ -1029,9 +1112,15 @@ def invalidate_rep(agent_id: str) -> None:
     `_read_rep`. Nothing downstream memoises a RepInfo — every decompose takes
     a fresh `fetch_reps` snapshot, and the stamps on a plan already stored
     record what THAT plan was judged on, not a score anything reuses.
+
+    `ledger` names where the rating landed. A legacy rating (a v2 run, a v2
+    dispute rating) also retires the merged read's inner legacy entry, so its
+    long TTL can never hide it; a ledger v3 rating leaves that entry alone.
     """
     from ..stellar import cache as rcache
 
     rcache.invalidate(_rep_cache_key(agent_id))
+    if ledger == "legacy":
+        rcache.invalidate(_legacy_cache_key(agent_id))
     _schedule_refresh(agent_id)
     _notify_change(agent_id)
