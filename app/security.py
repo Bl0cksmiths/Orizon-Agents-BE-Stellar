@@ -170,6 +170,7 @@ def _configured_secrets() -> tuple[str, ...]:
     recognises — only the exact-value pass can catch it.
     `channel_account_secrets` is a comma-joined list: masked whole, and each
     entry on its own, since a channel's secret is logged without its neighbours.
+    `arbiter_signing_key` (S2-30) may be a mnemonic too.
     """
     values = (
         settings.openai_api_key,
@@ -179,6 +180,7 @@ def _configured_secrets() -> tuple[str, ...]:
         settings.stellar_signing_key,
         settings.channel_account_secrets,
         *settings.channel_secret_list(),
+        settings.arbiter_signing_key,
         settings.pdax_password,
         settings.pdax_otp_secret,
         settings.pdax_webhook_secret,
@@ -724,6 +726,29 @@ async def require_adjudicator(
     )
     if not settings.dispute_refunds_enabled:
         raise HTTPException(status_code=503, detail="dispute_refunds_disabled")
+
+
+async def require_arbiter(
+    x_api_key: Annotated[str | None, Security(_operator_key_scheme)] = None,
+) -> None:
+    """The operator key, then the escrow v3 arbiter key — the resolve route FAILS CLOSED.
+
+    A v3 resolve pays a disputed hold out on chain, split between the buyer
+    and the operator, signed by ARBITER_SIGNING_KEY. It moves no platform
+    money, so the v2 refund switch does not gate it (OD-E5): the contract
+    bounds the refund by the hold. What gates it is the same key check as
+    `require_adjudicator`, KEY FIRST (D-052), and then whether this deployment
+    can sign as the arbiter at all:
+
+    * a key is configured and the header is missing or wrong -> 401
+      `invalid_api_key`;
+    * no key is configured -> 503 `adjudication_not_configured`;
+    * the key matched and ARBITER_SIGNING_KEY is unset -> 503
+      `arbiter_not_configured`.
+    """
+    check_operator_key(x_api_key, unconfigured="adjudication_not_configured", log_unconfigured=None)
+    if not settings.arbiter_signing_key:
+        raise HTTPException(status_code=503, detail="arbiter_not_configured")
 
 
 # ── CORS origins ────────────────────────────────────────────────

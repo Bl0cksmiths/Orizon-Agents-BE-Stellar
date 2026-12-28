@@ -5,7 +5,10 @@ so the Week 2 merit run can happen on v2) and its `authd` was read and names a
 payer who is neither the agent's owner (OD-B6, self-pay) nor any wallet on the
 team register (S11-F: team wallets count in metrics, never toward promotion).
 A charge whose authorization was never read has an unknown payer and is not
-counted: fail closed.
+counted: fail closed. On escrow v3 (OD-E18) a job counts once a hold of it
+is paid out — released, or resolved with something paid — and its payer is
+read from that hold's `held`; a v3 resolve that refunds anything is an upheld
+dispute.
 
 Jobs count from the later of the agent's `since` (entering canary) and its
 last upheld dispute (S11-C), so an upheld dispute does not lock the agent in
@@ -36,6 +39,7 @@ from app.state import state
 
 ESCROW = "CCNO5TENCK3EK532I3OZLZ63323FEEULPAKJ74CUP3JZK3XQINRQ5VC4"
 LEDGER = "CDCSOBEVZUPQZV5GV4D6KYHZCLNGW2KXY74RUHSZ3EZUXF34DPW422ZT"
+ESCROW_V3 = "CDLGVMX3U3VPZOWYVPVGBIRYNRETV5W7J5WVXL2BDZSNXQAAVEHHB2NY"
 # Synthetic wallets: the repo is public, so no real outside wallet goes in a fixture.
 BUYER = Keypair.from_raw_ed25519_seed(bytes(range(5, 37))).public_key
 OWNER = Keypair.from_raw_ed25519_seed(bytes(range(6, 38))).public_key
@@ -73,6 +77,24 @@ def job(n: int, *, payer: str | None = BUYER, at: float = NOW - DAY, agent: str 
         [] if payer is None else [_event(ESCROW, "escrow_v2", ("authd", "pln_p"), [auth, payer, 4_800_000], at, None)]
     )
     rows.append(_event(ESCROW, "escrow_v2", ("charged", agent), ["00" * 32, auth, 240_000, f"job{n}"], at, agent))
+    return rows
+
+
+def v3_job(
+    n: int, *, payer: str | None = BUYER, at: float = NOW - DAY, refund: int | None = None
+) -> list[ChainEventRow]:
+    """One step paid on escrow v3: its `held` (unless `payer` is None, never read),
+    then a `released` at `at`, or a `resolved` refunding `refund` of 240,000."""
+    hold = f"{n:064x}"
+    rows = []
+    if payer is not None:
+        data = [hold, "ab" * 32, f"job{n}", OWNER, payer, 240_000, int(at)]
+        rows.append(_event(ESCROW_V3, "escrow_v3", ("v3", "held", AGENT), data, at - DAY, AGENT))
+    if refund is None:
+        rows.append(_event(ESCROW_V3, "escrow_v3", ("v3", "released", AGENT), [hold, OWNER, 240_000], at, AGENT))
+    else:
+        data = [hold, refund, 240_000 - refund, "cd" * 32]
+        rows.append(_event(ESCROW_V3, "escrow_v3", ("v3", "resolved", AGENT), data, at, AGENT))
     return rows
 
 
@@ -160,6 +182,23 @@ def test_a_rating_that_is_not_a_dispute_is_not_an_upheld_dispute(with_store):
     rating = _event(LEDGER, "ledger_v2", ("rated", AGENT), [90, 1_200_000, "ab" * 16, "delivery"], NOW - DAY, AGENT)
 
     assert _count(with_store, *job(1, at=NOW - 2 * DAY), rating).last_upheld_at is None
+
+
+def test_released_v3_holds_paid_by_an_outside_buyer_count(with_store):
+    rows = [*v3_job(1), *v3_job(2, payer=OWNER), *v3_job(3, payer=TEAM), *v3_job(4, payer=None), *job(5)]
+
+    assert _count(with_store, *rows, excluded=frozenset({OWNER, TEAM})) == SettledSince(jobs=2, last_upheld_at=None)
+
+
+def test_a_rejected_v3_dispute_is_a_paid_job_and_not_upheld(with_store):
+    assert _count(with_store, *v3_job(1, refund=0)) == SettledSince(jobs=1, last_upheld_at=None)
+
+
+def test_a_v3_refund_is_an_upheld_dispute(with_store):
+    refund_at = NOW - 2 * DAY
+    rows = [*v3_job(1, at=NOW - 3 * DAY), *v3_job(2, at=refund_at, refund=240_000), *v3_job(3, at=NOW - DAY)]
+
+    assert _count(with_store, *rows) == SettledSince(jobs=1, last_upheld_at=refund_at)
 
 
 # ── evaluate_promotion ──────────────────────────────────────────

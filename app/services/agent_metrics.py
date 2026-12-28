@@ -218,15 +218,18 @@ class MetricsStore(Protocol):
         """One agent's signals from `since`, as of `now`; nothing is written.
 
         Settled work counts only charges whose `authd` names a payer other than
-        `owner`; with no `owner`, none (self-pay cannot be ruled out).
+        `owner`, and v3 holds paid out whose `held` does (OD-E18); with no
+        `owner`, none (self-pay cannot be ruled out).
         """
         ...
 
     async def settled_since(self, agent_id: str, *, since: float, excluded_payers: frozenset[str]) -> SettledSince:
-        """An agent's distinct v2 jobs charged from `since` and after its last upheld dispute (S2-11).
+        """An agent's distinct paid jobs from `since` and after its last upheld dispute (S2-11).
 
-        A job counts only when its `authd` was read and names a payer outside
-        `excluded_payers`; an unread payer is not counted (fail closed).
+        A v2 job counts at its `charged`, a v3 one when a hold of it is paid out
+        (OD-E18). Either counts only when its payer was read (`authd`, `held`)
+        and is outside `excluded_payers`; an unread payer is not counted (fail
+        closed). A v3 refund is an upheld dispute, as a v2 `dispute` rating is.
         """
         ...
 
@@ -365,9 +368,13 @@ class InMemoryMetricsStore:
                 if c.kind == "escrow_v2" and c.topic[0] == "charged" and self._paid_by_other(c, owner):
                     jobs.add(_text(c.data[3]))
                     stroops += int(c.data[2])
-        disputes = sum(
-            1 for e in events if e.kind == "ledger_v2" and e.topic[0] == "rated" and _text(e.data[3]) == "dispute"
-        )
+                elif _v3_paid_out(c):
+                    hold = self._held_for(c)
+                    if hold is not None and _v3_payer_counts(hold, frozenset({owner})):
+                        jobs.add(_text(hold.data[2]))
+                        stroops += int(c.data[2])
+        upheld = sum(1 for e in events if _upheld(e))
+        disputes = sum(1 for e in events if _dispute_seen(e))
         return AgentMetrics(
             agent_id=agent_id,
             window_days=WINDOW_DAYS,
@@ -376,7 +383,7 @@ class InMemoryMetricsStore:
             fail_by_class=fail_by_class,
             # percentile_disc(0.9): the smallest value with at least 90% at or below it.
             p90_ms=latencies[math.ceil(0.9 * len(latencies)) - 1] if latencies else None,
-            upheld_disputes=disputes,
+            upheld_disputes=upheld,
             disputes=disputes,
             settled_jobs=len(jobs),
             settled_stroops=stroops,
@@ -387,19 +394,18 @@ class InMemoryMetricsStore:
 
     async def settled_since(self, agent_id: str, *, since: float, excluded_payers: frozenset[str]) -> SettledSince:
         mine = [e for e in self.events.values() if e.agent_id == agent_id]
-        upheld = [
-            e.at for e in mine if e.kind == "ledger_v2" and e.topic[0] == "rated" and _text(e.data[3]) == "dispute"
-        ]
+        upheld = [e.at for e in mine if _upheld(e)]
         last_upheld = max(upheld) if upheld else None
-        jobs = {
-            _text(c.data[3])
-            for c in mine
-            if c.kind == "escrow_v2"
-            and c.topic[0] == "charged"
-            and c.at >= since
-            and (last_upheld is None or c.at > last_upheld)
-            and self._paid_by_none_of(c, excluded_payers)
-        }
+        jobs: set[str] = set()
+        for c in mine:
+            if c.at < since or (last_upheld is not None and c.at <= last_upheld):
+                continue
+            if c.kind == "escrow_v2" and c.topic[0] == "charged" and self._paid_by_none_of(c, excluded_payers):
+                jobs.add(_text(c.data[3]))
+            elif _v3_paid_out(c):
+                hold = self._held_for(c)
+                if hold is not None and _v3_payer_counts(hold, excluded_payers):
+                    jobs.add(_text(hold.data[2]))
         return SettledSince(jobs=len(jobs), last_upheld_at=last_upheld)
 
     async def touch_liveness(
@@ -432,6 +438,20 @@ class InMemoryMetricsStore:
         }
         return bool(payers) and not payers & excluded
 
+    def _held_for(self, paid: ChainEventRow) -> ChainEventRow | None:
+        """The `held` of the hold `paid` pays out, read on the same escrow for the same agent, or None."""
+        return next(
+            (
+                h
+                for h in self.events.values()
+                if h.contract == paid.contract
+                and h.agent_id == paid.agent_id
+                and h.topic[:2] == ("v3", "held")
+                and _text(h.data[0]) == _text(paid.data[0])
+            ),
+            None,
+        )
+
     def _put_row(self, row: AgentMetrics) -> None:
         self.metrics[row.agent_id] = row
         self.metrics.move_to_end(row.agent_id)
@@ -449,6 +469,42 @@ def _later(a: float | None, b: float | None) -> float | None:
     if b is None:
         return a
     return max(a, b)
+
+
+# The two escrow v3 kinds the ingester files events under (XLM and USDC).
+_ESCROW_V3_KINDS = frozenset({"escrow_v3", "escrow_v3_usdc"})
+
+
+def _v3_event(e: ChainEventRow, name: str) -> bool:
+    return e.kind in _ESCROW_V3_KINDS and e.topic[:2] == ("v3", name)
+
+
+def _v3_paid_out(e: ChainEventRow) -> bool:
+    """A v3 `released`, or a `resolved` that paid the operator something: both carry the paid amount at data[2]."""
+    return _v3_event(e, "released") or (_v3_event(e, "resolved") and _positive(e.data[2]))
+
+
+def _v3_payer_counts(hold: ChainEventRow, excluded: frozenset[str]) -> bool:
+    """Whether a `held`'s payer (data[4]) is outside `excluded` and is not the owner it records (data[3])."""
+    payer = _text(hold.data[4])
+    return payer not in excluded and payer != _text(hold.data[3])
+
+
+def _upheld(e: ChainEventRow) -> bool:
+    """A v2 `dispute` rating, or a v3 `resolved` that refunded the payer anything (data[1])."""
+    if e.kind == "ledger_v2":
+        return e.topic[0] == "rated" and _text(e.data[3]) == "dispute"
+    return _v3_event(e, "resolved") and _positive(e.data[1])
+
+
+def _dispute_seen(e: ChainEventRow) -> bool:
+    """A v2 `dispute` rating (only upheld ones reach the chain), or a v3 `disputed`."""
+    return (e.kind == "ledger_v2" and _upheld(e)) or _v3_event(e, "disputed")
+
+
+def _positive(value: Any) -> bool:
+    """Postgres `data->n > '0'::jsonb` for the number the contract always writes there: above zero."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _text(value: Any) -> str:
@@ -658,45 +714,93 @@ SELECT COALESCE(jsonb_object_agg(failure_class, n), '{}'::jsonb)::text
   FROM (SELECT failure_class, count(*) AS n FROM dispatch_outcomes
          WHERE agent_id = $1 AND at >= $2 AND outcome = 'failed' GROUP BY failure_class) f
 """
-# v2 settled work (OD-B6): a `charged` (data: receipt, auth id, amount, job)
-# counts only when an `authd` for its auth id (data: auth id, payer, amount)
-# was read on the same contract and names a payer other than the owner. A
-# charge whose authd was never read is not counted: fail closed.
-_DERIVE_SETTLED_SQL = """
-SELECT count(DISTINCT c.data->>3) AS jobs, COALESCE(sum((c.data->>2)::numeric), 0) AS stroops
-  FROM chain_events c
- WHERE c.kind = 'escrow_v2' AND c.agent_id = $1 AND c.topic[1] = 'charged' AND c.at >= $2
-   AND EXISTS (SELECT 1 FROM chain_events a
-                WHERE a.contract = c.contract AND a.topic[1] = 'authd' AND a.data->>0 = c.data->>1)
-   AND NOT EXISTS (SELECT 1 FROM chain_events a
-                    WHERE a.contract = c.contract AND a.topic[1] = 'authd' AND a.data->>0 = c.data->>1
-                      AND a.data->>1 = $3)
+
+
+# Escrow v3 paid work (OD-E18): a hold paid out to its operator, either a
+# `released` (data: hold, owner, amount) or a `resolved` (data: hold, refund,
+# paid, reason hash) that paid anything; both carry the paid amount at
+# data[2]. Its job and payer come from the hold's `held` (data: hold, auth,
+# job, owner, payer, amount, release_after), read on the same escrow for the
+# same agent: one hold id can exist on both v3 escrows. A payout whose `held`
+# was never read has an unknown payer and is not counted (fail closed), nor is
+# one whose payer is the owner the hold itself records, nor one whose payer
+# `payer_excluded` names. Amounts are compared as JSON (`data->2 >
+# '0'::jsonb`), never cast in a WHERE, so a row of another shape can never
+# fail the statement. Rows: (job, stroops, at); the caller applies its window.
+def _v3_paid_out_sql(payer_excluded: str) -> str:
+    return f"""
+    SELECT h.data->>2 AS job, (c.data->>2)::numeric AS stroops, c.at
+      FROM chain_events c
+      JOIN chain_events h
+        ON h.contract = c.contract AND h.kind = c.kind AND h.agent_id = c.agent_id
+       AND h.topic[1] = 'v3' AND h.topic[2] = 'held' AND h.data->>0 = c.data->>0
+     WHERE c.kind IN ('escrow_v3', 'escrow_v3_usdc') AND c.agent_id = $1 AND c.topic[1] = 'v3'
+       AND (c.topic[2] = 'released' OR (c.topic[2] = 'resolved' AND c.data->2 > '0'::jsonb))
+       AND h.data->>4 <> h.data->>3 AND NOT ({payer_excluded})"""
+
+
+# Settled work (OD-B6), v2 and v3 together. A v2 `charged` (data: receipt,
+# auth id, amount, job) counts only when an `authd` for its auth id (data:
+# auth id, payer, amount) was read on the same contract and names a payer
+# other than the owner. A charge whose authd was never read is not counted:
+# fail closed. A v3 payout counts by the rule above, against the same owner.
+_DERIVE_SETTLED_SQL = f"""
+WITH paid AS (
+    SELECT c.data->>3 AS job, (c.data->>2)::numeric AS stroops
+      FROM chain_events c
+     WHERE c.kind = 'escrow_v2' AND c.agent_id = $1 AND c.topic[1] = 'charged' AND c.at >= $2
+       AND EXISTS (SELECT 1 FROM chain_events a
+                    WHERE a.contract = c.contract AND a.topic[1] = 'authd' AND a.data->>0 = c.data->>1)
+       AND NOT EXISTS (SELECT 1 FROM chain_events a
+                        WHERE a.contract = c.contract AND a.topic[1] = 'authd' AND a.data->>0 = c.data->>1
+                          AND a.data->>1 = $3)
+    UNION ALL
+    SELECT v3.job, v3.stroops FROM ({_v3_paid_out_sql("h.data->>4 = $3")}) v3 WHERE v3.at >= $2
+)
+SELECT count(DISTINCT job) AS jobs, COALESCE(sum(stroops), 0) AS stroops FROM paid
 """
-# v2 disputes are off-chain; only an upheld one reaches the ledger, as a
-# `rated` (data: score, amount, job, kind) of kind `dispute`.
-_DERIVE_DISPUTES_SQL = """
-SELECT count(*) FROM chain_events
- WHERE kind = 'ledger_v2' AND agent_id = $1 AND topic[1] = 'rated' AND data->>3 = 'dispute' AND at >= $2
+# An upheld dispute. v2 disputes are off-chain; only an upheld one reaches the
+# ledger, as a `rated` (data: score, amount, job, kind) of kind `dispute`. A
+# v3 dispute is upheld when its `resolved` refunded the payer anything
+# (data[1]); a rejected one (0 bps) is not. Ledger v3 events are S2-33's.
+_UPHELD_EVENT_SQL = """
+    ((kind = 'ledger_v2' AND topic[1] = 'rated' AND data->>3 = 'dispute')
+     OR (kind IN ('escrow_v3', 'escrow_v3_usdc') AND topic[1] = 'v3' AND topic[2] = 'resolved'
+         AND data->1 > '0'::jsonb))"""
+# Disputes seen and upheld. On v2 every dispute seen is upheld (only those
+# reach the chain); a v3 dispute is seen at its `disputed`.
+_DERIVE_DISPUTES_SQL = f"""
+SELECT count(*) FILTER (WHERE {_UPHELD_EVENT_SQL}) AS upheld,
+       count(*) FILTER (WHERE kind = 'ledger_v2' OR topic[2] = 'disputed') AS disputes
+  FROM chain_events
+ WHERE agent_id = $1 AND at >= $2
+   AND ({_UPHELD_EVENT_SQL}
+        OR (kind IN ('escrow_v3', 'escrow_v3_usdc') AND topic[1] = 'v3' AND topic[2] = 'disputed'))
 """
-# Promotion (S2-11): distinct v2 jobs charged to the agent from $2 and after
-# its last upheld dispute, each authorized (authd read) by a payer outside $3
-# — the owner and the team register. Same fail-closed authd rule as
+# Promotion (S2-11): distinct jobs paid to the agent from $2 and after its
+# last upheld dispute, v2 and v3 alike, each paid by a payer outside $3 — the
+# owner and the team register. Same fail-closed payer rules as
 # _DERIVE_SETTLED_SQL, with a set of excluded payers rather than one and no
-# 30-day window: promotion counts from entering canary.
-_SETTLED_SINCE_SQL = """
+# 30-day window: promotion counts from entering canary. A v3 job counts once a
+# hold of it is paid out, so after its 24 h dispute window (OD-E18).
+_SETTLED_SINCE_SQL = f"""
 WITH upheld AS (
-    SELECT max(at) AS at FROM chain_events
-     WHERE kind = 'ledger_v2' AND agent_id = $1 AND topic[1] = 'rated' AND data->>3 = 'dispute'
+    SELECT max(at) AS at FROM chain_events WHERE agent_id = $1 AND {_UPHELD_EVENT_SQL}
+), paid AS (
+    SELECT c.data->>3 AS job, c.at
+      FROM chain_events c
+     WHERE c.kind = 'escrow_v2' AND c.agent_id = $1 AND c.topic[1] = 'charged'
+       AND EXISTS (SELECT 1 FROM chain_events a
+                    WHERE a.contract = c.contract AND a.topic[1] = 'authd' AND a.data->>0 = c.data->>1)
+       AND NOT EXISTS (SELECT 1 FROM chain_events a
+                        WHERE a.contract = c.contract AND a.topic[1] = 'authd' AND a.data->>0 = c.data->>1
+                          AND a.data->>1 = ANY($3::text[]))
+    UNION ALL
+    SELECT v3.job, v3.at FROM ({_v3_paid_out_sql("h.data->>4 = ANY($3::text[])")}) v3
 )
 SELECT (SELECT at FROM upheld) AS last_upheld_at,
-       (SELECT count(DISTINCT c.data->>3) FROM chain_events c
-         WHERE c.kind = 'escrow_v2' AND c.agent_id = $1 AND c.topic[1] = 'charged' AND c.at >= $2
-           AND c.at > COALESCE((SELECT at FROM upheld), '-Infinity'::double precision)
-           AND EXISTS (SELECT 1 FROM chain_events a
-                        WHERE a.contract = c.contract AND a.topic[1] = 'authd' AND a.data->>0 = c.data->>1)
-           AND NOT EXISTS (SELECT 1 FROM chain_events a
-                            WHERE a.contract = c.contract AND a.topic[1] = 'authd' AND a.data->>0 = c.data->>1
-                              AND a.data->>1 = ANY($3::text[]))) AS jobs
+       (SELECT count(DISTINCT job) FROM paid
+         WHERE at >= $2 AND at > COALESCE((SELECT at FROM upheld), '-Infinity'::double precision)) AS jobs
 """
 _SELECT_CURSORS_SQL = "SELECT contract, last_ledger, paging_token, updated_at FROM chain_cursor"
 _COUNT_EVENTS_SQL = "SELECT count(*) FROM chain_events WHERE contract = $1"
@@ -886,7 +990,7 @@ class PostgresMetricsStore:
             dispatch = await conn.fetchrow(_DERIVE_DISPATCHES_SQL, agent_id, since)
             failures = await conn.fetchval(_DERIVE_FAILURES_SQL, agent_id, since)
             settled = await conn.fetchrow(_DERIVE_SETTLED_SQL, agent_id, since, owner) if owner else None
-            disputes = int(await conn.fetchval(_DERIVE_DISPUTES_SQL, agent_id, since))
+            disputes = await conn.fetchrow(_DERIVE_DISPUTES_SQL, agent_id, since)
         return AgentMetrics(
             agent_id=agent_id,
             window_days=WINDOW_DAYS,
@@ -894,8 +998,8 @@ class PostgresMetricsStore:
             delivered=dispatch["delivered"],
             fail_by_class={str(k): int(v) for k, v in json.loads(failures).items()},
             p90_ms=dispatch["p90_ms"],
-            upheld_disputes=disputes,
-            disputes=disputes,
+            upheld_disputes=int(disputes["upheld"]),
+            disputes=int(disputes["disputes"]),
             settled_jobs=settled["jobs"] if settled else 0,
             settled_stroops=int(settled["stroops"]) if settled else 0,
             last_seen_at=dispatch["last_seen_at"],
