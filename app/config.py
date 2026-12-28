@@ -1284,6 +1284,7 @@ class Settings(BaseSettings):
             ("REPUTATION_MAX_RATING_WEIGHT_USDC", self.reputation_max_rating_weight_usdc, "USDC"),
             ("REPUTATION_MAX_RATING_TO_PRIOR_RATIO", self.reputation_max_rating_to_prior_ratio, "multiples"),
             ("REPUTATION_READ_TTL_SECONDS", self.reputation_read_ttl_seconds, "seconds"),
+            ("REPUTATION_LEGACY_READ_TTL_SECONDS", self.reputation_legacy_read_ttl_seconds, "seconds"),
         ):
             if not (math.isfinite(value) and value > 0):
                 faults.append(f"{name} is not a finite number of {unit} above zero")
