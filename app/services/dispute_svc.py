@@ -58,7 +58,7 @@ from ..config import settings
 from ..schemas import TraceLevel, TraceLine
 from ..state import state
 from ..trace_bus import bus
-from . import dispute_rating, escrow_v3, rating_writer, refund_reconcile, refund_svc, reputation_svc
+from . import dispute_rating, escrow_v3, rating_writer, refund_reconcile, refund_svc, release_sweeper, reputation_svc
 from . import external_binding as eb
 from .dispute_store import (
     DisputeRecord,
@@ -2071,6 +2071,7 @@ async def adopt_onchain_dispute(
             dispute_tx=open_tx,
             reason_hash_hex=reason_hash_hex,
         )
+    release_sweeper.note_disputed(row.escrow, row.hold_id_hex)
     existing = await store.find_dispute(row.job_id_hex, row.step_index)
     if existing is not None:
         return existing
@@ -2182,6 +2183,7 @@ async def _finish_resolved(
         credited_usdc=money.stroops_to_float(hold.refunded),
     )
     finished = _recorded(written, dispute.id, status)
+    release_sweeper.note_moved(row.escrow, row.hold_id_hex)
     resolved_row = await store.get_hold(row.escrow, row.hold_id_hex) or row
     for hook in list(ON_RESOLVED):
         try:
