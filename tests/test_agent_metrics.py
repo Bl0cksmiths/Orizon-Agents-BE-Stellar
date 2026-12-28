@@ -41,6 +41,7 @@ ESCROW = "CCNO5TENCK3EK532I3OZLZ63323FEEULPAKJ74CUP3JZK3XQINRQ5VC4"
 LEDGER = "CDCSOBEVZUPQZV5GV4D6KYHZCLNGW2KXY74RUHSZ3EZUXF34DPW422ZT"
 ESCROW_V3 = "CDLGVMX3U3VPZOWYVPVGBIRYNRETV5W7J5WVXL2BDZSNXQAAVEHHB2NY"
 ESCROW_V3_USDC = "CBU27OISDX3ESU7QZ576BOX5L7NTES4EBA34GXDI4P7NVAD5LXQJTUUX"
+LEDGER_V3 = "CBQGCYTDMRSWMZ3INFVGW3DNNZXXA4LSON2HK5TXPB4XU634PV7H6F3W"
 # Synthetic wallets: the repo is public, so no real outside wallet goes in a fixture.
 PAYER = Keypair.from_raw_ed25519_seed(bytes(range(32))).public_key
 OWNER = Keypair.from_raw_ed25519_seed(bytes(range(1, 33))).public_key
@@ -391,6 +392,34 @@ def test_resolved_with_refund_is_an_upheld_dispute(with_store: Any) -> None:
     m = with_store(body)
 
     assert (m.disputes, m.upheld_disputes) == (5, 3)
+
+
+def ledger_v3_disputed(hold: int, *, at: float = NOW - DAY + 60, agent: str = AGENT) -> ChainEventRow:
+    """A ledger v3 `disputed`: (hold, job, payer), recorded only for a refunded dispute (OD-E10)."""
+    return _event(LEDGER_V3, "ledger_v3", ("v3", "disputed", agent), [f"{hold:064x}", "ab" * 16, PAYER], at, agent)
+
+
+def test_a_ledger_v3_dispute_counts_once_beside_its_escrow_resolve(with_store: Any) -> None:
+    """Ledger v3's side of OD-E18 (S2-33): a `disputed` on ledger v3 is an
+    upheld dispute, counted once. When the escrow's refunding `resolved` for
+    the same hold was read, that already counts it; otherwise the ledger's
+    event does. The ledger's topics match the escrow's, so its kind decides."""
+
+    async def body(store: MetricsStore) -> AgentMetrics:
+        await put_events(
+            store,
+            disputed(1),
+            resolved(1, 240_000, 0),
+            ledger_v3_disputed(1),  # the same dispute: counted by the resolve
+            ledger_v3_disputed(2),  # the escrow's events for it were never read
+            ledger_v3_disputed(3, at=NOW - WINDOW_SECONDS - 1),  # before the window
+            ledger_v3_disputed(4, agent="agt_other"),
+        )
+        return await agent_metrics.refresh(AGENT, owner=OWNER, now=NOW)
+
+    m = with_store(body)
+
+    assert (m.disputes, m.upheld_disputes) == (2, 2)
 
 
 # ── owners ─────────────────────────────────────────────────────────────────
