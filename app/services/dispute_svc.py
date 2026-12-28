@@ -2056,14 +2056,21 @@ async def adopt_onchain_dispute(
     if row is None:
         logger.warning("v3 dispute on a hold this backend did not settle: hold=%s", hold.hold_id.hex()[:16])
         return None
-    await store.cas_hold_state(
-        row.escrow,
-        row.hold_id_hex,
-        expected=("held", "disputed"),
-        new="disputed",
-        dispute_tx=open_tx,
-        reason_hash_hex=reason_hash_hex,
+    # Written only when it adds something: a second adopt of one transaction
+    # (a DUPLICATE send polled on both requests, or the sweeper after the
+    # hook) leaves the row exactly as the first one did.
+    fills = (open_tx is not None and row.dispute_tx is None) or (
+        reason_hash_hex is not None and row.reason_hash_hex is None
     )
+    if row.state == "held" or (row.state == "disputed" and fills):
+        await store.cas_hold_state(
+            row.escrow,
+            row.hold_id_hex,
+            expected=("held", "disputed"),
+            new="disputed",
+            dispute_tx=open_tx,
+            reason_hash_hex=reason_hash_hex,
+        )
     existing = await store.find_dispute(row.job_id_hex, row.step_index)
     if existing is not None:
         return existing
