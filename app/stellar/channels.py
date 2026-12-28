@@ -362,13 +362,13 @@ def send_on_channel(
                 sent = server.send_transaction(envelope)
             except Exception as e:
                 raise sc.InFlightError(f"send failed: {e}", tx_hash) from e
-            if sent.status == SendTransactionStatus.PENDING:
+            if sent.status in sc._SEND_ACCEPTED:
                 ch.next_seq += 1  # consumed once it is included, landed or failed
+                if sent.status == SendTransactionStatus.DUPLICATE:
+                    span["duplicate"] = True
                 span["stage"] = "pending"
                 span["tx"] = sent.hash
                 return sent.hash, built_at
-            if sent.status not in sc._SEND_REFUSED:
-                raise sc.InFlightError(f"submit failed: {sent.error_result_xdr}", tx_hash)
             # Refused: the network holds nothing of it, so rebuilding is safe.
             refusal = _refusal(sent.status, sent.error_result_xdr)
             if refusal == "occupied":
