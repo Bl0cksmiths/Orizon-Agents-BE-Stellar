@@ -32,7 +32,7 @@ enforced in a handler is a rule the next handler forgets.
 `POST /disputes` returns **200**, not 201: no route in this API returns 201, and
 a `duplicate_dispute` answers with the dispute that already exists rather than
 minting a second one — so the location the 201 would advertise is not always
-new. That duplicate answer is why `_duplicate_envelope` exists; see it for why
+new. That duplicate answer is why `duplicate_envelope` exists; see it for why
 a 409 here carries a body the generic error envelope has no room for.
 """
 
@@ -446,6 +446,25 @@ class CreditPolicy(BaseModel):
         )
 
 
+class EscrowCreditPolicy(BaseModel):
+    """The terms a dispute on an escrow v3 run is decided under.
+
+    The step's payout is still held in the escrow, so a refund comes out of it
+    on chain, in the share the arbiter's `resolve` names (`refund_bps`), up to
+    the whole hold. There is no platform credit and no fixed fraction, so
+    `credited_fraction` is null rather than a number nobody would be paid.
+    `funded_by` is what `CreditPolicy`'s docstring promised: a widened answer
+    that is its own literal, so a client written for the platform's terms
+    refuses this one instead of misreading it.
+    """
+
+    credited_fraction: None = None
+    funded_by: Literal["escrow"] = "escrow"
+    adjudicated_by: Literal["arbiter"] = "arbiter"
+    # The contract caps `resolve` at 10,000 bps: all of the hold.
+    max_refund_bps: int = 10_000
+
+
 # Who a paid step's money went to: the platform treasury (a built-in agent,
 # ADR 0016) or an operator's wallet.
 PayeeRole = Literal["platform_treasury", "operator"]
@@ -691,7 +710,9 @@ class SettlementView(BaseModel):
     charge_tx: str | None
     proof_tx: str | None
     steps: list[SettlementStepView]
-    policy: CreditPolicy
+    # Escrow v2's platform credit, or escrow v3's arbiter-decided refund from
+    # the held payout; `funded_by` tells them apart.
+    policy: CreditPolicy | EscrowCreditPolicy
     # What every amount on this receipt is in, from the network config:
     # native XLM on testnet. Never assume USDC from the `*_usdc` field names.
     asset: AssetInfo = Field(default_factory=lambda: money.configured_asset() or money.UNKNOWN)
@@ -724,7 +745,7 @@ class SettlementView(BaseModel):
             charge_tx=record.charge_tx,
             proof_tx=record.proof_tx,
             steps=steps,
-            policy=CreditPolicy.in_force(fraction),
+            policy=EscrowCreditPolicy() if dispute_svc.is_v3_settlement(record) else CreditPolicy.in_force(fraction),
             totals=SettlementTotals.of(record, steps),
             escrow_version=3 if dispute_svc.is_v3_settlement(record) else None,
             escrow_contract=_run_escrow(holds),
@@ -783,7 +804,7 @@ def _refuse(exc: dispute_svc.DisputeError) -> HTTPException:
     for the same reason: this module must not hold a second opinion about
     whether a closed window is a 409.
 
-    The MESSAGE is dropped here, and `_refuse_buyer` is where it is not. The
+    The MESSAGE is dropped here, and `refuse_buyer` is where it is not. The
     adjudication refusals this builds quote things the buyer's side of the
     table should not read back — what a refund was capped at
     (`refund_svc.RefundRefused`'s message names `MAX_REFUND_USDC`), what state
@@ -794,7 +815,7 @@ def _refuse(exc: dispute_svc.DisputeError) -> HTTPException:
     return HTTPException(exc.status_code, exc.code)
 
 
-def _refuse_buyer(exc: dispute_svc.DisputeError) -> HTTPException:
+def refuse_buyer(exc: dispute_svc.DisputeError) -> HTTPException:
     """A refusal on one of the BUYER's routes, message and all.
 
     Everything `dispute_svc` refuses a buyer with is written for the buyer,
@@ -819,6 +840,12 @@ def _refuse_buyer(exc: dispute_svc.DisputeError) -> HTTPException:
     That ordering is the whole of the argument, so it is the thing to re-read
     before routing a new code through here: a refusal moved to before the
     signature check is a refusal whose message this function would publish.
+
+    Public because `routers/stellar.py`'s escrow v3 open_dispute build answers
+    the same service's refusals in the same envelope. Nobody signs there before
+    a refusal (the wallet signs the transaction afterwards), so a message on
+    that path may only state a rule or what the chain and `SettlementView`
+    already publish: the payer, the hold's state, its `release_after`.
     """
     return CodedHTTPException(exc.status_code, exc.code, exc.message, state=exc.state)
 
@@ -881,7 +908,7 @@ async def dispute_challenge(body: DisputeChallengeReq, request: Request) -> Disp
     try:
         nonce, expires_at = await dispute_svc.issue_dispute_challenge(body.job_id_hex, body.step_index)
     except dispute_svc.DisputeError as e:
-        raise _refuse_buyer(e) from None
+        raise refuse_buyer(e) from None
     # The nonce is a live single-use credential for its whole window: returned
     # to the caller, never written to a log — `bind_challenge`'s rule.
     logger.info("dispute challenge issued: job_id=%s step=%d", body.job_id_hex, body.step_index)
@@ -943,7 +970,7 @@ async def dispute_read_challenge(body: DisputeReadChallengeReq) -> DisputeReadCh
     try:
         nonce, expires_at = await dispute_read.issue_read_challenge(body.task_id)
     except dispute_svc.DisputeError as e:
-        raise _refuse_buyer(e) from None
+        raise refuse_buyer(e) from None
     logger.info("dispute read challenge issued: task_id=%s", body.task_id)
     return DisputeReadChallengeResponse(
         nonce=nonce,
@@ -972,12 +999,12 @@ async def dispute_read_grant(body: DisputeReadGrantReq) -> DisputeReadGrantRespo
         grant, expires_at = await dispute_read.grant_read(body.task_id, body.nonce, body.signature_b64)
     except dispute_svc.DisputeError as e:
         logger.warning("dispute read grant refused: task_id=%s reason=%s", body.task_id, e.code)
-        raise _refuse_buyer(e) from None
+        raise refuse_buyer(e) from None
     logger.info("dispute read grant issued: task_id=%s", body.task_id)
     return DisputeReadGrantResponse(grant=grant, expires_at=expires_at)
 
 
-def _duplicate_envelope(exc: dispute_svc.DisputeError, existing: DisputeRecord) -> JSONResponse:
+def duplicate_envelope(exc: dispute_svc.DisputeError, existing: DisputeRecord, *, free_text: bool) -> JSONResponse:
     """A 409 that still carries the dispute the caller already has.
 
     `app/main.py`'s exception handler builds every error body, and it has no
@@ -990,16 +1017,18 @@ def _duplicate_envelope(exc: dispute_svc.DisputeError, existing: DisputeRecord) 
     imported from `main`, which imports this module — the cycle is the reason,
     and `tests/test_dispute_api.py` pins the two shapes together so they cannot
     drift apart unnoticed.
+
+    `free_text` is the caller's to decide, because only the caller knows who
+    is asking: a route that verified the payer's signature hands the buyer
+    their own words back; `routers/stellar.py`'s open_dispute build, where the
+    payer is only claimed, withholds them as every public read does.
     """
     return JSONResponse(
         status_code=exc.status_code,
         content=DuplicateDisputeResponse(
             detail=exc.code,
             error={"code": exc.code, "message": exc.message, "request_id": request_id_var.get()},
-            # With its free text: only a caller whose wallet signature already
-            # verified as this settlement's payer gets this far, and the text
-            # is their own. They are the one party it was never withheld from.
-            dispute=DisputeResponse.of(existing, free_text=True),
+            dispute=DisputeResponse.of(existing, free_text=free_text),
         ).model_dump(),
     )
 
@@ -1029,7 +1058,7 @@ async def open_dispute(body: OpenDisputeReq) -> DisputeResponse | JSONResponse:
     unguarded: 4.03's resolution path calls the service, not this route.
 
     200, never 201, and never a second record: a repeat of a dispute already
-    raised is answered with the first one (see `_duplicate_envelope`), so a
+    raised is answered with the first one (see `duplicate_envelope`), so a
     buyer who double-submits or refreshes sees what they filed rather than an
     error they cannot act on.
     """
@@ -1050,8 +1079,11 @@ async def open_dispute(body: OpenDisputeReq) -> DisputeResponse | JSONResponse:
         # operator's log viewer.
         logger.warning("dispute refused: job_id=%s step=%d reason=%s", body.job_id_hex, body.step_index, e.code)
         if e.existing is not None:
-            return _duplicate_envelope(e, e.existing)
-        raise _refuse_buyer(e) from None
+            # With its free text: only a caller whose wallet signature already
+            # verified as this settlement's payer gets this far, and the text
+            # is their own. They are the one party it was never withheld from.
+            return duplicate_envelope(e, e.existing, free_text=True)
+        raise refuse_buyer(e) from None
     logger.info(
         "dispute opened: id=%s task_id=%s job_id=%s step=%d agent_id=%s charged_usdc=%s",
         record.id,
@@ -1546,7 +1578,9 @@ async def resolve_dispute(
     except dispute_svc.DisputeError as e:
         logger.warning("resolve refused: dispute_id=%s reason=%s", dispute_id, e.code)
         if e.existing is not None:
-            return _duplicate_envelope(e, e.existing)
+            # The arbiter's own keyed route: it reads the record whole, as its
+            # 200 does.
+            return duplicate_envelope(e, e.existing, free_text=True)
         raise _refuse(e) from None
     logger.info(
         "dispute resolved: id=%s job_id=%s task_id=%s step=%d status=%s refund_tx=%s",
