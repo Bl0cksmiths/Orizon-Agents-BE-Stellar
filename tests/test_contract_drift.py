@@ -265,12 +265,16 @@ def test_testnet_v3_ids_read_from_unprefixed_env_names() -> None:
         "ESCROW_V3_CONTRACT=CXLM\n"
         "ESCROW_V3_USDC_CONTRACT=CUSDC\n"
         "STELLAR_USDC_SAC=CSAC\n"
-        # S2-32's ledger id is not one this gate compares yet.
         "REPUTATION_LEDGER_V3=CLEDGER\n"
     )
 
     assert parse_env_example(text) == {
-        "testnet": {"payment_escrow_v3_xlm": "CXLM", "payment_escrow_v3_usdc": "CUSDC", "usdc_sac": "CSAC"}
+        "testnet": {
+            "payment_escrow_v3_xlm": "CXLM",
+            "payment_escrow_v3_usdc": "CUSDC",
+            "usdc_sac": "CSAC",
+            "reputation_ledger_v3": "CLEDGER",
+        }
     }
 
 
