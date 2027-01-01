@@ -111,6 +111,7 @@ def test_v3_ids_absent_until_configured(client, monkeypatch):
     monkeypatch.setattr(settings, "escrow_v3_contract", "")
     monkeypatch.setattr(settings, "escrow_v3_usdc_contract", "")
     monkeypatch.setattr(settings, "stellar_usdc_sac", "")
+    monkeypatch.setattr(settings, "reputation_ledger_v3", "")
 
     body = client.get("/api/stellar/network").json()
 
