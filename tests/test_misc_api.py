@@ -137,7 +137,11 @@ def test_v3_ids_reported_under_book_names(client, monkeypatch):
     assert contracts["payment_escrow_v3_xlm"] == V3_XLM
     assert contracts["payment_escrow_v3_usdc"] == V3_USDC
     assert contracts["reputation_ledger_v3"] == LEDGER_V3
-    assert set(contracts) == BASE_CONTRACTS | {"payment_escrow_v3_xlm", "payment_escrow_v3_usdc", "reputation_ledger_v3"}
+    assert set(contracts) == BASE_CONTRACTS | {
+        "payment_escrow_v3_xlm",
+        "payment_escrow_v3_usdc",
+        "reputation_ledger_v3",
+    }
 
 
 def test_one_v3_instance_is_reported_alone(client, monkeypatch):
