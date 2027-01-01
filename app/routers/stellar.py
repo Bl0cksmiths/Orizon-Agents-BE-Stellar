@@ -246,6 +246,7 @@ async def network() -> NetworkInfo:
     v3 = {
         "payment_escrow_v3_xlm": settings.escrow_v3_contract.strip(),
         "payment_escrow_v3_usdc": settings.escrow_v3_usdc_contract.strip(),
+        "reputation_ledger_v3": settings.reputation_ledger_v3.strip(),
     }
     return NetworkInfo(
         network=settings.stellar_network,
