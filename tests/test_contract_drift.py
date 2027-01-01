@@ -209,7 +209,7 @@ def test_each_network_is_held_to_its_own_contract_set() -> None:
     # Testnet carries escrow v3 (one instance per asset) and the USDC SAC;
     # mainnet has neither, and render.yaml is its v1 blueprint.
     assert CONTRACTS_BY_NETWORK == {"testnet": BASE + V3, "mainnet": BASE}
-    assert V3 == ("payment_escrow_v3_xlm", "payment_escrow_v3_usdc", "usdc_sac")
+    assert V3 == ("payment_escrow_v3_xlm", "payment_escrow_v3_usdc", "usdc_sac", "reputation_ledger_v3")
 
 
 def test_testnet_v3_missing_from_env_is_drift() -> None:
