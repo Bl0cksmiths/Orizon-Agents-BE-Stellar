@@ -116,7 +116,7 @@ def test_sources_that_agree_pass_on_both_networks() -> None:
     assert set(report.checked) == {"testnet", "mainnet"}
     body = "\n".join(report.lines())
     assert "PASS" in body
-    assert "[OK]   testnet: all 8 contract ids agree" in body
+    assert "[OK]   testnet: all 9 contract ids agree" in body
     assert "[OK]   mainnet: all 5 contract ids agree" in body
 
 
@@ -209,7 +209,7 @@ def test_each_network_is_held_to_its_own_contract_set() -> None:
     # Testnet carries escrow v3 (one instance per asset) and the USDC SAC;
     # mainnet has neither, and render.yaml is its v1 blueprint.
     assert CONTRACTS_BY_NETWORK == {"testnet": BASE + V3, "mainnet": BASE}
-    assert V3 == ("payment_escrow_v3_xlm", "payment_escrow_v3_usdc", "usdc_sac")
+    assert V3 == ("payment_escrow_v3_xlm", "payment_escrow_v3_usdc", "usdc_sac", "reputation_ledger_v3")
 
 
 def test_testnet_v3_missing_from_env_is_drift() -> None:
@@ -265,12 +265,16 @@ def test_testnet_v3_ids_read_from_unprefixed_env_names() -> None:
         "ESCROW_V3_CONTRACT=CXLM\n"
         "ESCROW_V3_USDC_CONTRACT=CUSDC\n"
         "STELLAR_USDC_SAC=CSAC\n"
-        # S2-32's ledger id is not one this gate compares yet.
         "REPUTATION_LEDGER_V3=CLEDGER\n"
     )
 
     assert parse_env_example(text) == {
-        "testnet": {"payment_escrow_v3_xlm": "CXLM", "payment_escrow_v3_usdc": "CUSDC", "usdc_sac": "CSAC"}
+        "testnet": {
+            "payment_escrow_v3_xlm": "CXLM",
+            "payment_escrow_v3_usdc": "CUSDC",
+            "usdc_sac": "CSAC",
+            "reputation_ledger_v3": "CLEDGER",
+        }
     }
 
 

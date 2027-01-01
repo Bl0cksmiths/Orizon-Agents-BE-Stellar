@@ -70,9 +70,10 @@ BASE: tuple[str, ...] = (
     "asset_sac",
 )
 
-# Escrow v3 (S2-21), one instance per asset, and the SAC of the USDC the second
-# one holds. Testnet only.
-V3: tuple[str, ...] = ("payment_escrow_v3_xlm", "payment_escrow_v3_usdc", "usdc_sac")
+# Escrow v3 (S2-21), one instance per asset, the SAC of the USDC the second one
+# holds, and ReputationLedger v3 (S2-32), which takes ratings against their
+# receipts. Testnet only.
+V3: tuple[str, ...] = ("payment_escrow_v3_xlm", "payment_escrow_v3_usdc", "usdc_sac", "reputation_ledger_v3")
 
 # Every network the project has deployed to. Both are checked on every run.
 NETWORKS: tuple[str, ...] = ("testnet", "mainnet")
@@ -120,6 +121,7 @@ ENV_KEY: Mapping[str, str] = {
     "payment_escrow_v3_xlm": "ESCROW_V3_CONTRACT",
     "payment_escrow_v3_usdc": "ESCROW_V3_USDC_CONTRACT",
     "usdc_sac": "STELLAR_USDC_SAC",
+    "reputation_ledger_v3": "REPUTATION_LEDGER_V3",
 }
 _ENV_TO_CONTRACT: Mapping[str, str] = {env: name for name, env in ENV_KEY.items()}
 _NETWORK_KEY = "STELLAR_NETWORK"
