@@ -116,7 +116,7 @@ def test_sources_that_agree_pass_on_both_networks() -> None:
     assert set(report.checked) == {"testnet", "mainnet"}
     body = "\n".join(report.lines())
     assert "PASS" in body
-    assert "[OK]   testnet: all 8 contract ids agree" in body
+    assert "[OK]   testnet: all 9 contract ids agree" in body
     assert "[OK]   mainnet: all 5 contract ids agree" in body
 
 
