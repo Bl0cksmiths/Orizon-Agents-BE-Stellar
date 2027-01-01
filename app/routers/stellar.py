@@ -83,8 +83,9 @@ class NetworkInfo(BaseModel):
     # escrow its auth id names whatever this says.
     escrow_version_for_new_runs: int = 2
     # The address-book names. The escrow v3 instances (`payment_escrow_v3_xlm`,
-    # `payment_escrow_v3_usdc`) are present only once configured, so a live
-    # parity check reads their absence as a rollout still pending.
+    # `payment_escrow_v3_usdc`) and `reputation_ledger_v3` are present only once
+    # configured, so a live parity check reads their absence as a rollout still
+    # pending.
     contracts: dict[str, str]
 
 
