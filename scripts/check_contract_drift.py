@@ -70,9 +70,10 @@ BASE: tuple[str, ...] = (
     "asset_sac",
 )
 
-# Escrow v3 (S2-21), one instance per asset, and the SAC of the USDC the second
-# one holds. Testnet only.
-V3: tuple[str, ...] = ("payment_escrow_v3_xlm", "payment_escrow_v3_usdc", "usdc_sac")
+# Escrow v3 (S2-21), one instance per asset, the SAC of the USDC the second one
+# holds, and ReputationLedger v3 (S2-32), which takes ratings against their
+# receipts. Testnet only.
+V3: tuple[str, ...] = ("payment_escrow_v3_xlm", "payment_escrow_v3_usdc", "usdc_sac", "reputation_ledger_v3")
 
 # Every network the project has deployed to. Both are checked on every run.
 NETWORKS: tuple[str, ...] = ("testnet", "mainnet")
