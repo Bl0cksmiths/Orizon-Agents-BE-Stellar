@@ -121,6 +121,7 @@ ENV_KEY: Mapping[str, str] = {
     "payment_escrow_v3_xlm": "ESCROW_V3_CONTRACT",
     "payment_escrow_v3_usdc": "ESCROW_V3_USDC_CONTRACT",
     "usdc_sac": "STELLAR_USDC_SAC",
+    "reputation_ledger_v3": "REPUTATION_LEDGER_V3",
 }
 _ENV_TO_CONTRACT: Mapping[str, str] = {env: name for name, env in ENV_KEY.items()}
 _NETWORK_KEY = "STELLAR_NETWORK"
